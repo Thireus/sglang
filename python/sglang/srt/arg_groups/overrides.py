@@ -771,6 +771,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             decode,
             hip=False,
             dcp_size=getattr(view, "dcp_size", 1) or 1,
+            kv_lora_rank=model_config_of(view).kv_lora_rank,
+            qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
         )
         return declared
 
