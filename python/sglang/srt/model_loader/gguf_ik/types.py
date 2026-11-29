@@ -23,6 +23,7 @@ are types, not repacks.
 
 from __future__ import annotations
 
+import functools
 from typing import Dict, Optional, Tuple
 
 IK_SOURCE = "ik_llama.cpp 7c1deaf3"
@@ -212,7 +213,7 @@ GGUF_SERVED_IDS = frozenset(
 )
 
 # Types the hot/cold cold tier serves (hotcold_manifest.COLD_GGML_TYPES).
-HOTCOLD_COLD_IDS = frozenset({22, 144, 145})
+HOTCOLD_COLD_IDS = frozenset({22, 137, 144, 145, 156, 157})
 
 # Types with no matmul kernel of their own that the GGUF model path serves by
 # dequantising on the GPU at every call and multiplying dense
@@ -223,6 +224,14 @@ GGUF_DEQUANT_IDS = frozenset(
     | {153, 154, 155, 156, 157, 158, 219, 229, 399}
 )
 DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
+
+# Types of GGUF_DEQUANT_IDS that also multiply straight from the packed rows
+# where a layer has such a kernel (the GGUF MoE vector and MMQ kernels: a cold
+# tier, an all-GGUF MoE layer, a dense layer at decode-size batches); the rest
+# of the model stays on the dequantise path. SGLANG_GGUF_NATIVE_TYPES names the
+# ones in use.
+GGUF_NATIVE_IDS = frozenset({137, 156, 157})
+NATIVE_SWITCH = "SGLANG_GGUF_NATIVE_TYPES"
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
 
@@ -366,6 +375,38 @@ def dequant_served_ids() -> frozenset:
             )
         ids.add(int(t))
     return frozenset(ids)
+
+
+@functools.lru_cache(maxsize=16)
+def _native_ids(value: str) -> frozenset:
+    if value.lower() == "all":
+        return GGUF_NATIVE_IDS
+    if value.lower() in ("", "none"):
+        return frozenset()
+    ids = set()
+    for name in value.split(","):
+        t = BY_NAME.get(name.strip().upper())
+        if t is None or int(t) not in GGUF_NATIVE_IDS:
+            known = ", ".join(sorted(BY_ID[i].name for i in GGUF_NATIVE_IDS))
+            raise GGMLTypeError(
+                f"{NATIVE_SWITCH}={value!r}: {name.strip()!r} is not a type with "
+                f"matmul kernels of its own; the types are {known}"
+            )
+        ids.add(int(t))
+    return frozenset(ids)
+
+
+def native_served_ids() -> frozenset:
+    """The ids of ``GGUF_NATIVE_IDS`` that SGLANG_GGUF_NATIVE_TYPES keeps on
+    their own matmul kernels.
+
+    "all" (the default) is every one, "none" is none (dequantise-and-multiply
+    everywhere), anything else is a comma separated list of type names; a name
+    that is not such a type is an error.
+    """
+    from sglang.srt.environ import envs
+
+    return _native_ids((envs.SGLANG_GGUF_NATIVE_TYPES.get() or "").strip())
 
 
 def served_today(t) -> bool:

@@ -9,8 +9,8 @@ A hot/cold checkpoint keeps every routed expert of a layer, split in two tiers:
   projection, slot-major: ``layers.L.ffn.experts_cold.{w1,w3}.qweight``
   ``[C, moe_intermediate, row_bytes(hidden)]`` and ``.w2.qweight``
   ``[C, hidden, row_bytes(moe_intermediate)]``. A row is what
-  ``ggml_quantize_chunk`` writes for it: the ik row header (IQ2_KS 2 bytes,
-  IQ4_KS 4 bytes, IQ2_S none) and then the blocks.
+  ``ggml_quantize_chunk`` writes for it: the ik row header (IQ2_KS, IQ3_KS and
+  IQ2_KL 2 bytes, IQ4_KS 4 bytes, IQ2_S and IQ2_K none) and then the blocks.
 
 ``config.json`` names the manifest (``"hotcold": {"manifest": "hotcold.json"}``)
 and keeps ``n_routed_experts`` at the full count, so the router is unchanged.
@@ -43,8 +43,11 @@ MANIFEST_FORMAT = "dsv41-hotcold/1"
 # ggml type id -> (row header bytes, bytes per 256-value block).
 COLD_GGML_TYPES: Dict[int, Tuple[int, int]] = {
     22: (0, 82),  # IQ2_S
+    137: (0, 76),  # IQ2_K
     144: (4, 136),  # IQ4_KS
     145: (2, 70),  # IQ2_KS
+    156: (2, 102),  # IQ3_KS
+    157: (2, 86),  # IQ2_KL
 }
 COLD_PROJECTIONS = ("w1", "w3", "w2")
 

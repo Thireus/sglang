@@ -81,6 +81,11 @@ def heavy_tailed(rng: np.random.Generator, n: int, k: int) -> np.ndarray:
     return x.astype(np.float32)
 
 
+def dequantise_path():
+    """Every type on dequantise-and-multiply, the ones with matmul kernels included."""
+    return envs.SGLANG_GGUF_NATIVE_TYPES.override("none")
+
+
 class TestGgufDequantize(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -299,7 +304,9 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(163)
         gen = torch.Generator(device="cuda").manual_seed(163)
         for tid in TYPE_IDS:
-            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
+            # the dequantise path: a type with a vector kernel of its own takes that one at
+            # these row counts unless the switch says none (test_gguf_moe_ik_native.py)
+            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]), dequantise_path():
                 n, k = 64, 512
                 rows = ref.random_rows(tid, n, k, rng)
                 want = ref.dequantize(tid, rows, k)
@@ -334,7 +341,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(165)
         gen = torch.Generator(device="cuda").manual_seed(165)
         for tid in (156, 158, 219, 399):
-            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
+            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]), dequantise_path():
                 n, k = 96, 512
                 rows = ref.random_rows(tid, n, k, rng)
                 want = ref.dequantize(tid, rows, k)
@@ -360,12 +367,13 @@ class TestGgufDequantize(CustomTestCase):
 
     @torch.inference_mode()
     def test_moe_fallback_reaches_the_dequantiser(self):
-        """fused_moe_gguf has no fused kernel for these types: its per-expert loop multiplies dense."""
+        """fused_moe_gguf without a fused kernel for a type (none exists, or the switch
+        takes the type off its own): its per-expert loop multiplies dense."""
         rng = np.random.default_rng(164)
         gen = torch.Generator(device="cuda").manual_seed(164)
         E, inter, hidden, tokens, top_k = 4, 256, 512, 5, 2
         for tid in (156, 153, 219):
-            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
+            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]), dequantise_path():
                 up = ref.random_rows(tid, E * 2 * inter, hidden, rng)
                 down = ref.random_rows(tid, E * hidden, inter, rng)
                 w1 = kernel_rows(tid, up).view(E, 2 * inter, -1)

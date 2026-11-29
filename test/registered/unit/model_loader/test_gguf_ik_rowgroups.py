@@ -178,5 +178,66 @@ class TestDequantSwitch(CustomTestCase):
                 T.dequant_served_ids()
 
 
+class TestNativeSwitch(CustomTestCase):
+    """The types with matmul kernels of their own beside their dequantise path."""
+
+    def test_native_types_keep_their_dequantise_path(self):
+        # the layer kinds and shapes without a kernel fall back to it
+        self.assertTrue(T.GGUF_NATIVE_IDS <= T.GGUF_DEQUANT_IDS)
+        self.assertTrue(T.GGUF_NATIVE_IDS <= T.HOTCOLD_COLD_IDS)
+        self.assertEqual(
+            {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS}, {"IQ2_K", "IQ3_KS", "IQ2_KL"}
+        )
+
+    def test_cold_table_matches(self):
+        from sglang.srt.model_loader.hotcold_manifest import (
+            COLD_GGML_TYPES,
+            cold_row_bytes,
+        )
+
+        self.assertEqual(set(COLD_GGML_TYPES), set(T.HOTCOLD_COLD_IDS))
+        for tid, (meta, block) in COLD_GGML_TYPES.items():
+            t = T.BY_ID[tid]
+            self.assertEqual((t.row_meta, t.type_size, t.blck_size), (meta, block, 256))
+            for k in (256, 2304, 5120):
+                self.assertEqual(cold_row_bytes(tid, k), T.row_size(t, k))
+
+    def test_kernel_tables_match(self):
+        try:
+            from sglang.kernels.ops.moe.gguf_moe_mmq import GGUF_MOE_MMQ_TYPES
+            from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
+        except ImportError as e:  # pragma: no cover - kernels missing on this host
+            self.skipTest(f"the kernel modules do not import here: {e}")
+        for tid in T.GGUF_NATIVE_IDS:
+            self.assertIn(tid, GGUF_MOE_VEC_IK_TYPES)
+            self.assertIn(tid, GGUF_MOE_MMQ_TYPES)
+        for tid, (meta, block, alignment) in GGUF_MOE_VEC_IK_TYPES.items():
+            t = T.BY_ID[tid]
+            self.assertEqual((t.row_meta, t.type_size), (meta, block))
+            for k in (
+                256,
+                2304,
+                5120,
+            ):  # every row starts on the address its kernel loads from
+                self.assertEqual(T.row_size(t, k) % alignment, 0)
+        for tid, row in GGUF_MOE_MMQ_TYPES.items():
+            t = T.BY_ID[tid]
+            self.assertEqual(row, (t.row_meta, t.type_size))
+
+    def test_switch(self):
+        self.assertEqual(T.native_served_ids(), T.GGUF_NATIVE_IDS)
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
+            self.assertEqual(T.native_served_ids(), frozenset())
+            # the loader's gate is the other switch: the types still load
+            self.assertTrue(T.served_today(T.BY_NAME["IQ3_KS"]))
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq3_ks, IQ2_K"):
+            self.assertEqual(T.native_served_ids(), {156, 137})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ4_KS"):
+            with self.assertRaisesRegex(
+                T.GGMLTypeError, "'IQ4_KS' is not a type with matmul kernels"
+            ):
+                T.native_served_ids()
+
+
 if __name__ == "__main__":
     unittest.main()

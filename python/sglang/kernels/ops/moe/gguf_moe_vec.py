@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, Tuple
 
 import torch
 
@@ -13,6 +13,23 @@ from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+
+# The ggml / gguf-py types of the kernel (whole blocks a row, no row header).
+_GGML_VEC_TYPES = frozenset(
+    {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29}
+)
+# Its ik_llama.cpp types: ggml type id -> (row header bytes, block bytes per 256
+# values, the address a row must start on). ggml_row_size = header + K / 256 * block.
+GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
+    137: (0, 76, 4),  # IQ2_K
+    144: (4, 136, 4),  # IQ4_KS
+    145: (2, 70, 2),  # IQ2_KS
+    156: (2, 102, 2),  # IQ3_KS
+    157: (2, 86, 2),  # IQ2_KL
+}
+# The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
+GGUF_MOE_VEC_MAX_ROUTES = 65535
 
 
 def gguf_moe_vec_rows_per_block() -> int:
@@ -31,29 +48,7 @@ def _jit_gguf_moe_vec_module(
 ) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in (
-        2,
-        3,
-        6,
-        7,
-        8,
-        10,
-        11,
-        12,
-        13,
-        14,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        29,
-        144,  # IQ4_KS (ik_llama.cpp), 4-byte row header
-        145,  # IQ2_KS (ik_llama.cpp), 2-byte row header
-    ):
+    if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
         raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
     args = make_cpp_args(dtype, quant_type)
     # Match the AOT common_ops SM90 fast-math build; its other build is precise.
@@ -87,7 +82,8 @@ def gguf_moe_a8_vec(
     """Project packed GGUF experts, writing zero for every negative route.
 
     Inputs and uint8 packed weights [E, row, row_bytes] are contiguous; row_bytes
-    is ggml_row_size (IQ4_KS and IQ2_KS rows carry a 4- / 2-byte header). IDs are contiguous int32
+    is ggml_row_size (IQ4_KS rows carry a 4-byte header, IQ2_KS, IQ3_KS and IQ2_KL
+    rows a 2-byte one). IDs are contiguous int32
     local expert indices or negative sentinels; their total size is tokens * top_k.
     The down projection retains the original route shape with top_k=1.
     Quantization, vector reduction and output rounding match the AOT operation.
@@ -102,4 +98,97 @@ def gguf_moe_a8_vec(
     _jit_gguf_moe_vec_module(input.dtype, int(type), rows_per_block).project(
         input, weight, topk_ids, output, quantized_input, top_k, row, tokens
     )
+    return output
+
+
+# int32 zeros [tokens, 1] a (device, tokens): the routes of a dense matrix, which
+# is the one expert every row of the input goes to. Kept: a captured CUDA graph
+# reads them at replay. Decode-size batches only (the callers' row limits).
+_DENSE_ROUTES: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+_DENSE_ROUTES_MAX_TOKENS = 4096
+
+
+def _dense_routes(device: torch.device, tokens: int) -> torch.Tensor:
+    # Inside a graph capture a new tensor's zero fill is only recorded, not run:
+    # such routes stay the graph's own and are not kept for eager calls.
+    if tokens > _DENSE_ROUTES_MAX_TOKENS or (
+        (device, tokens) not in _DENSE_ROUTES
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return torch.zeros((tokens, 1), dtype=torch.int32, device=device)
+    key = (device, tokens)
+    ids = _DENSE_ROUTES.get(key)
+    if ids is None:
+        ids = _DENSE_ROUTES[key] = torch.zeros(
+            (tokens, 1), dtype=torch.int32, device=device
+        )
+    return ids
+
+
+def gguf_a8_vec_matmul_serves(
+    x: torch.Tensor, qweight: torch.Tensor, type: int
+) -> bool:
+    """Whether ``gguf_a8_vec_matmul`` takes this call: an ik type of the vector
+    kernel, a 2-D input in a dtype the kernel is built for, and packed rows that
+    are whole (row header + blocks of 256), contiguous and start on the address
+    the type's dot product needs. A caller falls back to dequantise-and-multiply
+    when it does not."""
+    layout = GGUF_MOE_VEC_IK_TYPES.get(int(type))
+    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+        return False
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    meta, block, alignment = layout
+    row_bytes = qweight.shape[1]
+    return (
+        qweight.dtype == torch.uint8
+        and x.is_cuda
+        and qweight.device == x.device
+        and qweight.is_contiguous()
+        and row_bytes > meta
+        and (row_bytes - meta) % block == 0
+        and x.shape[1] == (row_bytes - meta) // block * 256
+        and row_bytes % alignment == 0
+        and qweight.data_ptr() % alignment == 0
+    )
+
+
+@debug_kernel_api
+def gguf_a8_vec_matmul(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    type: int,
+    rows_per_block: int | None = None,
+) -> torch.Tensor:
+    """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of an
+    ik type, multiplied straight from the packed bytes: the vector kernel with the
+    matrix as the single expert of every input row. [tokens, rows] in ``x``'s
+    dtype; the activations are rounded to Q8_1 as in ``gguf_moe_a8_vec``. The
+    caller checks ``gguf_a8_vec_matmul_serves`` first."""
+    tokens, rows = x.shape[0], qweight.shape[0]
+    if tokens == 0 or rows == 0:
+        return x.new_empty((tokens, rows))
+    if not x.is_contiguous():
+        x = x.contiguous()
+    module = _jit_gguf_moe_vec_module(x.dtype, int(type), rows_per_block)
+    weight = qweight.unsqueeze(0)
+    padded = (x.shape[1] + 511) // 512 * 512
+    # every element is written: no route is negative
+    output = torch.empty((tokens, rows), dtype=x.dtype, device=x.device)
+    for start in range(0, tokens, GGUF_MOE_VEC_MAX_ROUTES):
+        n = min(GGUF_MOE_VEC_MAX_ROUTES, tokens - start)
+        whole = n == tokens
+        quantized_input = torch.empty(
+            (n, padded // 32 * 9), dtype=torch.int32, device=x.device
+        )
+        module.project(
+            x if whole else x[start : start + n],
+            weight,
+            _dense_routes(x.device, n),
+            output if whole else output[start : start + n],
+            quantized_input,
+            1,
+            rows,
+            n,
+        )
     return output
