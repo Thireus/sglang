@@ -42,6 +42,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -379,6 +380,10 @@ class ToyTargetWorker:
             ),
             attn_backend=SimpleNamespace(make_forward_metadata_from_raw_verify=None),
             sampling_observer=None,
+            # The verify plans its sampling stages through the runner's pipeline
+            # (upstream #52184, #52406); the toy batch has no sampling info, so
+            # the plan adjusts nothing and commits nothing.
+            sampling_pipeline=SamplingPipeline(sampler=None, watermark=None),
             device="cpu",
             model=None,
         )
@@ -852,6 +857,9 @@ class ToyRing:
                 out_cache_loc=batch.out_cache_loc,
                 capture_hidden_mode=verify_input.capture_hidden_mode,
                 moe_verify_row_mask=verify_input.moe_row_mask,
+                # The verify marks its pre-planned batch instead of passing
+                # skip_attn_backend_init (upstream #50803); a toy plans nothing.
+                mark_forward_metadata_ready=lambda *a, **k: None,
             )
             assert verify_input.capture_hidden_mode == CaptureHiddenMode.FULL
             return forward_batch, False

@@ -108,13 +108,13 @@ def _forward_verify_on_earlier_stage(
     forward_batch, can_run_cuda_graph = verify_input.prepare_for_verify(
         batch, self.tp_worker
     )
+    # prepare_for_verify planned the attention backend for these rows already.
+    forward_batch.mark_forward_metadata_ready()
     result = self.tp_worker.forward_batch_generation(
         batch=None,
         forward_batch=forward_batch,
         pp_proxy_tensors=pp_proxy_tensors,
         is_verify=True,
-        # prepare_for_verify planned the attention backend for these rows already.
-        skip_attn_backend_init=True,
     )
     result.can_run_cuda_graph = can_run_cuda_graph
     # Commit once the accept comes round the ring; the batch forgets these with

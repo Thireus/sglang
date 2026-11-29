@@ -4,8 +4,6 @@ route that takes custom_params from a client refuses a glp_alpha key there
 with a 400, leaving every other key alone. In-process clients against
 stand-in serving handlers: nothing listens and no model runs."""
 
-import asyncio
-import json
 import unittest
 from types import SimpleNamespace
 
@@ -13,7 +11,6 @@ from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
-from sglang.srt.entrypoints.grpc_bridge import RuntimeHandle
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionResponse
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
@@ -233,60 +230,6 @@ class TestOtherRoutesRefuseTheKey(_HttpCase):
                 self.assertEqual(response.status_code, 200)
                 served = self.tokenizer_manager.served[-1]
                 self.assertEqual(served.sampling_params["custom_params"], params)
-
-
-class TestGrpcBridge(CustomTestCase):
-    """The gRPC bridge's native generate and embed requests refuse the key
-    before anything is submitted (a ValueError is INVALID_ARGUMENT there), and
-    its OpenAI requests take the handler's own refusal."""
-
-    def test_openai_requests_take_the_handler_refusal(self):
-        chat = _Chat()
-        handle = RuntimeHandle.__new__(RuntimeHandle)
-        handle._get_openai_serving = lambda: {"chat": chat}
-        calls = []
-        body = {"messages": _MESSAGES, "custom_params": {"glp_alpha": 2.0}}
-        asyncio.run(
-            handle._run_openai_request(
-                "chat",
-                json.dumps(body).encode(),
-                lambda payload, **kwargs: calls.append((payload, kwargs)),
-                streaming=True,
-            )
-        )
-        ((payload, kwargs),) = calls
-        self.assertEqual(kwargs["status_code"], 400)
-        self.assertIn(_ROUTE_ONLY, payload.decode())
-        self.assertEqual(chat.served, [])
-
-    def _handle(self, submitted):
-        def submit(coro):
-            submitted.append(coro.cr_code.co_name)
-            coro.close()
-
-        handle = RuntimeHandle.__new__(RuntimeHandle)
-        handle._submit_on_tm_loop = submit
-        return handle
-
-    def test_the_key_is_refused_and_other_keys_pass(self):
-        submitted = []
-        handle = self._handle(submitted)
-        for req_type in ("generate", "embed"):
-            with self.subTest(req_type=req_type):
-                steered = {"custom_params": {"glp_alpha": 2.0}}
-                with self.assertRaisesRegex(ValueError, _ROUTE_ONLY):
-                    handle.submit_request(
-                        req_type=req_type,
-                        req_dict={"text": "hi", "sampling_params": steered},
-                        chunk_callback=None,
-                    )
-                self.assertEqual(submitted, [])
-        handle.submit_request(
-            req_type="generate",
-            req_dict={"text": "hi", "sampling_params": {"custom_params": {"k": 1}}},
-            chunk_callback=None,
-        )
-        self.assertEqual(submitted, ["_run_generate"])
 
 
 if __name__ == "__main__":

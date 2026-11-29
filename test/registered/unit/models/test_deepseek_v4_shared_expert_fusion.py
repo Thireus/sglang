@@ -85,9 +85,10 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
 
     def test_v41_vision_admits_cuda_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
-        with DP attention and CUDA MegaMoE. CP and other A2A paths still lack
-        vision routing support and must fail before constructing the tower. Under
-        PP only the first stage builds the tower; every stage routes images.
+        with DP attention and prefill CP, using no A2A or CUDA MegaMoE.
+        Unsupported A2A paths, and CP together with PP, must fail before
+        constructing the tower. Under PP only the first stage builds the tower;
+        every stage routes images.
         """
         self._publish(enforce=False)
         config = DeepSeekV4Config(
@@ -113,9 +114,11 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             (MoeA2ABackend.NONE, True, 1, 1, True, True),
             (MoeA2ABackend.MEGAMOE, False, 1, 1, True, False),
             (MoeA2ABackend.DEEPEP, True, 1, 1, True, False),
-            (MoeA2ABackend.MEGAMOE, True, 2, 1, True, False),
+            (MoeA2ABackend.DEEPEP, True, 2, 1, True, False),
+            (MoeA2ABackend.MEGAMOE, True, 2, 1, True, True),
             (MoeA2ABackend.MEGAMOE, True, 1, 2, True, True),
             (MoeA2ABackend.NONE, True, 1, 3, False, True),
+            (MoeA2ABackend.MEGAMOE, True, 2, 2, True, False),
         )
         for backend, cuda, cp, pp, first, admitted in cases:
             with self.subTest(backend=backend, cuda=cuda, cp=cp, pp=pp, first=first):
