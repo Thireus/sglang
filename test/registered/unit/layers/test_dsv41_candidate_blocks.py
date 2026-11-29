@@ -161,7 +161,10 @@ class TestDecodeScoresPagedOnSm12x(CustomTestCase):
     def _decode_scores(self, **platform):
         calls = []
 
-        def paged(q, weights, req, req_to_token, lens, table, pages, lmax, *rest):
+        # rows_per_request rides as a keyword since upstream's verify K reuse.
+        def paged(
+            q, weights, req, req_to_token, lens, table, pages, lmax, *rest, **kwargs
+        ):
             calls.append("paged")
             return torch.zeros(req.shape[0], lmax)
 
@@ -185,6 +188,7 @@ class TestDecodeScoresPagedOnSm12x(CustomTestCase):
             x=torch.zeros(bs, 8),
             layer_id=0,
             reset_outputs=lambda: None,
+            is_verify=False,
         )
         pool = SimpleNamespace(
             get_index_k_with_scale_buffer=lambda layer_id: torch.zeros(

@@ -269,7 +269,11 @@ class TestTuningContextReleasesTheWorkspace(CustomTestCase):
             patch.multiple(
                 autotune,
                 flashinfer_autotune_cache_path=lambda _: Path(directory) / "rank.json",
-                get_flashinfer_autotune_skip_ops=lambda _: set(),
+                # Upstream's managed store serves SM90 and SM100 on one rank; every
+                # other launch, this estate's included, tunes with the JSON cache,
+                # where the release sits. The skip-ops helper takes no runner now.
+                uses_flashinfer_managed_autotune_cache=lambda: False,
+                get_flashinfer_autotune_skip_ops=lambda: set(),
                 get_exec=lambda: SimpleNamespace(
                     moe=SimpleNamespace(moe_runner_backend="flashinfer_mxfp4")
                 ),

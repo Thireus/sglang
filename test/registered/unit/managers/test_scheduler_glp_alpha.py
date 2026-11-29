@@ -33,7 +33,12 @@ _LOGGER = "sglang.srt.managers.scheduler"
 def _scheduler(spec_algorithm=None):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
-    scheduler.model_config = SimpleNamespace(hf_eos_token_id={1}, vocab_size=128)
+    # The admission bounds token ids by token_id_vocab_size (upstream).
+    scheduler.model_config = SimpleNamespace(
+        hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128
+    )
+    # The prompt-length check takes the embedding task's kept last token (upstream).
+    scheduler._embedding_preserve_last_token_id = None
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
     scheduler.tokenizer = None
@@ -92,6 +97,8 @@ def _recv(custom_params=None, *, session_params=None, **sampling):
         logprob_start_len=-1,
         top_logprobs_num=0,
         token_ids_logprob=None,
+        # upstream's per-position logprob rows: unset, like the other logprob fields
+        token_ids_logprob_rows=None,
         return_sampling_mask=False,
         return_hidden_states=False,
         return_routed_experts=False,
