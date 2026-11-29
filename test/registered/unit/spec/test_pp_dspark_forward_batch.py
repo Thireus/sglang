@@ -53,6 +53,9 @@ class _Req:
     def __init__(self, rid, committed):
         self.rid = rid
         self.kv = SimpleNamespace(kv_committed_len=committed)
+        # prepare_for_verify bounds the batch's final KV length on the host from
+        # it (upstream's max_seq_len_host hint for mirrorless replay).
+        self.seqlen = committed
 
     def __getattr__(self, name):
         return None

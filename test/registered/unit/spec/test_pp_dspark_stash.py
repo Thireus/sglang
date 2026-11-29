@@ -11,6 +11,7 @@ from triton.runtime.jit import JITFunction
 from sglang.kernels.ops.speculative.reject_sampling import (
     speculative_sampling_classic_kernel,
 )
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dspark_components import dspark_pp_round as round_module
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -337,6 +338,8 @@ class TestSampledAcceptLaw(CustomTestCase):
             target_logits=target_logits,
             draft_block=block,
             sampling_info=info,
+            # The accept's fast paths come from the verify route (upstream #52159).
+            route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
             draft_input=SimpleNamespace(max_top_k=v, uniform_top_k_value=v),
             gamma=gamma,
             verify_num_draft_tokens=gamma + 1,

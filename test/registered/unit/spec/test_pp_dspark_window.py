@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.reject_sampling import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_extra_context_len
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -254,9 +254,11 @@ class TestRelayWindow(CustomTestCase):
         position table. Extra rows are the headroom the pool gives every request."""
         _Stage(self.module, 1)
         self._publish_dspark()
-        extra = get_req_to_token_extra_context_len()
-        self.assertGreaterEqual(extra, 2 * WIDTH + PAGE - 1)
         limit = 1024
+        # The row is the context plus the furthest decode allocation (upstream
+        # #52926, #53249: get_req_to_token_row_width in place of the extra length).
+        extra = get_req_to_token_row_width(limit) - limit
+        self.assertGreaterEqual(extra, 2 * WIDTH + PAGE - 1)
         table_rows = limit + extra
         for p in range(limit - 8, limit):
             for offset in (WIDTH, 2 * WIDTH - 1):

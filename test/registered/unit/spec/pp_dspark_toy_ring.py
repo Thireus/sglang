@@ -453,6 +453,11 @@ class ToyStage(SchedulerPPMixin):
         self.copy_stream_ctx = nullcontext()
         # No unified memory: the loop's stage-capacity agreement stays off (upstream #49301).
         self.token_to_kv_pool_allocator = None
+        # The first stage asks the flush wrapper each turn whether a cache flush
+        # waits for an idle pipeline (upstream #51780): never on the toy ring.
+        self.flush_wrapper = SimpleNamespace(
+            prepare_pp_probe=lambda vote: False, finish_pp_probe=lambda idle: None
+        )
         self.waiting: List[ToyReq] = []
         self.iterations = 0
         self.verify_log: List[tuple] = []

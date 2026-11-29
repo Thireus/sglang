@@ -165,17 +165,18 @@ class TestRelayRoundsOnOneDraftInput(CustomTestCase):
     def test_forty_rounds_keep_one_pair_of_buffers(self):
         allocated = []
 
-        def alloc_lens(reqs, *, reserve, page_size):
+        # The prepare sizes its allocation with decode_alloc_targets (upstream
+        # #53464, in place of page_aligned_decode_alloc_lens and the draft width
+        # read from get_spec): allocated, target and new tokens per request.
+        def alloc_targets(reqs, *, page_size):
             cur = [int(r.kv.kv_committed_len) for r in reqs]
-            return cur, [c + reserve for c in cur], 0
+            return cur, [c + 2 * self.WIDTH for c in cur], 0
 
         def alloc_for_spec_decode(tree_cache, req_to_token_pool, **kw):
             allocated.append((len(kw["reqs"]), kw["cur_kv_lens"].numel()))
 
-        spec = SimpleNamespace(speculative_num_draft_tokens=self.WIDTH)
         for target, value in (
-            ("get_spec", lambda: spec),
-            ("page_aligned_decode_alloc_lens", alloc_lens),
+            ("decode_alloc_targets", alloc_targets),
             ("alloc_for_spec_decode", alloc_for_spec_decode),
         ):
             patcher = mock.patch.object(dflash_info_v2, target, value)
