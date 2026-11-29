@@ -404,11 +404,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         # each stage also receives the request's pixel features, which only the
         # host transport hands to a stage without mapping them on its GPU.
         hf_config = model_config_of(server_args).hf_config
+        # Unset, it resolves to the host transport on one node (serving_hook).
         transport = getattr(cfg, "mm_feature_transport", None)
-        if transport is None and envs.SGLANG_USE_CUDA_IPC_TRANSPORT.is_set():
-            transport = (
-                "cuda_ipc" if envs.SGLANG_USE_CUDA_IPC_TRANSPORT.get() else "cpu"
-            )
         with_pp = (
             (
                 "the vision tower with a GPU feature transport (serve it with "
