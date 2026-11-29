@@ -42,8 +42,9 @@ struct MoeVecFormat;
     }                                                                           \
   }
 
-// Row bytes = kRowMeta + K / kBlockSize * kBlockBytes (ggml_row_size): ik's IQ4_KS rows start
-// with a 4-byte scale, its IQ2_KS / IQ3_KS / IQ2_KL rows with a 2-byte one. kAlignment is the
+// Row bytes = kRowMeta + K / kBlockSize * kBlockBytes (ggml_row_size): ik's IQ4_KS and trellis
+// (KT) rows start with a 4-byte scale, its IQ2_KS / IQ3_KS / IQ2_KL rows with a 2-byte one.
+// kAlignment is the
 // address a row must start on: the block's own, or more when the dot product loads wider words
 // than the block's fields (IQ2_K reads its scales and codes as 32-bit words).
 #define GGUF_MOE_VEC_FORMAT_META(type, qk, block, meta, launcher) \
@@ -71,8 +72,11 @@ GGUF_MOE_VEC_FORMAT(23, QK_K, block_iq4_xs, moe_vec_iq4_xs_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT(29, QK_K, block_iq1_m, moe_vec_iq1_m_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_META(144, QK_K, block_iq4_ks, IQ4_KS_ROW_META, moe_vec_iq4_ks_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_META(145, QK_K, block_iq2_ks, IQ2_KS_ROW_META, moe_vec_iq2_ks_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_META(153, QK_K, block_iq2_kt, IQK_KT_ROW_META, moe_vec_iq2_kt_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_META(154, QK_K, block_iq3_kt, IQK_KT_ROW_META, moe_vec_iq3_kt_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_META(156, QK_K, block_iq3_ks, IQ3_KS_ROW_META, moe_vec_iq3_ks_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_META(157, QK_K, block_iq2_kl, IQ2_KL_ROW_META, moe_vec_iq2_kl_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_META(158, QK_K, block_iq1_kt, IQK_KT_ROW_META, moe_vec_iq1_kt_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_ALIGNED(137, QK_K, block_iq2_k, IQ2_K_ROW_META, IQ2_K_ALIGNMENT, moe_vec_iq2_k_q8_1_cuda);
 
 #undef GGUF_MOE_VEC_FORMAT

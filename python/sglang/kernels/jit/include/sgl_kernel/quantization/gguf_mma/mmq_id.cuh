@@ -4,7 +4,7 @@
 // Copyright (C) 2024-2025 Iwan Kawrakow (ikawrakow) and the ik_llama.cpp authors
 //
 // int8 tensor-core MoE matmul (MMQ) for the GGUF types IQ2_S (22), IQ2_K (137), IQ4_KS (144),
-// IQ2_KS (145), IQ3_KS (156) and IQ2_KL (157).
+// IQ2_KS (145), IQ2_KT (153), IQ3_KT (154), IQ3_KS (156), IQ2_KL (157) and IQ1_KT (158).
 // Ported from ik_llama.cpp 7c1deaf3 (unchanged at 39fc3128):
 //   ggml/src/ggml-cuda/mmq_id_common.cuh: tile sizes, vec_dot_q8_0_q8_1_mma (m16n8k32),
 //     vec_dot_q8_0_16_q8_1_mma (m16n8k16, Turing+ branch), load_tiles_iq2_s, mmq_write_back_mma_id,
@@ -13,7 +13,9 @@
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_ks_id.cu: load_tiles_iq2_ks;
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq3_ks_id.cu: load_tiles_iq3_ks;
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_kl_id.cu: load_tiles_iq2_kl;
-//   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_k_id.cu: load_tiles_iq2_k.
+//   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_k_id.cu: load_tiles_iq2_k;
+//   ggml/src/ggml-cuda/template-instances/mmq-instance-iq{1,2,3}_kt_id.cu: load_tiles_iq1_kt,
+//     load_tiles_iq2_kt, load_tiles_iq3_kt (whole blocks of 256 only).
 // Only the NVIDIA int8-MMA branches are kept (sm_80+, built for SM120 here).
 //
 // Changes from ik:
@@ -27,7 +29,9 @@
 //   - the output is written as the input dtype at [route, N]; padded and invalid routes are skipped;
 //   - IQ2_S and IQ2_K always take the dequant-exact block-16 path (load_tiles_iq2_s / load_tiles_iq2_k
 //     + m16n8k16): ik's requant paths (load_tiles_iq2_s_q8 for mmq_x >= 40, load_tiles_iq2_k_q8 for
-//     mmq_x >= 48) re-round the weights and are not ported.
+//     mmq_x >= 48) re-round the weights and are not ported;
+//   - IQ2_KT takes the scale of ik's dequantize_row_iq2_kt (what the dequantise kernel
+//     reproduces): ik's matmul kernels multiply this type's row scale by 1.05 more.
 #pragma once
 
 #include <sgl_kernel/quantization/gguf/ggml-common.h>
@@ -295,6 +299,151 @@ static __device__ __forceinline__ void load_tiles_iq2_k(
 
     x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * (((bxi->scales[kqsx] >> 0) & 0xf) - 8);
     x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * (((bxi->scales[kqsx] >> 4) & 0xf) - 8);
+  }
+}
+
+// The trellis types: a thread makes one group of 8 values of a row with the generator of
+// iqk_types.cuh; 8 fp32 scales a row (one per 32 values).
+//
+// IQ1_KT: row scale x iq4k[4 bits of sh].
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq1_kt(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+    int i = i0 + threadIdx.y;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq1_kt* bxi = (const block_iq1_kt*)(x + (int64_t)i * stride + sizeof(float)) + kbx0;
+
+    const int ib32 = kqsx / 4;
+    const int j = kqsx % 4;
+    uint32_t val = bxi->ql[kqsx] + ((bxi->qh[kqsx % 16] << (8 - 4 * (kqsx / 16))) & 0xf00) +
+                   ((bxi->sh[kqsx / 4] << (8 - (kqsx % 4))) & 0x1000) + 4096;
+    const int v0 = iqk_trellis4(val);
+    const int v1 = iqk_trellis4(val);
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 0] = v0;
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 1] = v1;
+  }
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const float* dptr = (const float*)(x + (int64_t)i * stride);
+    const float d = dptr[0];
+    const block_iq1_kt* bxi = (const block_iq1_kt*)(dptr + 1) + kbx0;
+    const int ls = iqk_iq4k_values[bxi->sh[threadIdx.x % 8] & 0xf];
+
+    x_df[i * kTileXK_Q8_0 + threadIdx.x % 8] = d * ls;
+  }
+}
+
+// IQ2_KT: row scale x iq4k[4 bits]; no further factor (see the note at the top).
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq2_kt(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+    int i = i0 + threadIdx.y;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq2_kt* bxi = (const block_iq2_kt*)(x + (int64_t)i * stride + sizeof(float)) + kbx0;
+
+    const int ib32 = kqsx / 4;
+    const int j = kqsx % 4;
+    const auto ql = (const uint16_t*)bxi->ql;
+    uint32_t val = ql[4 * ib32 + j] + 4096;
+    const int v0 = iqk_trellis4(val);
+    const int v1 = iqk_trellis4(val);
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 0] = v0;
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 1] = v1;
+  }
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const float* dptr = (const float*)(x + (int64_t)i * stride);
+    const float d = dptr[0];
+    const block_iq2_kt* bxi = (const block_iq2_kt*)(dptr + 1) + kbx0;
+    const int ib32 = threadIdx.x % 8;
+    const int ls = iqk_iq4k_values[(bxi->scales[ib32 % 4] >> 4 * (ib32 / 4)) & 0xf];
+
+    x_df[i * kTileXK_Q8_0 + threadIdx.x % 8] = d * ls;
+  }
+}
+
+// IQ3_KT: (row scale x 1.01) x the 4-bit scale; magnitudes with one sign bit a weight.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq3_kt(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+    int i = i0 + threadIdx.y;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq3_kt* bxi = (const block_iq3_kt*)(x + (int64_t)i * stride + sizeof(float)) + kbx0;
+
+    const int ib32 = kqsx / 4;
+    const int j = kqsx % 4;
+    const auto ql = (const uint16_t*)bxi->ql;
+    const auto qh = (const uint32_t*)bxi->qh;
+    const uint32_t mask = 0x01010101u << ib32;
+    uint32_t val = ql[4 * ib32 + j] + 4096;
+    const int v0 = iqk_trellis4_signed(val, __vcmpne4(qh[2 * j + 0] & mask, 0));
+    const int v1 = iqk_trellis4_signed(val, __vcmpne4(qh[2 * j + 1] & mask, 0));
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 0] = v0;
+    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 1] = v1;
+  }
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const float* dptr = (const float*)(x + (int64_t)i * stride);
+    const float d = dptr[0] * 1.01f;
+    const block_iq3_kt* bxi = (const block_iq3_kt*)(dptr + 1) + kbx0;
+    const int ib32 = threadIdx.x % 8;
+    const int ls = (bxi->scales[ib32 % 4] >> 4 * (ib32 / 4)) & 0xf;
+
+    x_df[i * kTileXK_Q8_0 + threadIdx.x % 8] = d * ls;
   }
 }
 
@@ -597,6 +746,29 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
     vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
+
+#define SGLANG_MMQ_TRAITS_KT(type_id, block, loader)                                                    \
+  template <>                                                                                           \
+  struct MmqTraits<type_id> {                                                                           \
+    static constexpr int kTileXK = kTileXK_Q8_0;                                                        \
+    static constexpr int kRowMeta = IQK_KT_ROW_META;                                                    \
+    static constexpr int kBlockBytes = sizeof(block);                                                   \
+    static constexpr int kAlignment = 4;                                                                \
+    template <int mmq_y, bool need_check>                                                               \
+    static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
+      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+    }                                                                                                   \
+    template <int mmq_x, int mmq_y>                                                                     \
+    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
+      vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                              \
+    }                                                                                                   \
+  }
+
+SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ1_KT_ID, block_iq1_kt, load_tiles_iq1_kt);
+SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ2_KT_ID, block_iq2_kt, load_tiles_iq2_kt);
+SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ3_KT_ID, block_iq3_kt, load_tiles_iq3_kt);
+
+#undef SGLANG_MMQ_TRAITS_KT
 
 template <int kType, int mmq_x>
 constexpr __host__ __device__ int mmq_shared_words() {

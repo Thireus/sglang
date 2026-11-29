@@ -25,8 +25,11 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     137: (0, 76, 4),  # IQ2_K
     144: (4, 136, 4),  # IQ4_KS
     145: (2, 70, 2),  # IQ2_KS
+    153: (4, 68, 4),  # IQ2_KT
+    154: (4, 100, 4),  # IQ3_KT
     156: (2, 102, 2),  # IQ3_KS
     157: (2, 86, 2),  # IQ2_KL
+    158: (4, 56, 4),  # IQ1_KT
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535
@@ -82,8 +85,8 @@ def gguf_moe_a8_vec(
     """Project packed GGUF experts, writing zero for every negative route.
 
     Inputs and uint8 packed weights [E, row, row_bytes] are contiguous; row_bytes
-    is ggml_row_size (IQ4_KS rows carry a 4-byte header, IQ2_KS, IQ3_KS and IQ2_KL
-    rows a 2-byte one). IDs are contiguous int32
+    is ggml_row_size (IQ4_KS and trellis rows carry a 4-byte header, IQ2_KS, IQ3_KS
+    and IQ2_KL rows a 2-byte one). IDs are contiguous int32
     local expert indices or negative sentinels; their total size is tokens * top_k.
     The down projection retains the original route shape with top_k=1.
     Quantization, vector reduction and output rounding match the AOT operation.

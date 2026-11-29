@@ -1,4 +1,5 @@
-"""GGUF MoE int8 tensor-core matmul (MMQ) for IQ2_S, IQ2_K, IQ4_KS, IQ2_KS, IQ3_KS and IQ2_KL experts.
+"""GGUF MoE int8 tensor-core matmul (MMQ) for IQ2_S, IQ2_K, IQ4_KS, IQ2_KS, IQ3_KS, IQ2_KL
+and trellis (IQ1_KT, IQ2_KT, IQ3_KT) experts.
 
 The device code is ported from ik_llama.cpp's MoE MMQ (``mmq_id``) path, see
 ``sgl_kernel/quantization/gguf_mma/mmq_id.cuh``. The op is a drop-in for the
@@ -24,8 +25,11 @@ GGUF_MOE_MMQ_TYPES = {
     137: (0, 76),  # IQ2_K
     144: (4, 136),  # IQ4_KS
     145: (2, 70),  # IQ2_KS
+    153: (4, 68),  # IQ2_KT
+    154: (4, 100),  # IQ3_KT
     156: (2, 102),  # IQ3_KS
     157: (2, 86),  # IQ2_KL
+    158: (4, 56),  # IQ1_KT
 }
 GGUF_MOE_MMQ_BLOCKS = (16, 32)
 # BLOCK 16 beat 32 on SM120 at every measured shape (RTX 5090, 3 types x 2 projections x 7 loads).

@@ -57,8 +57,18 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual((m.w13_type, m.w2_type), (22, 22))
 
     def test_the_ik_cold_types_parse(self):
-        """IQ2_K, IQ3_KS and IQ2_KL as the cold type of both tensors, and IQ3_KS next to IQ2_KL."""
-        for w13, w2 in ((137, 137), (156, 156), (157, 157), (156, 157)):
+        """IQ2_K, IQ3_KS, IQ2_KL and the trellis types as the cold type of both tensors,
+        and two types side by side."""
+        for w13, w2 in (
+            (137, 137),
+            (156, 156),
+            (157, 157),
+            (156, 157),
+            (153, 153),
+            (154, 154),
+            (158, 158),
+            (154, 153),
+        ):
             raw = copy.deepcopy(self.good)
             raw["cold_quant"]["ggml_type"].update(w1=w13, w3=w13, w2=w2)
             raw["cold_quant"]["row_bytes"].update(
@@ -89,6 +99,13 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(157, 2304), 776)
         self.assertEqual(cold_row_bytes(137, 5120), 1520)
         self.assertEqual(cold_row_bytes(137, 2304), 684)
+        # the trellis types: a 4-byte float a row
+        self.assertEqual(cold_row_bytes(153, 5120), 1364)
+        self.assertEqual(cold_row_bytes(153, 2304), 616)
+        self.assertEqual(cold_row_bytes(154, 5120), 2004)
+        self.assertEqual(cold_row_bytes(154, 2304), 904)
+        self.assertEqual(cold_row_bytes(158, 5120), 1124)
+        self.assertEqual(cold_row_bytes(158, 2304), 508)
         with self.assertRaises(HotColdManifestError):
             cold_row_bytes(23, 5120)
         with self.assertRaises(HotColdManifestError):

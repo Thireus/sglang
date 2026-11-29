@@ -137,12 +137,13 @@ class TestColdKernelChoice(CustomTestCase):
             self._sel(4096, 22, built=frozenset(), SGLANG_HOTCOLD_COLD_KERNEL="mmq")
 
     def test_the_ik_types_with_kernels_of_their_own(self):
-        """IQ2_K, IQ3_KS and IQ2_KL: the vector kernel up to the MMQ threshold and MMQ
-        above; a type SGLANG_GGUF_NATIVE_TYPES leaves out takes the dequantise path at
-        every size and in every mode; the switch governs no other type."""
-        built = BUILT | {137, 156, 157}
+        """IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ2_KT, IQ3_KT, IQ1_KT: the
+        vector kernel up to the MMQ threshold and MMQ above; a type
+        SGLANG_GGUF_NATIVE_TYPES leaves out takes the dequantise path at every size and
+        in every mode; the switch governs no other type."""
+        built = BUILT | {137, 153, 154, 156, 157, 158}
         none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
-        for qtype in (137, 156, 157):
+        for qtype in (137, 153, 154, 156, 157, 158):
             self.assertEqual(
                 {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
             )
