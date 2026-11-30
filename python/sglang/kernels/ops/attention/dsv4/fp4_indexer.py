@@ -22,6 +22,8 @@ INDEX_K_SLOT_BYTES = INDEX_K_PAYLOAD_BYTES.value + INDEX_K_SCALE_BYTES.value
 # Paged decode batches up to this many rows split all rows' tiles evenly over the GPU;
 # scores are bitwise identical to the per-row grid.
 _PAGED_BALANCED_MAX_BATCH = 4096
+# The masked kernel that skips empty tiles finds a tile's row among this many rows.
+_PAGED_MASKED_SKIP_MAX_BATCH = 128
 
 
 @triton.jit(do_not_specialize=["length"])
@@ -605,6 +607,7 @@ def fp4_index_logits_paged(
     candidate_mask: torch.Tensor | None = None,
     *,
     rows_per_request: int = 1,
+    skip_masked_tiles: bool = False,
 ) -> torch.Tensor:
     """Score visible compressed positions directly from the request table.
 
@@ -612,6 +615,8 @@ def fp4_index_logits_paged(
     are initialized. Consumers must use the current device-side lengths.
     The FP4 decoding and BF16 rounding are shared with the dense-slot path.
     Groups wider than one must contain consecutive rows of the same request.
+    ``skip_masked_tiles`` (SM12x): a tile the candidate mask empties is stored as
+    -inf without being scored; the stored values are the same.
     """
     assert q.dtype == torch.bfloat16 and q.shape[-1] == INDEX_HEAD_DIM
     assert table.dtype == torch.uint8 and table.ndim == 2
@@ -691,6 +696,26 @@ def fp4_index_logits_paged(
             HALF_D=INDEX_HEAD_DIM // 2,
             H=heads,
             num_warps=4,
+        )
+        return out
+    if (
+        skip_masked_tiles
+        and candidate_mask is not None
+        and batch <= _PAGED_MASKED_SKIP_MAX_BATCH
+        and current_arch().is_sm(12)
+    ):
+        _launch_fp4_index_logits_paged_masked_skip(
+            q,
+            weights,
+            req,
+            req_table,
+            lens,
+            table,
+            candidate_mask,
+            out,
+            page_size,
+            max_len,
+            ratio,
         )
         return out
     if batch <= _PAGED_BALANCED_MAX_BATCH:
@@ -1005,6 +1030,127 @@ def _launch_fp4_index_logits_paged_grouped_balanced(
         LANES=triton.next_power_of_2(group),
         BLOCK_L=block_l,
         BLOCK_G=triton.next_power_of_2(groups),
+        num_warps=num_warps,
+    )
+
+
+@triton.jit
+def _fp4_index_logits_paged_masked_skip_kernel(
+    q_ptr,
+    w_ptr,
+    req_ptr,
+    req_table_ptr,
+    lens_ptr,
+    table_ptr,
+    mask_ptr,
+    out_ptr,
+    B,
+    L,
+    page_size,
+    row_stride,
+    req_stride,
+    mask_stride,
+    out_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    H: tl.constexpr,
+    HALF_D: tl.constexpr,
+    RATIO: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    # A candidate mask keeps a few blocks of a long row, so most of its tiles hold
+    # no candidate: those are stored as -inf without loading or scoring anything.
+    # The tiles are dealt in a stride, program p taking tiles p, p + P, ..., so
+    # the tiles that do hold candidates spread over the programs wherever they sit.
+    rows = tl.arange(0, BLOCK_B)
+    tiles = tl.cdiv(
+        tl.minimum(tl.load(lens_ptr + rows, mask=rows < B, other=0), L), BLOCK_L
+    ).to(tl.int64)
+    ends = tl.cumsum(tiles, 0)
+    total = tl.sum(tiles, 0)
+    programs = tl.num_programs(0).to(tl.int64)
+    t = tl.program_id(0).to(tl.int64)
+    while t < total:
+        b = tl.sum((ends <= t).to(tl.int32), 0)
+        row_start = tl.sum(tl.where(rows < b, tiles, 0), 0)
+        n_vis = tl.minimum(tl.load(lens_ptr + b), L)
+        offs_l = (t - row_start) * BLOCK_L + tl.arange(0, BLOCK_L)
+        valid = offs_l < n_vis
+        valid = valid & tl.load(
+            mask_ptr + b * mask_stride + offs_l, mask=offs_l < n_vis, other=False
+        )
+        if tl.sum(valid.to(tl.int32), 0) > 0:
+            req = tl.load(req_ptr + b).to(tl.int64)
+            q_even, q_odd, w = _fp4_index_row_query(
+                q_ptr, w_ptr, b, stride_qb, stride_qh, stride_wb, H, HALF_D
+            )
+            slot = (
+                tl.load(
+                    req_table_ptr + req * req_stride + offs_l * RATIO,
+                    mask=valid,
+                    other=0,
+                ).to(tl.int64)
+                // RATIO
+            )
+            k_low, k_high = _fp4_index_k_tile(
+                table_ptr, slot, valid, page_size, row_stride, BLOCK_L, HALF_D
+            )
+            logit = _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, valid)
+            tl.store(out_ptr + b * out_stride + offs_l, logit, mask=offs_l < L)
+        else:
+            tl.store(
+                out_ptr + b * out_stride + offs_l,
+                tl.full((BLOCK_L,), float("-inf"), tl.float32),
+                mask=offs_l < L,
+            )
+        t += programs
+
+
+def _launch_fp4_index_logits_paged_masked_skip(
+    q,
+    weights,
+    req,
+    req_table,
+    lens,
+    table,
+    candidate_mask,
+    out,
+    page_size,
+    max_len,
+    ratio,
+    programs_per_sm=8,
+    num_warps=4,
+    block_l=128,
+):
+    batch, heads, _ = q.shape
+    _fp4_index_logits_paged_masked_skip_kernel[
+        (current_arch().num_sms * programs_per_sm,)
+    ](
+        q,
+        weights,
+        req,
+        req_table,
+        lens,
+        table,
+        candidate_mask,
+        out,
+        batch,
+        max_len,
+        page_size,
+        table.stride(0),
+        req_table.stride(0),
+        candidate_mask.stride(0),
+        out.stride(0),
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        H=heads,
+        HALF_D=INDEX_HEAD_DIM // 2,
+        RATIO=ratio,
+        BLOCK_L=block_l,
+        BLOCK_B=triton.next_power_of_2(batch),
         num_warps=num_warps,
     )
 

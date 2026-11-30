@@ -600,6 +600,53 @@ def test_verify_reuses_key_tiles_under_replay(ratio):
         torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
 
 
+@pytest.mark.skipif(_grouped_verify_arch != 12, reason="requires SM12x CUDA")
+@pytest.mark.parametrize("ratio", [1, 2])
+# 261 keys: every tile holds a candidate; 200000: most tiles hold none.
+@pytest.mark.parametrize("width", [261, 200000])
+def test_masked_scores_skip_empty_tiles(ratio, width):
+    """A candidate mask leaves most tiles of a long row empty: the kernel that
+    skips them must store what the balanced kernel stores, tile for tile."""
+    batch, tile = 12, 128
+    q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    device = q.device
+    req = torch.arange(batch, device=device, dtype=torch.int32) // 6
+    req_table = torch.zeros((2, width * ratio), device=device, dtype=torch.int32)
+    req_table[:, ::ratio] = (slots[::6] * ratio).to(torch.int32)
+    lens = lens.to(torch.int32)
+    row = torch.arange(batch, device=device)
+    # The candidate blocks of 8 keys: a few random ones and the newest keys.
+    torch.manual_seed(31)
+    keep = torch.rand((batch, (width + 7) // 8), device=device) < 0.01
+    keep[:, -3:] = True
+    mask = keep.repeat_interleave(8, dim=1)[:, :width].contiguous()
+    args = (q, weights, req, req_table, lens, table, PAGE_SIZE, width, ratio, mask)
+    fp4_index_logits_paged(*args, skip_masked_tiles=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fp4_index_logits_paged(*args, skip_masked_tiles=True)
+    for step, longest in enumerate((width, width // 3, 65, 0)):
+        lens.copy_((longest - row % 6 * 5).clamp_min(0))
+        if step == 2:
+            mask.fill_(False)
+        q.neg_()
+        actual.fill_(torch.nan)
+        graph.replay()
+        expected = fp4_index_logits_paged(*args)
+        # Both kernels write a row up to the end of its last tile, -inf where
+        # the row or the mask ends.
+        written = (
+            torch.arange(width, device=device)[None, :]
+            < ((lens + tile - 1) // tile * tile)[:, None]
+        )
+        assert torch.equal(
+            actual[written].view(torch.int32), expected[written].view(torch.int32)
+        )
+        visible = torch.arange(width, device=device)[None, :] < lens[:, None]
+        assert (actual[visible & ~mask] == -torch.inf).all().item()
+
+
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA persistent kernels")
 @pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("ratio,masked", [(1, False), (2, True)])

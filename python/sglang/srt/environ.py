@@ -2563,6 +2563,9 @@ class Envs:
     # Unmasked verify index scores load each key tile once for the rows of a
     # request: Hopper, and SM12x with the tiles shared out evenly over the GPU.
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
+    # SM12x decode and verify index scores under a candidate mask (the candidate
+    # consumers) store a tile without a candidate as -inf instead of scoring it.
+    SGLANG_OPT_DSV41_INDEXER_SKIP_EMPTY_TILES = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
