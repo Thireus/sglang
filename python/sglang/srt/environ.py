@@ -2527,6 +2527,12 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # Rows up to which a V4.1 forward on Blackwell takes the fused mHC post +
+    # combine + RMSNorm kernel; above it, post() and hc_combine_norm. The fused
+    # normalized rows match theirs to one bf16 ulp, not bit for bit, so the bound
+    # is part of the model's output. -1: the kernel's own bound (2048 since
+    # #53032, 1024 before it); 0: never the fused kernel.
+    SGLANG_OPT_DSV41_MHC_POST_COMBINE_MAX_ROWS = EnvInt(-1)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank

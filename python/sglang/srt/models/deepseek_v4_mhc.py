@@ -859,9 +859,28 @@ def _hip_flydsl_mega_mhc(
     return HcState(updated, pre, HcNormed(normalized), (next_pre, next_post, next_comb))
 
 
+def _decode_post_combine_max_rows() -> int:
+    """Rows up to which a forward takes the fused post + combine + RMSNorm kernel.
+
+    The kernel's own bound unless SGLANG_OPT_DSV41_MHC_POST_COMBINE_MAX_ROWS
+    lowers it. The fused normalized rows match post() + hc_combine_norm to one
+    bf16 ulp, not bit for bit: a build that moves the bound changes the output of
+    every forward between the old bound and the new one.
+    """
+    rows = envs.SGLANG_OPT_DSV41_MHC_POST_COMBINE_MAX_ROWS.get()
+    if rows < 0:
+        return DECODE_POST_COMBINE_MAX_ROWS
+    if rows > DECODE_POST_COMBINE_MAX_ROWS:
+        raise ValueError(
+            f"SGLANG_OPT_DSV41_MHC_POST_COMBINE_MAX_ROWS={rows} is above the "
+            f"fused kernel's bound of {DECODE_POST_COMBINE_MAX_ROWS} rows"
+        )
+    return rows
+
+
 def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
-        0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
+        0 < rows <= _decode_post_combine_max_rows()
         and get_platform().is_blackwell
         and cfg.pre_from_prev
         and cfg.mult == 4
