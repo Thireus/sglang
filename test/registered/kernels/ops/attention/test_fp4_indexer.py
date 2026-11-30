@@ -527,9 +527,57 @@ def test_fp4_paged_logits_replay(batch, ratio, width, masked):
                 )
 
 
+_grouped_verify_arch = (
+    torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+)
+
+
+@pytest.mark.skipif(_grouped_verify_arch != 12, reason="requires SM12x CUDA")
+@pytest.mark.parametrize("ratio", [1, 2])
+# 261 keys: fewer tiles than programs, one row a program; 70000: a few rows a
+# program; 200000: more tiles than programs, the request's rows share each tile.
+@pytest.mark.parametrize("width", [261, 70000, 200000])
+def test_verify_reuses_key_tiles_across_unequal_requests(ratio, width):
+    """A micro-batch mixes long and short requests: the grouped scores must equal
+    the ungrouped kernel's bit for bit on every row's visible columns."""
+    group, requests = 6, 3
+    batch = group * requests
+    q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    device = q.device
+    req = torch.arange(batch, device=device, dtype=torch.int32) // group
+    req_table = torch.zeros((requests, width * ratio), device=device, dtype=torch.int32)
+    req_table[:, ::ratio] = (slots[::group] * ratio).to(torch.int32)
+    lens = lens.to(torch.int32)
+    args = (q, weights, req, req_table, lens, table, PAGE_SIZE, width, ratio)
+    row = torch.arange(batch, device=device)
+    # One long request, one seven times shorter, one of a few keys; the rows of
+    # a request see one key more each, as the tokens of a verify block do.
+    longest = torch.tensor([width, width // 7, 5], device=device)[row // group]
+    unequal = (longest - (group - 1 - row % group)).clamp_min(0).to(torch.int32)
+    lens.copy_(unequal)
+    fp4_index_logits_paged(*args, rows_per_request=group)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fp4_index_logits_paged(*args, rows_per_request=group)
+    empty_middle = unequal.clone()
+    empty_middle[group : 2 * group] = 0
+    for step, lengths in enumerate(
+        (unequal, torch.full_like(unequal, width), empty_middle)
+    ):
+        lens.copy_(lengths)
+        if step:
+            q.neg_()
+        # Poison the buffer: nothing a consumer reads may be left from before.
+        actual.fill_(torch.nan)
+        graph.replay()
+        expected = fp4_index_logits_paged(*args)
+        visible = torch.arange(width, device=device)[None, :] < lens[:, None]
+        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
-    reason="requires Hopper CUDA",
+    _grouped_verify_arch not in (9, 12), reason="requires Hopper or SM12x CUDA"
 )
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_verify_reuses_key_tiles_under_replay(ratio):

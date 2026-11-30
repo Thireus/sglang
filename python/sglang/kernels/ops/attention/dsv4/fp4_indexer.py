@@ -638,6 +638,30 @@ def fp4_index_logits_paged(
         and batch % rows_per_request == 0
         and heads == 32
         and candidate_mask is None
+        and batch <= _PAGED_BALANCED_MAX_BATCH
+        and current_arch().is_sm(12)
+    ):
+        # SM12x shares the grouped tiles out evenly: a micro-batch mixes long and
+        # short requests, and a fixed number of CTAs per request starves the long one.
+        _launch_fp4_index_logits_paged_grouped_balanced(
+            q,
+            weights,
+            req,
+            req_table,
+            lens,
+            table,
+            out,
+            page_size,
+            max_len,
+            ratio,
+            rows_per_request,
+        )
+        return out
+    if (
+        1 < rows_per_request <= 16
+        and batch % rows_per_request == 0
+        and heads == 32
+        and candidate_mask is None
         and current_arch().is_sm(9)
     ):
         groups = batch // rows_per_request
@@ -844,6 +868,145 @@ def _fp4_index_logits_paged_grouped_kernel(
             visible = cols < tl.minimum(tl.load(lens + row), width)
             logits = _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, visible)
             tl.store(out + row * out_stride + cols, logits, cols < width)
+
+
+@triton.jit
+def _fp4_index_logits_paged_grouped_balanced_kernel(
+    q_ptr,
+    w_ptr,
+    req_ptr,
+    req_table_ptr,
+    lens_ptr,
+    table_ptr,
+    out_ptr,
+    G,
+    L,
+    page_size,
+    row_stride,
+    req_stride,
+    out_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    H: tl.constexpr,
+    HALF_D: tl.constexpr,
+    RATIO: tl.constexpr,
+    GROUP: tl.constexpr,
+    LANES: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    # The grouped kernel's unit of work, one key tile scored for the GROUP rows of
+    # a request, shared out like the balanced kernel's: every program takes an
+    # equal, contiguous share of all requests' tiles.
+    groups = tl.arange(0, BLOCK_G)
+    lanes = tl.arange(0, LANES)
+    group_lens = tl.load(
+        lens_ptr + groups[:, None] * GROUP + lanes[None, :],
+        mask=(groups[:, None] < G) & (lanes[None, :] < GROUP),
+        other=0,
+    )
+    tiles = tl.cdiv(tl.minimum(tl.max(group_lens, axis=1), L), BLOCK_L).to(tl.int64)
+    total = tl.sum(tiles, 0)
+    pid = tl.program_id(0).to(tl.int64)
+    programs = tl.num_programs(0).to(tl.int64)
+    # With fewer tiles than programs a tile's rows are dealt to several programs,
+    # each loading the keys itself: a short context keeps the ungrouped kernel's
+    # parallelism, and the keys are shared only once the tiles fill the GPU.
+    parts = tl.minimum(programs // tl.maximum(total, 1), GROUP)
+    rows_per_part = tl.cdiv(GROUP, tl.maximum(parts, 1))
+    parts = tl.cdiv(GROUP, rows_per_part)
+    dealt = parts > 1
+    start = tl.where(dealt, pid // parts, pid * total // programs)
+    end = tl.where(
+        dealt, tl.minimum(pid // parts + 1, total), (pid + 1) * total // programs
+    )
+    row_lo = tl.where(dealt, (pid % parts) * rows_per_part, 0)
+    row_hi = tl.minimum(row_lo + rows_per_part, GROUP)
+    g = tl.sum((tl.cumsum(tiles, 0) <= start).to(tl.int32), 0)
+    group_start = tl.sum(tl.where(groups < g, tiles, 0), 0)
+    t = start
+    while t < end:
+        first = g * GROUP
+        max_len = tl.minimum(
+            tl.max(tl.load(lens_ptr + first + lanes, lanes < GROUP, 0), 0), L
+        )
+        group_end = group_start + tl.cdiv(max_len, BLOCK_L)
+        stop = tl.minimum(group_end, end)
+        request = tl.load(req_ptr + first).to(tl.int64)
+        for tile in range(t, stop):
+            cols = (tile - group_start) * BLOCK_L + tl.arange(0, BLOCK_L)
+            valid = cols < max_len
+            slots = (
+                tl.load(
+                    req_table_ptr + request * req_stride + cols * RATIO, valid, 0
+                ).to(tl.int64)
+                // RATIO
+            )
+            k_low, k_high = _fp4_index_k_tile(
+                table_ptr, slots, valid, page_size, row_stride, BLOCK_L, HALF_D
+            )
+            for offset in range(row_lo, row_hi):
+                row = first + offset
+                q_even, q_odd, w = _fp4_index_row_query(
+                    q_ptr, w_ptr, row, stride_qb, stride_qh, stride_wb, H, HALF_D
+                )
+                visible = cols < tl.minimum(tl.load(lens_ptr + row), L)
+                logits = _fp4_index_logits_from_k(
+                    q_even, q_odd, w, k_low, k_high, visible
+                )
+                tl.store(out_ptr + row * out_stride + cols, logits, cols < L)
+        t = stop
+        g += 1
+        group_start = group_end
+
+
+def _launch_fp4_index_logits_paged_grouped_balanced(
+    q,
+    weights,
+    req,
+    req_table,
+    lens,
+    table,
+    out,
+    page_size,
+    max_len,
+    ratio,
+    group,
+    programs_per_sm=8,
+    num_warps=4,
+    block_l=128,
+):
+    batch, heads, _ = q.shape
+    groups = batch // group
+    _fp4_index_logits_paged_grouped_balanced_kernel[
+        (current_arch().num_sms * programs_per_sm,)
+    ](
+        q,
+        weights,
+        req,
+        req_table,
+        lens,
+        table,
+        out,
+        groups,
+        max_len,
+        page_size,
+        table.stride(0),
+        req_table.stride(0),
+        out.stride(0),
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        H=heads,
+        HALF_D=INDEX_HEAD_DIM // 2,
+        RATIO=ratio,
+        GROUP=group,
+        LANES=triton.next_power_of_2(group),
+        BLOCK_L=block_l,
+        BLOCK_G=triton.next_power_of_2(groups),
+        num_warps=num_warps,
+    )
 
 
 @triton.jit
