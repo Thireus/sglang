@@ -621,8 +621,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 # Input-replicated / non-output-sharded parameters (such as GPTQ
                 # g_idx RowvLLMParameter) do not define output_dim and must pass
                 # straight through to the underlying loader instead of splitting.
-                if getattr(param, "output_dim", None) is None and not isinstance(
-                    param, PerTensorScaleParameter
+                # A GGUF qweight_type has no output_dim either, but it is not one
+                # of them: it holds one type code per logical shard and takes the
+                # broadcast below (the underlying loader refuses a tuple shard id).
+                if (
+                    getattr(param, "output_dim", None) is None
+                    and not isinstance(param, PerTensorScaleParameter)
+                    and not getattr(param, "is_gguf_weight_type", False)
                 ):
                     return original_weight_loader(param, loaded_weight, loaded_shard_id)
 

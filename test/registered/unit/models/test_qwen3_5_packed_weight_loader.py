@@ -121,6 +121,60 @@ class TestMakePackedWeightLoader(unittest.TestCase):
         self.assertEqual(calls[2][1].shape[0], 64)
 
     # ------------------------------------------------------------------ #
+    #  GGUF weight type: one code per logical shard                       #
+    # ------------------------------------------------------------------ #
+
+    def test_gguf_weight_type_broadcast(self):
+        """A GGUF qweight_type has no output_dim, yet it must not take the
+        pass-through of the input-replicated parameters: its one type code
+        goes to every logical shard, never to the original loader as a tuple
+        (MergedColumnParallelLinear.weight_loader refuses that for GGUF)."""
+        module = _make_mock_module(output_sizes=[128, 128, 64, 64])
+        param = torch.nn.Parameter(
+            torch.empty(4, dtype=torch.uint8), requires_grad=False
+        )
+        param.is_gguf_weight_type = True
+        self.assertIsNone(getattr(param, "output_dim", None))
+
+        for type_code in (torch.tensor(26), torch.tensor([26])):  # 0-d and [1]
+            calls = []
+
+            def original_loader(p, chunk, shard_id):
+                calls.append((shard_id, chunk.clone()))
+
+            loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
+                module, original_loader
+            )
+            loader(param, type_code, loaded_shard_id=(0, 1, 2))
+
+            self.assertEqual([shard_id for shard_id, _ in calls], [0, 1, 2])
+            for _, chunk in calls:
+                self.assertEqual(chunk.shape, torch.Size([1]))
+                self.assertEqual(chunk.item(), 26)
+
+    def test_no_output_dim_passthrough(self):
+        """A parameter without output_dim that is neither a per-tensor scale
+        nor a GGUF weight type (GPTQ g_idx) reaches the original loader whole,
+        with its tuple shard id."""
+        module = _make_mock_module(output_sizes=[128, 128, 64, 64])
+        param = torch.nn.Parameter(
+            torch.zeros(256, dtype=torch.int32), requires_grad=False
+        )
+        self.assertIsNone(getattr(param, "output_dim", None))
+
+        calls = []
+
+        def original_loader(p, loaded_weight, shard_id):
+            calls.append((shard_id, tuple(loaded_weight.shape)))
+
+        loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
+            module, original_loader
+        )
+        loader(param, torch.zeros(256, dtype=torch.int32), loaded_shard_id=(0, 1, 2))
+
+        self.assertEqual(calls, [((0, 1, 2), (256,))])
+
+    # ------------------------------------------------------------------ #
     #  Passthrough for non-tuple shard_id                                 #
     # ------------------------------------------------------------------ #
 
