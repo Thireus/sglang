@@ -80,6 +80,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     copy_metadata,
     expand_index_page_table,
     maybe_copy_inplace,
+    sm120_needs_deep_gemm_schedule,
 )
 from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPController
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
@@ -1674,11 +1675,13 @@ class DeepseekV4AttnBackend(
             use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
-            force_deep_gemm_metadata=(
-                # The c1/c2 full top-k always calls this kernel;
-                # SGLANG_FP8_PAGED_MQA_LOGITS_TORCH (on for SM120) drops its schedule.
-                (self.enable_deepseek_v4_fp4_indexer or compress_ratio in (1, 2))
-                and get_platform().is_sm120
+            force_deep_gemm_metadata=sm120_needs_deep_gemm_schedule(
+                compress_ratio=compress_ratio,
+                is_sm120=get_platform().is_sm120,
+                fp4_indexer=self.enable_deepseek_v4_fp4_indexer,
+                # The c1/c2 full top-k calls this kernel only where it decodes
+                # with DeepGEMM; SM12x decodes from the Triton paged scores.
+                deep_gemm_decode=self.full_topk_indexer.use_deep_gemm_decode,
             ),
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
