@@ -165,6 +165,26 @@ DEEP_GEMM_VARLEN_MIN_ROWS = 96
 DEEP_GEMM_VARLEN_MAX_ROWS = 29039
 
 
+def sm120_needs_deep_gemm_schedule(
+    *,
+    compress_ratio: int,
+    is_sm120: bool,
+    fp4_indexer: bool,
+    deep_gemm_decode: bool,
+) -> bool:
+    """Whether SM120 paged indexer metadata must carry DeepGEMM's own schedule.
+
+    SGLANG_FP8_PAGED_MQA_LOGITS_TORCH (on for SM120) drops the schedule, so the
+    callers of DeepGEMM's SM120 FP4 paged kernel force it back: the fp4 indexer,
+    and the ratio-1/2 full top-k where it decodes with that kernel. The Triton
+    paged decode reads no schedule, and a forced one is a kernel replayed for
+    nothing in every decode and verify graph.
+    """
+    if not is_sm120:
+        return False
+    return fp4_indexer or (compress_ratio in (1, 2) and deep_gemm_decode)
+
+
 @dataclass
 class NonPagedIndexerPlan:
     page_table: torch.Tensor
