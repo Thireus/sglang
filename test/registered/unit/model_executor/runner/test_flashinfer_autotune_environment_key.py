@@ -88,7 +88,8 @@ class TestFlashinferEnvironmentKey(CustomTestCase):
                     moe=SimpleNamespace(moe_runner_backend="flashinfer_mxfp4")
                 ),
                 get_parallel=lambda: parallel,
-                get_flashinfer_autotune_skip_ops=lambda _: set(),
+                # no runner argument since upstream's managed tactic store
+                get_flashinfer_autotune_skip_ops=lambda: set(),
             ),
             patch.object(
                 autotune.torch.cuda, "get_device_capability", return_value=(12, 0)

@@ -219,6 +219,10 @@ class TestScheduler(CustomTestCase):
         s.invariant_checker = Mock()
         s.policy = Mock()
         s.policy.shortest_prefill_chunk_limit.return_value = None
+        # The tail-aware policy may cap the pass's prefill tokens and bound the
+        # active requests (upstream's UniBoost): neither here.
+        s.policy.prefill_token_budget.return_value = None
+        s.policy._bounded_active = False
         # The waiting list takes calc_priority's order since upstream #43910.
         s.policy.calc_priority.side_effect = lambda queue, *a, **k: list(queue)
         s.processed_tokens_counter = 0

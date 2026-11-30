@@ -72,8 +72,10 @@ class _Engine:
         set_global_server_args_for_scheduler(
             ServerArgs(model_path="dummy", page_size=PAGE)
         )
+        # The table is built from its row width (upstream #53249), not a context
+        # length it widens itself.
         self.pool = ReqToTokenPool(
-            size=4, max_context_len=1 << 17, device="cpu", enable_memory_saver=False
+            size=4, row_width=1 << 17, device="cpu", enable_memory_saver=False
         )
         kv = SWAKVPool(
             size=full_slots,

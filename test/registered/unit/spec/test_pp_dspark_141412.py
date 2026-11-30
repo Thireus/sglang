@@ -105,7 +105,9 @@ class TestPoolAt141412(CustomTestCase):
 
     def test_swa_cap_and_no_inflation_and_the_draft_priced_on_the_last_stage(self):
         for rank in range(3):
-            self.assertEqual(self._sized(rank, lambda p: p.swa_cap_tokens), 81920)
+            # 81,920 before upstream #53464 (one decode-ahead bound for every
+            # launch: 267 rows a request against 256, one page more in all).
+            self.assertEqual(self._sized(rank, lambda p: p.swa_cap_tokens), 82176)
             self.assertEqual(self._sized(rank, lambda p: p._spec_infl), 1.0)
         kv = self._sized(0, lambda p: p._get_paged_kv_bytes_per_token())
         self.assertEqual(self._sized(0, lambda p: p.bytes_per_swa_token), kv * 14)

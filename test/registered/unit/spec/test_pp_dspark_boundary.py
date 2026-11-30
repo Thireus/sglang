@@ -17,7 +17,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
 from sglang.srt.model_executor.runner.decode_family_dispatch import DecodeFamilyDispatch
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -219,23 +219,26 @@ class TestGraphFamilies(CustomTestCase):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import PaddingPolicy
 
         self.assertTrue(hasattr(mod, "build_decode_registry"))
-        registry = mod.build_decode_registry(
-            device="cpu",
-            max_bs=9,
-            max_num_token=54,
-            seq_len_fill_value=1,
-            cache_loc_dtype=torch.int64,
-            enable_mamba_track=False,
-            is_encoder_decoder=False,
-            encoder_len_fill_value=0,
-            enable_num_token_non_padded=False,
-            require_gathered_buffer=False,
-            enable_prefill_cp=False,
-            require_mlp_tp_gather=False,
-            attn_tp_sharded_fn=lambda n: False,
-            num_dp_ranks=1,
-            source=None,
-        )
+        # The registry sizes its DP buffers from the published topology
+        # (dp_capacity_for, upstream's elastic EP ceiling).
+        with published_topology(pp_size=3):
+            registry = mod.build_decode_registry(
+                device="cpu",
+                max_bs=9,
+                max_num_token=54,
+                seq_len_fill_value=1,
+                cache_loc_dtype=torch.int64,
+                enable_mamba_track=False,
+                is_encoder_decoder=False,
+                encoder_len_fill_value=0,
+                enable_num_token_non_padded=False,
+                require_gathered_buffer=False,
+                enable_prefill_cp=False,
+                require_mlp_tp_gather=False,
+                attn_tp_sharded_fn=lambda n: False,
+                num_dp_ranks=1,
+                source=None,
+            )
         for name in ("positions", "req_pool_indices", "out_cache_loc"):
             self.assertIs(
                 registry.get_slot(name).padding_policy, PaddingPolicy.ZERO, name

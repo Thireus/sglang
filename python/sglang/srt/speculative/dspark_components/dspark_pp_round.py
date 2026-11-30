@@ -21,6 +21,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule
+from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockResult,
     make_next_draft_input,
@@ -47,7 +48,7 @@ from sglang.srt.speculative.dspark_components.dspark_pp_verify_schedule import (
 from sglang.srt.speculative.dspark_components.dspark_switch import DsparkPPSwitch
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyResult
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang.srt.speculative.spec_utils import GrammarTree, build_grammar_vocab_mask
+from sglang.srt.speculative.spec_utils import GrammarTree
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -204,6 +205,12 @@ class DSparkPPLastStage:
         bs = len(batch.seq_lens)
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
+        # The verify's sampling stages, in the single-stage step's order: the route
+        # before the launch, the grammar mask and the adjustments after it, the
+        # accept, then the commit of the per-request state.
+        verify = worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         verify_ids_2d = relay.tokens.to(worker.device, dtype=torch.int64)
         draft_tokens = verify_ids_2d[:, 1:]
         seq_lens_cpu = batch.seq_lens_cpu
@@ -217,24 +224,22 @@ class DSparkPPLastStage:
             draft_input=relay.alloc_state,
             verify_ids_2d=verify_ids_2d,
             verify_window=verify_window,
-            sampling_info=sampling_info,
             pp_proxy_tensors=pp_proxy_tensors,
             # A scheduled verify: the rows past a request's length skip the routed
             # experts on every stage, and the accept below never reads them.
             moe_row_mask=relay_row_mask(relay, bs, self.width, worker.device),
         )
         logits_output = target_verify.logits_output
+        verify.build_grammar_mask(
+            grammar_tree, logits_output=logits_output, barrier=None
+        )
         target_logits = logits_output.next_token_logits
-        if batch.has_grammar:
-            grammar_mask = build_grammar_vocab_mask(
-                reqs=batch.reqs,
-                tree=grammar_tree,
-                sampling_info=sampling_info,
-                device=target_logits.device,
-                barrier=None,
+        if sampling_info is not None:
+            # Penalty, grammar mask, logit_bias and the custom processors, on the
+            # rows of the block; a scheduled verify's masked rows are never read.
+            target_logits, sampling_info = verify.adjust(
+                target_logits, verify_ids_2d, positions=verify_window.positions_2d
             )
-            if grammar_mask is not None:
-                grammar_mask.apply(target_logits)
         accept = executor.accept_and_finalize(
             folded_accept=False,
             bs=bs,
@@ -244,6 +249,7 @@ class DSparkPPLastStage:
                 rids, seq_lens_cpu, draft_tokens, sampling_info, target_logits
             ),
             sampling_info=sampling_info,
+            route=verify.route,
             draft_input=relay.alloc_state,
             layout=_cutoff_layout(relay),
             prefix_lens=prefix_lens,
@@ -252,6 +258,13 @@ class DSparkPPLastStage:
                 worker, sampling_info
             ),
         )
+        if batch.sampling_info is not None:
+            # The penalties' per-request state takes the accepted tokens. A round
+            # that returns logprobs runs plain, so none are computed here.
+            verify.commit(
+                VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
+                logits_output=logits_output,
+            )
         # This stage holds a hasher too: no layer here reads it, but it runs in every
         # forward, and one code path commits on all three stages.
         worker.model_runner.ngram_embedding_manager.update_after_verify(

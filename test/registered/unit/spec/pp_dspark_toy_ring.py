@@ -42,6 +42,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -379,6 +380,10 @@ class ToyTargetWorker:
             ),
             attn_backend=SimpleNamespace(make_forward_metadata_from_raw_verify=None),
             sampling_observer=None,
+            # The verify plans its sampling stages through the runner's pipeline
+            # (upstream #52184, #52406); the toy batch has no sampling info, so
+            # the plan adjusts nothing and commits nothing.
+            sampling_pipeline=SamplingPipeline(sampler=None, watermark=None),
             device="cpu",
             model=None,
         )
@@ -448,6 +453,11 @@ class ToyStage(SchedulerPPMixin):
         self.copy_stream_ctx = nullcontext()
         # No unified memory: the loop's stage-capacity agreement stays off (upstream #49301).
         self.token_to_kv_pool_allocator = None
+        # The first stage asks the flush wrapper each turn whether a cache flush
+        # waits for an idle pipeline (upstream #51780): never on the toy ring.
+        self.flush_wrapper = SimpleNamespace(
+            prepare_pp_probe=lambda vote: False, finish_pp_probe=lambda idle: None
+        )
         self.waiting: List[ToyReq] = []
         self.iterations = 0
         self.verify_log: List[tuple] = []
@@ -852,6 +862,9 @@ class ToyRing:
                 out_cache_loc=batch.out_cache_loc,
                 capture_hidden_mode=verify_input.capture_hidden_mode,
                 moe_verify_row_mask=verify_input.moe_row_mask,
+                # The verify marks its pre-planned batch instead of passing
+                # skip_attn_backend_init (upstream #50803); a toy plans nothing.
+                mark_forward_metadata_ready=lambda *a, **k: None,
             )
             assert verify_input.capture_hidden_mode == CaptureHiddenMode.FULL
             return forward_batch, False

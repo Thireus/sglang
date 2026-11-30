@@ -291,7 +291,10 @@ class TestDenseBlocksPrefill(SelectionChecks, CustomTestCase):
             req_to_token=None,
             candidate_topk_blocks=self.TOPK_BLOCKS,
             candidate_block_size=BLOCK,
-            use_deep_gemm_prefill=True,
+            # One flag became two with upstream's Hopper prefill path: SM100 and
+            # SM12x publish and consume on DeepGEMM, as use_deep_gemm_prefill did.
+            use_deep_gemm_publish=True,
+            use_deep_gemm_consume=True,
         )
 
     def _publish(self, backend, data, inputs, logits, cuts, seed=0):

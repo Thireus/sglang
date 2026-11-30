@@ -75,8 +75,12 @@ class TestPipelineBudget(CustomTestCase):
             return DSV4PoolConfigurator(kvc)
 
     def test_swa_cap_is_the_launchs(self):
-        """QA fix 2: 64,512 is the plain launch; this one is 81,920."""
-        self.assertEqual(self._planner(rank=2).swa_cap_tokens, 81920)
+        """QA fix 2: 64,512 is the plain launch; this one is 82,176. It was
+        81,920 while a non-overlap speculative step reserved one page per request;
+        upstream #53464 sizes every decode's write-ahead with one bound, twice the
+        block plus a page less one (267 against 256 rows a request here), and the
+        cap rounds up one page."""
+        self.assertEqual(self._planner(rank=2).swa_cap_tokens, 82176)
         plain = self._planner(rank=2, spec=None, width=None, relay=False)
         self.assertEqual(plain.swa_cap_tokens, 64512)
 
