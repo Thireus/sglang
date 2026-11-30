@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    amax8_varlen,
     amax_topk_blocks,
     candidate_block_mask,
     candidate_row_lens,
@@ -50,6 +52,14 @@ if TYPE_CHECKING:
 # A compact DeepGEMM call packs one contiguous K range per query. Bound the
 # repeated K, including requests in the batch with disjoint candidate sets.
 _MAX_COMPACT_PREFILL_KEYS = 1 << 16
+# Scores (a request's rows in the tile x its positions) from which the fused
+# block top-k of SGLANG_OPT_DSV41_FUSED_PUBLISH_BLOCK_TOPK replaces masked_fill +
+# torch.topk. RTX 5090: 0.46 ms against 1.08 at 1024 x 65536 and 1.96 against
+# 8.86 at 512 x 1048576; 0.59 against 0.63 at the bound (2048 x 16384), below
+# which both are launch-bound at about 0.3 ms.
+_FUSED_BLOCK_TOPK_MIN_SCORES = 1 << 25
+# top-k v2 selects at most this many keys of a row
+_FUSED_BLOCK_TOPK_MAX_BLOCKS = 2048
 
 
 class BlockIds(CandidateMetadata, msgspec.Struct):
@@ -91,6 +101,16 @@ class DenseBlocksBackend:
         self.use_deep_gemm_publish = use_deep_gemm_publish
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
+        self.use_fused_publish_block_topk = (
+            use_deep_gemm_publish
+            and not use_sm90_deep_gemm_consume
+            and candidate_block_size == CANDIDATE_BLOCK_SIZE
+            and 0 < candidate_topk_blocks <= _FUSED_BLOCK_TOPK_MAX_BLOCKS
+            and envs.SGLANG_OPT_DSV41_FUSED_PUBLISH_BLOCK_TOPK.get()
+            and get_platform().is_sm120
+        )
+        if self.use_fused_publish_block_topk and req_to_token.is_cuda:
+            _prewarm_fused_block_topk(req_to_token.device)
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -192,6 +212,7 @@ class DenseBlocksBackend:
             topk_blocks=self.topk_blocks,
             block_size=self.block_size,
             fast_block_topk=self.use_sm90_deep_gemm_consume,
+            fused_block_topk=self.use_fused_publish_block_topk,
         )
         data.write_selection(selected, inputs)
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
@@ -361,6 +382,7 @@ def _publish_prefill_blocks(
     topk_blocks: int,
     block_size: int,
     fast_block_topk: bool = False,
+    fused_block_topk: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     selected = data.empty_selection(topk)
     width = min(topk_blocks, -(-max(data.lens_per_request, default=0) // block_size))
@@ -383,6 +405,11 @@ def _publish_prefill_blocks(
                 blocks=blocks[tile],
                 topk_blocks=topk_blocks,
                 block_size=block_size,
+                fused_above=(
+                    topk
+                    if fused_block_topk and block_size == CANDIDATE_BLOCK_SIZE
+                    else None
+                ),
             )
         topk_ragged(
             logits,
@@ -429,9 +456,22 @@ def _publish_tile_blocks(
     blocks: torch.Tensor,
     topk_blocks: int,
     block_size: int,
+    fused_above: Optional[int] = None,
 ) -> None:
+    """``fused_above``: a request whose rows all see more than this many positions
+    (its consumers then sort their selection, so they take the set of blocks from
+    here and not their order) and whose scores reach
+    _FUSED_BLOCK_TOPK_MIN_SCORES takes _fused_request_block_ids."""
     lens = data.compress_lens[tile]
-    for rows, lc in _requests_in_tile(data, tile):
+    for rows, lc, request_rows in _requests_in_tile(data, tile):
+        if (
+            fused_above is not None
+            # a row sees at least the newest row's positions less the request's rows
+            and lc - request_rows > fused_above
+            and (rows.stop - rows.start) * lc >= _FUSED_BLOCK_TOPK_MIN_SCORES
+        ):
+            _fused_request_block_ids(logits[rows], lens[rows], blocks[rows])
+            continue
         scores = logits[rows, :lc]
         scores.masked_fill_(
             torch.arange(lc, device=logits.device)[None, :] >= lens[rows, None],
@@ -444,6 +484,53 @@ def _publish_tile_blocks(
             block_size=block_size,
         )
         blocks[rows, : ids.shape[1]] = ids
+
+
+def _fused_request_block_ids(
+    logits: torch.Tensor, lens: torch.Tensor, out: torch.Tensor
+) -> None:
+    """select_candidate_block_ids of one request's rows into ``out`` ``[rows, k]``
+    (-1 filled) by the fused block maximum and top-k v2 instead of masked_fill +
+    torch.topk over rows x positions. The same blocks, largest maximum first:
+    top-k v2 runs with index-ordered ties, so among equal maxima at the k-th
+    place the smaller ids are kept, as torch.topk keeps them. Only the order of
+    blocks whose maxima are equal is not torch.topk's. ``logits`` is read up to
+    each row's ``lens`` and not written."""
+    block = CANDIDATE_BLOCK_SIZE
+    nblocks = (lens + (block - 1)) // block
+    # block maxima, the newest block +inf; nothing past a row's blocks is written
+    # or read (top-k v2 needs stride % 4 == 0)
+    keys = logits.new_empty(
+        (logits.shape[0], -(-logits.shape[1] // (4 * block)) * 4), dtype=torch.float32
+    )
+    amax8_varlen(logits, lens, out=keys)
+    topk_transform_ragged_v2(
+        keys,
+        nblocks,
+        out_offsets=torch.zeros_like(nblocks),
+        out_indices=out,
+        deterministic=True,
+    )
+    ids = out.to(torch.int64)
+    # -0.0 as +0.0: equal to torch.topk
+    maxima = keys.gather(1, ids.clamp_min(0)) + 0.0
+    drop = (ids < 0) | ~(maxima > -torch.inf)
+    # the float order as integers, then one sort: the largest maximum first and
+    # the smaller id first among equal maxima
+    bits = maxima.view(torch.int32).to(torch.int64)
+    order = torch.where(bits >= 0, bits, -(bits & 0x7FFFFFFF) - 1)
+    padding = torch.iinfo(torch.int64).max
+    key = (((-order - 1) << 32) | ids).masked_fill(drop, padding).sort(dim=-1).values
+    out.copy_((key & 0xFFFFFFFF).masked_fill(key == padding, -1))
+
+
+def _prewarm_fused_block_topk(device: torch.device) -> None:
+    """Build the block maximum and index-ordered top-k v2 modules at load
+    instead of in the first long prefill."""
+    logits = torch.zeros((1, FLAT_LOGITS_WIDTH_ALIGN), device=device)
+    lens = torch.full((1,), FLAT_LOGITS_WIDTH_ALIGN, dtype=torch.int32, device=device)
+    out = torch.full((1, 4), -1, dtype=torch.int32, device=device)
+    _fused_request_block_ids(logits, lens, out)
 
 
 def _consume_prefill_blocks(
@@ -482,7 +569,7 @@ def _consume_tile_blocks(
 ) -> None:
     lens = data.compress_lens[tile]
     starts = data.request_starts[tile]
-    for rows, lc in _requests_in_tile(data, tile):
+    for rows, lc, _ in _requests_in_tile(data, tile):
         # Columns past a row's length hold garbage; topk_among_blocks drops them.
         # The slice is block-aligned (the tile is), so the op gathers in place.
         positions = topk_among_blocks(
@@ -501,10 +588,12 @@ def _consume_tile_blocks(
 
 
 def _requests_in_tile(data: DeepGEMMPrefillData, tile: slice):
+    """Per request with rows in the tile: its row slice there, its visible
+    positions at its newest row, and its query rows in the whole forward."""
     start = 0
     for num_rows, lc in zip(data.rows_per_request, data.lens_per_request):
         end = start + num_rows
         begin, stop = max(start, tile.start), min(end, tile.stop)
         if begin < stop and lc > 0:
-            yield slice(begin - tile.start, stop - tile.start), lc
+            yield slice(begin - tile.start, stop - tile.start), lc, num_rows
         start = end

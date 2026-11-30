@@ -2554,6 +2554,12 @@ class Envs:
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
+    # SM12x: in prefill the candidate source picks the blocks of a request whose
+    # rows all see more than index_topk positions by the fused block maximum and
+    # top-k v2 (index-ordered ties) instead of masked_fill + torch.topk over rows
+    # x positions. The same blocks in the same order; only the order of blocks
+    # with equal maxima is not torch.topk's.
+    SGLANG_OPT_DSV41_FUSED_PUBLISH_BLOCK_TOPK = EnvBool(False)
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
