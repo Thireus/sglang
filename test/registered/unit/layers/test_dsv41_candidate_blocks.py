@@ -8,6 +8,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids,
     topk_among_blocks,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4 import v41_indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
@@ -166,6 +167,7 @@ class TestDecodeScoresPagedOnSm12x(CustomTestCase):
             q, weights, req, req_to_token, lens, table, pages, lmax, *rest, **kwargs
         ):
             calls.append("paged")
+            self.paged_kwargs = kwargs
             return torch.zeros(req.shape[0], lmax)
 
         def per_position(q, weights, slots, lens, table, pages):
@@ -213,6 +215,16 @@ class TestDecodeScoresPagedOnSm12x(CustomTestCase):
         self.assertEqual(calls, ["paged"])
         self.assertIsInstance(d, scoring.PagedDecodeScores)
         self.assertIsNotNone(d.plan)
+
+    def test_sm12x_passes_the_empty_tile_switch(self):
+        # Off by default: the masked scorers keep the balanced kernel.
+        switch = envs.SGLANG_OPT_DSV41_INDEXER_SKIP_EMPTY_TILES
+        self._decode_scores(is_sm90=False, is_sm120=True)
+        self.assertIs(self.paged_kwargs["skip_masked_tiles"], False)
+        with switch.override(True):
+            self._decode_scores(is_sm90=False, is_sm120=True)
+        self.assertIs(self.paged_kwargs["skip_masked_tiles"], True)
+        self.assertEqual(self.paged_kwargs["rows_per_request"], 1)
 
     def test_other_devices_score_per_position(self):
         calls, d = self._decode_scores(is_sm90=False, is_sm120=False)

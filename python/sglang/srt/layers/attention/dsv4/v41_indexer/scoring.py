@@ -671,6 +671,7 @@ def decode_scores(
                 and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
                 else 1
             ),
+            skip_masked_tiles=envs.SGLANG_OPT_DSV41_INDEXER_SKIP_EMPTY_TILES.get(),
         )
         return PagedDecodeScores(
             bs=bs,
