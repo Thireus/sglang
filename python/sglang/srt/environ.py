@@ -2270,6 +2270,20 @@ class Envs:
     # tensor larger than this many MiB of dense weights is dequantised and
     # multiplied in runs of rows.
     SGLANG_GGUF_DEQUANT_SCRATCH_MB = EnvInt(1024)
+    # The ik_llama.cpp types that multiply straight from the packed rows where a
+    # layer has such a kernel: IQ2_K, IQ3_KS and IQ2_KL in a hot/cold cold tier, in
+    # an all-GGUF MoE layer (the vector kernel up to 64 tokens, MMQ above) and in a
+    # dense layer at decode-size batches (the vector kernel). "all" is every one of
+    # them, "none" sends them back to dequantise-and-multiply, a comma separated
+    # list of names keeps only those on their kernels. Every other layer kind and
+    # shape takes the dequantise path whatever this says. The kernels round the
+    # activations to 8 bits a 32 values, as the classic types' kernels do, so the
+    # two paths do not give the same bits.
+    SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
+    # A dense layer of such a type runs the vector kernel up to this many rows of
+    # input and dequantise-and-multiply above: the vector kernel costs a pass over
+    # the packed matrix a row, the dequantise path one pass and a dense matmul.
+    SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in

@@ -29,19 +29,12 @@ namespace sglang {
 namespace gguf {
 namespace dequant {
 
-// ggml-common.h of ik_llama.cpp 7c1deaf3 (iq2nl_values and iq4k_values are in iqk_types.cuh).
-static const __device__ int8_t iq3nl_values[16] = {-63, -40, -23, -10, 1, 13, 28, 47, -59, -36, -19, -6, 5, 17, 32, 51};
-
+// ggml-common.h of ik_llama.cpp 7c1deaf3 (iq2nl_values, iq3nl_values, iq4k_values and
+// iq2kl_values are in iqk_types.cuh, shared with the matmul kernels).
 static const __device__ int8_t iq5nl_values[64] = {
     -126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36,  -30,  -24,  -18, -12, -6,  -1,  5,   11,  17,  23,  29,
     36,   43,   51,   59,  68,  77,  87,  97,  109, 121, -124, -112, -101, -90, -81, -72, -63, -55, -48, -41, -34, -28,
     -22,  -16,  -10,  -4,  1,   7,   13,  19,  25,  31,  38,   45,   53,   61,  70,  79,  89,  99,  111, 123};
-
-// A pair of int8 values an entry: the low byte is the first value.
-static const __device__ uint16_t iq2kl_values[32] = {0xe9c1, 0x0dc1, 0xc1d8, 0xf6d8, 0x0dd8, 0x2fd8, 0xd8e9, 0xe9e9,
-                                                     0x01e9, 0x0de9, 0x1ce9, 0xc1f6, 0x01f6, 0x0df6, 0x2ff6, 0xe901,
-                                                     0xf601, 0x0101, 0x0d01, 0x1c01, 0xd80d, 0xe90d, 0xf60d, 0x010d,
-                                                     0x0d0d, 0xc11c, 0xe91c, 0x011c, 0x1c1c, 0x2f1c, 0xe92f, 0x0d2f};
 
 // ---------------------------------------------------------------------------------------- K
 
@@ -86,7 +79,7 @@ struct Format<138> {
     const int s = blk[6 + ib];
     const int mag = 2 * (h ? s >> 4 : s & 0x0F) + 1;
     const float dl = d * static_cast<float>(((sh >> bit) & 1) ? -mag : mag);
-    const int8_t* values = iq3nl_values + (((extra >> bit) & 1) << 3);
+    const int8_t* values = iqk_iq3nl_values + (((extra >> bit) & 1) << 3);
     const int j0 = 16 * h + 8 * (u & 1);
     const uint8_t* qs = blk + 14 + 32 * (ib >> 2) + j0;
     const uint8_t* qh = blk + 78 + j0;
@@ -311,7 +304,7 @@ struct Format<156> {
     const int s = blk[2 + (ib & 3)];
     const int ls = (ib < 4 ? s & 0x0F : s >> 4) | (((extra >> ib) & 1) << 4);
     const float dl = d * static_cast<float>(ls - 16);
-    const int8_t* values = iq3nl_values + (((extra >> (8 + ib)) & 1) << 3);
+    const int8_t* values = iqk_iq3nl_values + (((extra >> (8 + ib)) & 1) << 3);
     const int l0 = 8 * (u & 3);
     const uint8_t* qs = blk + 6 + 32 * (ib >> 2) + l0;
     const uint8_t* qh = blk + 70 + l0;
@@ -345,11 +338,18 @@ struct Format<157> {
     for (int i = 0; i < kUnit; ++i) {
       const int j = i >> 1;
       const int index = (h ? qs[j] >> 4 : qs[j] & 0x0F) | (((qh[j] >> bit) & 1) << 4);
-      const int value = static_cast<int8_t>((iq2kl_values[index] >> (8 * (i & 1))) & 0xFF);
+      const int value = static_cast<int8_t>((iqk_iq2kl_values[index] >> (8 * (i & 1))) & 0xFF);
       v[i] = dl * static_cast<float>(value);
     }
   }
 };
+
+// The types that also have matmul kernels: one layout, the blocks of iqk_types.cuh.
+static_assert(Format<137>::kBlockBytes == sizeof(block_iq2_k) && Format<137>::kRowMeta == IQ2_K_ROW_META);
+static_assert(Format<144>::kBlockBytes == sizeof(block_iq4_ks) && Format<144>::kRowMeta == IQ4_KS_ROW_META);
+static_assert(Format<145>::kBlockBytes == sizeof(block_iq2_ks) && Format<145>::kRowMeta == IQ2_KS_ROW_META);
+static_assert(Format<156>::kBlockBytes == sizeof(block_iq3_ks) && Format<156>::kRowMeta == IQ3_KS_ROW_META);
+static_assert(Format<157>::kBlockBytes == sizeof(block_iq2_kl) && Format<157>::kRowMeta == IQ2_KL_ROW_META);
 
 }  // namespace dequant
 }  // namespace gguf

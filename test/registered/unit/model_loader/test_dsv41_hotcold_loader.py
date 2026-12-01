@@ -56,6 +56,25 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(m.row_bytes, {"w1": 82, "w3": 82, "w2": 82})
         self.assertEqual((m.w13_type, m.w2_type), (22, 22))
 
+    def test_the_ik_cold_types_parse(self):
+        """IQ2_K, IQ3_KS and IQ2_KL as the cold type of both tensors, and IQ3_KS next to IQ2_KL."""
+        for w13, w2 in ((137, 137), (156, 156), (157, 157), (156, 157)):
+            raw = copy.deepcopy(self.good)
+            raw["cold_quant"]["ggml_type"].update(w1=w13, w3=w13, w2=w2)
+            raw["cold_quant"]["row_bytes"].update(
+                w1=cold_row_bytes(w13, HID),
+                w3=cold_row_bytes(w13, HID),
+                w2=cold_row_bytes(w2, INTER),
+            )
+            m = parse(raw)
+            self.assertEqual((m.w13_type, m.w2_type), (w13, w2))
+            self.assertEqual(m.row_bytes["w1"], cold_row_bytes(w13, HID))
+            self.assertEqual(m.row_bytes["w2"], cold_row_bytes(w2, INTER))
+            # the header is part of the row: a size without it is refused
+            raw["cold_quant"]["row_bytes"].update(w2=INTER // 256 * 102)
+            with self.assertRaises(HotColdManifestError):
+                parse(raw)
+
     def test_row_bytes_match_ggml_row_size(self):
         # DeepSeek-V4.1-Flash's widths: hidden 5120, moe_intermediate 2304.
         self.assertEqual(cold_row_bytes(22, 5120), 1640)
@@ -63,6 +82,13 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(145, 5120), 1402)
         self.assertEqual(cold_row_bytes(145, 2304), 632)
         self.assertEqual(cold_row_bytes(144, 5120), 4 + 20 * 136)
+        # IQ3_KS and IQ2_KL: a 2-byte row header; IQ2_K: none
+        self.assertEqual(cold_row_bytes(156, 5120), 2042)
+        self.assertEqual(cold_row_bytes(156, 2304), 920)
+        self.assertEqual(cold_row_bytes(157, 5120), 1722)
+        self.assertEqual(cold_row_bytes(157, 2304), 776)
+        self.assertEqual(cold_row_bytes(137, 5120), 1520)
+        self.assertEqual(cold_row_bytes(137, 2304), 684)
         with self.assertRaises(HotColdManifestError):
             cold_row_bytes(23, 5120)
         with self.assertRaises(HotColdManifestError):

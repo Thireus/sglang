@@ -12,6 +12,7 @@ import torch
 from gguf import GGMLQuantizationType as WeightType
 from torch.nn.parameter import Parameter, UninitializedParameter
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUUnquantMoEMethod,
 )
@@ -55,6 +56,19 @@ if _is_cuda:
     )
 
     from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
+    from sglang.kernels.ops.moe.gguf_moe_mmq import (
+        GGUF_MOE_MMQ_TYPES,
+        _jit_gguf_moe_mmq_module,
+        gguf_moe_mmq,
+        gguf_moe_mmq_block_size,
+    )
+    from sglang.kernels.ops.moe.gguf_moe_vec import (
+        GGUF_MOE_VEC_IK_TYPES,
+        GGUF_MOE_VEC_MAX_ROUTES,
+        _jit_gguf_moe_vec_module,
+        gguf_a8_vec_matmul,
+        gguf_a8_vec_matmul_serves,
+    )
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
     from sglang.kernels.ops.quantization.gguf_dequantize import (
@@ -201,6 +215,33 @@ MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES
 # reads. CUDA only. SGLANG_GGUF_DEQUANT_TYPES names which of them the loader
 # lets through (sglang.srt.model_loader.gguf_ik).
 JIT_DEQUANT_TYPES = frozenset(GGUF_DEQUANTIZE_TYPES) if _is_cuda else frozenset()
+# Those of them that also multiply straight from the packed rows where a layer has
+# the kernel: the GGUF MoE vector kernel (an all-GGUF MoE layer up to 64 tokens, a
+# dense layer up to SGLANG_GGUF_NATIVE_VEC_MAX_ROWS rows) and the GGUF MoE MMQ
+# kernel (an all-GGUF MoE layer above 64 tokens). Every other layer kind and shape
+# takes the dequantise path. SGLANG_GGUF_NATIVE_TYPES names the ones in use
+# (sglang.srt.model_loader.gguf_ik.types GGUF_NATIVE_IDS).
+_VEC_IK_TYPES = frozenset(GGUF_MOE_VEC_IK_TYPES) if _is_cuda else frozenset()
+_MMQ_IK_TYPES = (
+    frozenset(GGUF_MOE_MMQ_TYPES) & _VEC_IK_TYPES if _is_cuda else frozenset()
+)
+# An all-GGUF MoE layer takes MMQ above this many tokens, as the classic types do.
+MOE_MMQ_MIN_TOKENS = 64
+
+
+def native_vec_types() -> frozenset:
+    """The ik types the vector kernel serves now (SGLANG_GGUF_NATIVE_TYPES)."""
+    if not _VEC_IK_TYPES:
+        return _VEC_IK_TYPES
+    # imported here: the loader package imports this one
+    from sglang.srt.model_loader.gguf_ik.types import native_served_ids
+
+    return native_served_ids() & _VEC_IK_TYPES
+
+
+def native_mmq_types() -> frozenset:
+    """The ik types the MoE MMQ kernel serves now (SGLANG_GGUF_NATIVE_TYPES)."""
+    return native_vec_types() & _MMQ_IK_TYPES
 
 
 def ggml_moe_get_block_size(qweight_type: int) -> int:
@@ -248,9 +289,19 @@ def fused_mul_mat_gguf(
     elif qweight_type in DEQUANT_TYPES:
         weight = dequantize_gguf_weight(qweight, qweight_type, x.dtype)
         y = x @ weight.T
-    # ik types without a matmul kernel: dequantize into the shared scratch
     elif qweight_type in JIT_DEQUANT_TYPES:
-        y = gguf_dequantize_matmul(x, qweight, qweight_type)
+        if (
+            x.shape[0] <= envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
+            and qweight_type in native_vec_types()
+            and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
+        ):
+            # an ik type with a vector kernel, at a decode-size batch: multiplied
+            # straight from the packed rows
+            y = gguf_a8_vec_matmul(x, qweight, qweight_type)
+        else:
+            # ik types without a matmul kernel, and the batches and shapes theirs
+            # does not take: dequantize into the shared scratch
+            y = gguf_dequantize_matmul(x, qweight, qweight_type)
     else:
         # Raise an error if the quantization type is not supported.
         # Might be useful if llama.cpp adds a new quantization type.
@@ -295,6 +346,11 @@ def fused_moe_gguf(
     native_musa = _is_musa and _musa_apply_gguf_moe_weights is not None
     if _is_musa and not native_musa:
         inactive = topk_ids < 0
+    # the ik types on their own MoE kernels (none off CUDA or with the switch at none)
+    native_vec = native_mmq = frozenset()
+    if qweight_type in JIT_DEQUANT_TYPES or qweight_type2 in JIT_DEQUANT_TYPES:
+        native_vec, native_mmq = native_vec_types(), native_mmq_types()
+    moe_vec = MMVQ_QUANT_TYPES | native_vec if native_vec else MMVQ_QUANT_TYPES
     out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
     if (
@@ -341,7 +397,51 @@ def fused_moe_gguf(
         )
         # TODO(FlamingoPg): maybe we can use moe_sum_reduce here?
         sum_expert_outputs(out)
-    elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
+    elif (
+        x.shape[0] > MOE_MMQ_MIN_TOKENS
+        and qweight_type in native_mmq
+        and qweight_type2 in native_mmq
+    ):
+        # ik types with a MoE MMQ kernel of their own (kernels/ops/moe/gguf_moe_mmq.py)
+        num_tokens, _ = x.shape
+        E, N, _ = w1.shape
+        top_k = topk_ids.shape[1]
+        block = gguf_moe_mmq_block_size(qweight_type)
+        ids = (
+            topk_ids.contiguous()
+            if topk_ids.dtype == torch.int32
+            else topk_ids.clamp_min(-1).to(torch.int32).contiguous()
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            ids, block, E, pad_expert_ids=True
+        )
+        out = gguf_moe_mmq(
+            x,
+            w1,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            qweight_type,
+            N,
+            top_k,
+            num_tokens,
+            block,
+        )
+        out = act(out, routed=True)
+        out = gguf_moe_mmq(
+            out,
+            w2,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            qweight_type2,
+            w2.shape[1],
+            1,
+            num_tokens * top_k,
+            block,
+        )
+        sum_expert_outputs(out)
+    elif qweight_type2 in moe_vec and qweight_type in moe_vec:
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
@@ -357,12 +457,37 @@ def fused_moe_gguf(
         else:
             # Older vector kernels form weight addresses before checking -1.
             safe_ids = topk_ids.clamp_min(0)
-        out = ggml_moe_a8_vec(x, w1, safe_ids, top_k, qweight_type, N, num_tokens)
-        out = act(out, routed=True)
+        if native_vec and num_tokens * top_k > GGUF_MOE_VEC_MAX_ROUTES:
+            # past the kernel's grid (a prefill of an ik type next to a type
+            # without MMQ): runs of tokens
+            step = GGUF_MOE_VEC_MAX_ROUTES // top_k
+            parts = []
+            for start in range(0, num_tokens, step):
+                end = min(num_tokens, start + step)
+                part_ids = safe_ids[start:end].contiguous()
+                part = ggml_moe_a8_vec(
+                    x[start:end], w1, part_ids, top_k, qweight_type, N, end - start
+                )
+                part = act(part, routed=True)
+                parts.append(
+                    ggml_moe_a8_vec(
+                        part,
+                        w2,
+                        part_ids,
+                        1,
+                        qweight_type2,
+                        w2.shape[1],
+                        (end - start) * top_k,
+                    )
+                )
+            out = torch.cat(parts)
+        else:
+            out = ggml_moe_a8_vec(x, w1, safe_ids, top_k, qweight_type, N, num_tokens)
+            out = act(out, routed=True)
 
-        out = ggml_moe_a8_vec(
-            out, w2, safe_ids, 1, qweight_type2, w2.shape[1], num_tokens * top_k
-        )
+            out = ggml_moe_a8_vec(
+                out, w2, safe_ids, 1, qweight_type2, w2.shape[1], num_tokens * top_k
+            )
         sum_expert_outputs(out)
     else:
         logger.warning_once(
@@ -520,6 +645,9 @@ class GGUFLinearMethod(LinearMethodBase):
             return
         dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
         gguf_dequantize_warmup(dtype, [t[0] for t in tensors])
+        # the vector kernel of the types that have one: a decode batch compiles nothing
+        for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):
+            _jit_gguf_moe_vec_module(dtype, int(qweight_type))
         # An embedding table is sized too: a tied output head multiplies with it.
         for qweight_type, rows, row_bytes in tensors:
             gguf_dequantize_reserve(
@@ -675,6 +803,28 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Build the MoE kernels of the layer's ik types that have them, before any
+        forward or graph capture (the classic types' kernels build at first use)."""
+        types = set()
+        for name in ("w13_qweight_type", "w2_qweight_type"):
+            param = getattr(layer, name, None)
+            if param is not None:
+                types.add(int(getattr(param, "weight_type", 0)))
+        qweight = getattr(layer, "w13_qweight", None)
+        if qweight is None or isinstance(qweight, UninitializedParameter):
+            return
+        if not qweight.is_cuda or not types & native_vec_types():
+            return
+        dtype = torch.bfloat16
+        for qweight_type in sorted(types & native_vec_types()):
+            _jit_gguf_moe_vec_module(dtype, qweight_type)
+        if types <= native_mmq_types():
+            for qweight_type in sorted(types):
+                _jit_gguf_moe_mmq_module(
+                    dtype, qweight_type, gguf_moe_mmq_block_size(qweight_type)
+                )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

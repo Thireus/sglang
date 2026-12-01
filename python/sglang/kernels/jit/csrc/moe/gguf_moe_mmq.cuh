@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// Host entry of the GGUF MoE int8 tensor-core matmul (IQ2_S / IQ4_KS / IQ2_KS). The device code is
-// ported from ik_llama.cpp (Copyright (C) 2024-2025 Iwan Kawrakow and the ik_llama.cpp authors,
-// MIT), see sgl_kernel/quantization/gguf_mma/mmq_id.cuh.
+// Host entry of the GGUF MoE int8 tensor-core matmul (IQ2_S, IQ2_K, IQ4_KS, IQ2_KS, IQ3_KS and
+// IQ2_KL). The device code is ported from ik_llama.cpp (Copyright (C) 2024-2025 Iwan Kawrakow and
+// the ik_llama.cpp authors, MIT), see sgl_kernel/quantization/gguf_mma/mmq_id.cuh.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -55,11 +55,11 @@ void gguf_moe_mmq(
   TensorMatcher({experts, row, row_bytes})
       .with_dtype<uint8_t>()
       .with_device(device)
-      .ensure_alignment(Traits::kRowMeta == 4 ? 4 : 2)
+      .ensure_alignment(Traits::kAlignment)
       .verify(weight);
   CHECK_HOST(row_bytes.unwrap() == Traits::kRowMeta + k / QK_K * Traits::kBlockBytes)
       << "GGUF MMQ row size differs from ggml_row_size for type " << kQuantType;
-  CHECK_HOST(row_bytes.unwrap() % (Traits::kRowMeta == 4 ? 4 : 2) == 0);
+  CHECK_HOST(row_bytes.unwrap() % Traits::kAlignment == 0);
   CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxIndex);
   CHECK_HOST(row * row_bytes.unwrap() <= kMaxIndex) << "one expert row block must be addressable with int32 offsets";
   TensorMatcher({padded}).with_dtype<int32_t>().with_device(device).verify(sorted_token_ids);

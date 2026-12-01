@@ -136,6 +136,43 @@ class TestColdKernelChoice(CustomTestCase):
         with self.assertRaises(RuntimeError):
             self._sel(4096, 22, built=frozenset(), SGLANG_HOTCOLD_COLD_KERNEL="mmq")
 
+    def test_the_ik_types_with_kernels_of_their_own(self):
+        """IQ2_K, IQ3_KS and IQ2_KL: the vector kernel up to the MMQ threshold and MMQ
+        above; a type SGLANG_GGUF_NATIVE_TYPES leaves out takes the dequantise path at
+        every size and in every mode; the switch governs no other type."""
+        built = BUILT | {137, 156, 157}
+        none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
+        for qtype in (137, 156, 157):
+            self.assertEqual(
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+            )
+            self.assertEqual(self._sel(65, qtype, built), "mmq")
+            self.assertEqual(self._sel(65, qtype), "vec")  # no MMQ build for it
+            with self.assertRaises(RuntimeError):
+                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            for n in (1, 64, 65, 4096):
+                self.assertEqual(self._sel(n, qtype, built, **none), "dequant")
+                for mode in ("vec", "mmq", "legacy"):
+                    self.assertEqual(
+                        self._sel(
+                            n, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL=mode, **none
+                        ),
+                        "dequant",
+                    )
+        keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ3_KS")
+        self.assertEqual(self._sel(6, 156, built, **keep), "vec")
+        self.assertEqual(self._sel(6, 157, built, **keep), "dequant")
+        for qtype in (22, 144, 145):
+            self.assertEqual(self._sel(65, qtype, built, **none), "mmq")
+        self.assertEqual(self._sel(6, 22, built, **none), "vecm")
+        with _env(**none), patch.object(hc, "_mmq_types", lambda: built):
+            self.assertEqual(hc.select_cold_kernel(6, 156, 22), "dequant")
+            self.assertEqual(hc.cold_dequant_types(156, 22), {156})
+            self.assertEqual(hc.cold_dequant_types(22, 144), frozenset())
+            self.assertEqual(hc.select_decode_align(6, 156, 156, 162), 0)
+        with _env(), patch.object(hc, "_mmq_types", lambda: built):
+            self.assertEqual(hc.cold_dequant_types(156, 137), frozenset())
+
     def test_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):
             self._sel(1, SGLANG_HOTCOLD_COLD_KERNEL="fast")
@@ -836,6 +873,54 @@ class TestColdMoeGroupedPaths(CustomTestCase):
             self._run(7, SGLANG_HOTCOLD_COLD_KERNEL="legacy"),
             [("vec", 7, 3, 512, 1), ("vec", 21, 1, 256, 1)],
         )
+
+    def test_the_dequantise_path_takes_both_projections(self):
+        """kernel "dequant": dequantise-and-multiply for each type the dequantise
+        kernel serves, the vector kernel for the other, the float reference's numbers."""
+
+        def run(serves):
+            x = torch.randn(7, 256, generator=self.gen)
+            ids, w = self._routes(7)
+            _, cold_ids = self.experts.split_routes(ids)
+            args = (
+                x,
+                self.cold.w13_qweight,
+                self.cold.w2_qweight,
+                w,
+                cold_ids,
+                22,
+                22,
+                LIMIT,
+            )
+            ref = self.cold.reference_weights()
+            expect = hc.cold_moe(*args, reference_weights=ref, use_kernels=False)
+            calls = []
+
+            def dequant(x, weight, ids, top_k, qtype, rows, tokens):
+                calls.append(("dequant", tokens, top_k, rows))
+                dense = ref[0] if weight is self.cold.w13_qweight else ref[1]
+                return hc._reference_project(x, dense, ids, top_k, rows)
+
+            with _env():
+                ctx = self._seams(calls) + [
+                    patch.object(hc, "_dequant_serves", lambda qtype: serves),
+                    patch.object(hc, "_dequant_project", dequant),
+                ]
+                for c in ctx:
+                    c.start()
+                try:
+                    got = hc.cold_moe(*args, use_kernels=True, kernel="dequant")
+                finally:
+                    for c in ctx:
+                        c.stop()
+            torch.testing.assert_close(
+                got, expect, rtol=0, atol=1e-5 * max(expect.abs().max().item(), 1e-6)
+            )
+            return calls
+
+        self.assertEqual(run(True), [("dequant", 7, 3, 512), ("dequant", 21, 1, 256)])
+        # a type without a dequantise kernel (IQ2_S) keeps the vector kernel
+        self.assertEqual([c[0] for c in run(False)], ["vec", "vec"])
 
     def test_prefill_takes_the_staged_kernel(self):
         # the toy checkpoint's top-k is 3: the dense layout (moe_sum has a kernel of its own for it)

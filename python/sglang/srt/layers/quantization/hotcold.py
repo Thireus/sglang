@@ -12,7 +12,9 @@ padded ones included, gives exactly 0): gate/up projection, the clamped SwiGLU
 projection, route weights, sum over top-k. On CUDA the projections are the
 GGUF vector kernel or, above ``SGLANG_HOTCOLD_MMQ_MIN_TOKENS`` tokens, the MoE
 MMQ kernel when it is built for the cold types (``SGLANG_HOTCOLD_COLD_KERNEL``
-switches). An MMQ call on the staged kernel (a prefill) keeps the rows of the
+switches). A cold type that ``SGLANG_GGUF_NATIVE_TYPES`` takes off its kernels
+is dequantised and multiplied expert by expert instead (eager only: a way to
+compare the two paths, not to serve). An MMQ call on the staged kernel (a prefill) keeps the rows of the
 cold routes only (``SGLANG_HOTCOLD_PREFILL_COMPACT``): same bits, a fraction of
 the memory traffic, and no host read (the number of cold routes stays on the
 device). Off CUDA the projections are a float reference that dequantises the
@@ -35,6 +37,7 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
+from sglang.srt.model_loader.gguf_ik.types import GGUF_NATIVE_IDS, native_served_ids
 from sglang.srt.model_loader.hotcold_manifest import cold_row_bytes
 
 logger = logging.getLogger(__name__)
@@ -71,17 +74,28 @@ def _cold_kernel_mode() -> str:
     return mode
 
 
+def cold_dequant_types(w13_type: int, w2_type: int) -> frozenset:
+    """The cold types of a layer that SGLANG_GGUF_NATIVE_TYPES takes off their
+    matmul kernels (empty for a type the switch does not govern, IQ2_S among them)."""
+    types = {int(w13_type), int(w2_type)} & GGUF_NATIVE_IDS
+    return frozenset(types - native_served_ids()) if types else frozenset()
+
+
 def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
-    """'mmq', 'vecm' or 'vec' for a batch of ``tokens``; the same answer for a given
-    (tokens, types), so a captured graph and its replay agree. The choice never
-    looks at the routes: a captured graph has no data-dependent branch.
+    """'mmq', 'vecm', 'vec' or 'dequant' for a batch of ``tokens``; the same answer
+    for a given (tokens, types), so a captured graph and its replay agree. The
+    choice never looks at the routes: a captured graph has no data-dependent branch.
 
     auto: MMQ above SGLANG_HOTCOLD_MMQ_MIN_TOKENS tokens when it is built for the
     types; up to that many tokens, for IQ2_S, the multi-route vector kernel from
     SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens (SGLANG_HOTCOLD_VEC_MULTI=0 turns it
     off), else the vector kernel. legacy: the earlier kernels (the vector
-    kernel at one row per CTA, MMQ in blocks of 16)."""
+    kernel at one row per CTA, MMQ in blocks of 16). dequant, whatever the mode:
+    SGLANG_GGUF_NATIVE_TYPES leaves out one of the layer's types (dequantise and
+    multiply expert by expert, eager only)."""
     mode = _cold_kernel_mode()
+    if cold_dequant_types(w13_type, w2_type):
+        return "dequant"
     if mode == "vec":
         return "vec"
     if mode == "vecm":
@@ -401,6 +415,34 @@ def _vec_project(x, weight, ids, top_k, qtype, rows, tokens):
     return gguf_moe_a8_vec(
         x, weight, ids, top_k, qtype, rows, tokens, rows_per_block=_vec_rows_per_block()
     )
+
+
+def _dequant_serves(qtype) -> bool:
+    from sglang.kernels.ops.quantization.gguf_dequantize import GGUF_DEQUANTIZE_TYPES
+
+    return int(qtype) in GGUF_DEQUANTIZE_TYPES
+
+
+def _dequant_project(x, weight, ids, top_k, qtype, rows, tokens):
+    """The vector projection's result shape and routes through dequantise-and-multiply:
+    each expert that has a route is dequantised into the shared scratch buffer and
+    multiplied with the rows of its routes. It reads the routes on the host, so it
+    cannot be captured in a CUDA graph."""
+    from sglang.kernels.ops.quantization.gguf_dequantize import gguf_dequantize_matmul
+
+    if x.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "the cold tier's dequantise path (SGLANG_GGUF_NATIVE_TYPES leaves out a "
+            "cold type) is eager only; run with CUDA graphs disabled, or keep the type "
+            "on its kernels"
+        )
+    flat = ids.reshape(-1)
+    out = torch.zeros((flat.numel(), rows), dtype=x.dtype, device=x.device)
+    for expert in torch.unique(flat[flat >= 0]).tolist():
+        routes = (flat == expert).nonzero().squeeze(1)
+        src = x.index_select(0, routes // top_k if top_k > 1 else routes)
+        out[routes] = gguf_dequantize_matmul(src, weight[expert], qtype)
+    return out
 
 
 def _mmq_block(qtype):
@@ -944,6 +986,15 @@ def cold_moe(
     else:
         # The vector kernel's grid holds tokens * top_k <= 65535 rows: an eager
         # prefill above that runs in chunks (no captured batch comes near it).
+        # "dequant": the same steps with dequantise-and-multiply in place of the
+        # kernel, for each type the dequantise kernel serves.
+        dequant = kernel == "dequant"
+        project13 = (
+            _dequant_project if dequant and _dequant_serves(w13_type) else _vec_project
+        )
+        project2 = (
+            _dequant_project if dequant and _dequant_serves(w2_type) else _vec_project
+        )
         step = VEC_MAX_ROWS // top_k
         parts = []
         for start in range(0, tokens, step):
@@ -952,14 +1003,14 @@ def cold_moe(
             part_ids = (
                 ids if (start, end) == (0, tokens) else ids[start:end].contiguous()
             )
-            h = _vec_project(
+            h = project13(
                 xs, w13_qweight, part_ids, top_k, w13_type, inter2, end - start
             )
             a = _clamped_swiglu(h, swiglu_limit)
             if collector is not None:
                 collector.accumulate(layer_id, xs, a, cold_ids[start:end])
             parts.append(
-                _vec_project(
+                project2(
                     a, w2_qweight, part_ids, 1, w2_type, rows2, (end - start) * top_k
                 )
             )
@@ -1054,6 +1105,9 @@ class ColdGGUFExperts(nn.Module):
         from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
 
         types = sorted({self.w13_type, self.w2_type})
+        if select_cold_kernel(0, self.w13_type, self.w2_type) == "dequant":
+            self._check_dequant_kernels(types)
+            return
         for t in types:
             try:
                 _jit_gguf_moe_vec_module(torch.bfloat16, t, _vec_rows_per_block())
@@ -1228,6 +1282,43 @@ class ColdGGUFExperts(nn.Module):
                     else "off"
                 ),
                 decode,
+            )
+
+    def _check_dequant_kernels(self, types) -> None:
+        """The builds of the dequantise path (SGLANG_GGUF_NATIVE_TYPES leaves out a
+        cold type of this layer): the dequantise kernel and its scratch for one
+        expert, and the vector kernel for a type the dequantise kernel lacks."""
+        from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
+        from sglang.kernels.ops.quantization.gguf_dequantize import (
+            gguf_dequantize_reserve,
+            gguf_dequantize_warmup,
+        )
+
+        for t in types:
+            if _dequant_serves(t):
+                gguf_dequantize_warmup(torch.bfloat16, [t])
+            else:
+                _jit_gguf_moe_vec_module(torch.bfloat16, t, _vec_rows_per_block())
+        for qweight, qtype, k in (
+            (self.w13_qweight, self.w13_type, self.hidden_size),
+            (self.w2_qweight, self.w2_type, self.intermediate_size),
+        ):
+            if _dequant_serves(qtype):
+                gguf_dequantize_reserve(
+                    qweight.device, torch.bfloat16, qweight.shape[1], k
+                )
+        global _KERNELS_LOGGED
+        if not _KERNELS_LOGGED:
+            _KERNELS_LOGGED = True
+            logger.warning(
+                "hot/cold cold tier: SGLANG_GGUF_NATIVE_TYPES=%s takes ggml type %s off "
+                "its matmul kernels: the cold experts are dequantised and multiplied "
+                "expert by expert, eager only (no CUDA graph), for comparing the two paths",
+                envs.SGLANG_GGUF_NATIVE_TYPES.get(),
+                "/".join(
+                    str(t)
+                    for t in sorted(cold_dequant_types(self.w13_type, self.w2_type))
+                ),
             )
 
     def reference_weights(self):
