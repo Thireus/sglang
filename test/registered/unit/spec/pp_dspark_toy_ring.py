@@ -437,7 +437,11 @@ class ToyStage(SchedulerPPMixin):
         self.update_cache_from_scheduler = lambda batch, result: None
         self.device_module = SimpleNamespace(
             Event=lambda: SimpleNamespace(
-                record=lambda stream=None: None, synchronize=lambda: None
+                record=lambda stream=None: None,
+                synchronize=lambda: None,
+                # A card that is never ahead of its host; a test of the split
+                # round (SGLANG_PP_DSPARK_SPLIT_ROUND) puts a clock here.
+                query=lambda: False,
             ),
             current_stream=lambda: SimpleNamespace(wait_event=lambda event: None),
             stream=lambda s: nullcontext(),
@@ -459,6 +463,7 @@ class ToyStage(SchedulerPPMixin):
             prepare_pp_probe=lambda vote: False, finish_pp_probe=lambda idle: None
         )
         self.waiting: List[ToyReq] = []
+        self.admitted: Dict[str, ToyReq] = {}
         self.iterations = 0
         self.verify_log: List[tuple] = []
         self.round_log: List[tuple] = []
@@ -488,6 +493,14 @@ class ToyStage(SchedulerPPMixin):
     def ingest_requests(self, stop_at_pause=False):
         for req in self.ring.requests_for(self.rank, self.iterations):
             self.waiting.append(req)
+            self.admitted[req.rid] = req
+        for rid in self.ring.aborts_for(self.rank, self.iterations):
+            # A client abort of a decoding request, as Scheduler.abort_request
+            # marks it: the request ends here with what it has, and its
+            # micro-batch drops it at its next schedule.
+            req = self.admitted[rid]
+            req.finished_flag = True
+            self._maybe_finish(req)
         return []
 
     def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
@@ -564,6 +577,14 @@ class ToyStage(SchedulerPPMixin):
         )
 
     _forward_isolation = Scheduler._forward_isolation
+
+    # run_batch in two halves (SGLANG_PP_DSPARK_SPLIT_ROUND): the round's, as above.
+
+    def _pp_dspark_run_batch_begin(self, batch, pp_proxy_tensors):
+        return scheduler_pp_dspark.begin_last_stage_round(self, batch, pp_proxy_tensors)
+
+    def _pp_dspark_run_batch_finish(self, pending):
+        return scheduler_pp_dspark.finish_last_stage_round(self, pending)
 
     def _toy_prefill(self, batch, pp_proxy_tensors):
         rows = len(batch.extend_tokens)
@@ -724,7 +745,10 @@ class ToyRing:
         launch_first: bool = False,
         breakeven=(),
         max_position: int = 1 << 20,
+        aborts: Optional[Dict[str, int]] = None,
     ):
+        # rid -> the iteration whose intake brings the client's abort, on every stage.
+        self.per_stage_aborts = [dict(aborts or {}) for _ in range(PP)]
         # The scheduled verify's threshold; 0.0 with the switch off.
         self.survival = verify_survival_threshold()
         self.masked_rows = 0
@@ -795,6 +819,13 @@ class ToyRing:
         reqs = self.per_stage_reqs[rank]
         due = [k for k in reqs if k[0] <= iteration]
         return [reqs.pop(k) for k in due]
+
+    def aborts_for(self, rank: int, iteration: int) -> List[str]:
+        aborts = self.per_stage_aborts[rank]
+        due = [rid for rid, at in aborts.items() if at <= iteration]
+        for rid in due:
+            del aborts[rid]
+        return due
 
     def note_iteration(self):
         with self._lock:

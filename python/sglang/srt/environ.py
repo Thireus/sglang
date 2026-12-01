@@ -1921,6 +1921,13 @@ class Envs:
     # Measurement only: the last stage logs its verify counters (request-rounds,
     # rows verified, tokens kept) every this many verify request-rounds; 0 = off.
     SGLANG_PP_DSPARK_VERIFY_STATS = EnvInt(0)
+    # The last stage runs a verify round in two halves around its wait for the
+    # card: it launches the verify, takes the next micro-batch's result and
+    # schedules it while the verify runs, then reads the accept and drafts before
+    # the next launch. Every stage's forward stream gets the same operations in
+    # the same order, so no output changes. Needs an odd --pp-size,
+    # --pp-async-batch-depth 0 and no unified memory.
+    SGLANG_PP_DSPARK_SPLIT_ROUND = EnvBool(False)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.

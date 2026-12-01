@@ -11,6 +11,7 @@ log is the order the device would see.
 """
 
 import unittest
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
@@ -20,12 +21,16 @@ import torch
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_dspark, scheduler_pp_mixin
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_pp_dspark import PendingLastStageRound
 from sglang.srt.managers.scheduler_pp_mixin import (
     SchedulerPPMixin,
     _pp_can_skip_output_comm,
     _pp_exchange_outputs_before_forward,
 )
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -39,6 +44,12 @@ class _Event:
     def record(self, stream=None):
         self.stream = stream if stream is not None else self.dev.current
         self.dev.log.append(("record", self.stream.name, self.name))
+
+    def synchronize(self):
+        self.dev.log.append(("host_wait", self.stream.name, self.name))
+
+    def query(self):
+        return self.dev.card_done
 
     def __repr__(self):
         return self.name
@@ -61,6 +72,8 @@ class _Device:
     def __init__(self):
         self.log = []
         self.n = 0
+        # What an event's query answers: whether the card is done with it.
+        self.card_done = False
         self.schedule = _Stream(self, "schedule")
         self.forward = _Stream(self, "forward")
         self.comm = _Stream(self, "comm")
@@ -97,6 +110,12 @@ class _Stage(SchedulerPPMixin):
         if self.pp_comm_stream is None:
             return nullcontext()
         return self.device_module.stream(self.pp_comm_stream)
+
+    @property
+    def forward_stream_ctx(self):
+        return self.device_module.stream(self.forward_stream)
+
+    _apply_war_barrier = Scheduler._apply_war_barrier
 
 
 def _stage(overlap=True, last=False):
@@ -287,6 +306,161 @@ class TestOverlapFenceOrder(CustomTestCase):
                 self.assertLess(wait, fwd2)
                 self.assertIn(("wait_stream", "forward", "schedule"), log[wait:fwd2])
                 self.assertIsNone(st.pp_send_done_event)
+
+
+def _split_stage(overlap=True, reads_end_early=False):
+    """A last stage with a verify round in two halves (SGLANG_PP_DSPARK_SPLIT_ROUND):
+    the mixin's own halves, with stand-ins for what run_batch does in each."""
+    st, dev = _stage(overlap=overlap, last=True)
+    runner = SimpleNamespace(shared_read_done_event=None)
+
+    def batch():
+        return SimpleNamespace(
+            reqs=[],
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            return_logprob=False,
+        )
+
+    def begin(cur_batch, pp_proxy_tensors):
+        dev.log.append(("forward", dev.current.name, "verify"))
+        if reads_end_early:
+            runner.shared_read_done_event = dev.Event()
+            runner.shared_read_done_event.record()
+        return PendingLastStageRound(batch=cur_batch, round=None, batch_state={})
+
+    def finish(pending):
+        dev.log.append(("forward", dev.current.name, "draft"))
+        return GenerationBatchResult(next_token_ids=torch.zeros(2))
+
+    st.__dict__.update(
+        mbs=[batch(), batch(), None],
+        mb_metadata=[None, None, None],
+        last_rank_comm_queue=deque(),
+        send_output_work=[],
+        pp_outputs=None,
+        _war_barrier_enabled=True,
+        model_worker=SimpleNamespace(last_shared_read_runner=runner),
+        _pp_dspark_run_batch_begin=begin,
+        _pp_dspark_run_batch_finish=finish,
+        _pp_prepare_tensor_dict=lambda result, cur_batch: {
+            "next_token_ids": result.next_token_ids
+        },
+    )
+    return st, dev
+
+
+class TestSplitRoundOrder(CustomTestCase):
+    """What the streams are asked when the last stage runs a verify round in two
+    halves: iteration i launches the verify, iteration i + 1 schedules, then drafts,
+    sends the round's output, receives its own proxy and launches."""
+
+    def _two_iterations(self, st, dev):
+        st._pp_dspark_begin_round(0, st.mbs[0], None)
+        # The end of iteration i, then the next micro-batch's schedule.
+        st._pp_apply_war_barrier()
+        dev.log.append(("write", "schedule", "the next micro-batch"))
+        st._pp_dspark_finish_round()
+        st._pp_recv_proxy_tensors()
+        st._pp_commit_proxy_send_work()
+        st._pp_dspark_begin_round(1, st.mbs[1], None)
+        return dev.log
+
+    def test_the_draft_is_a_launch_of_its_own(self):
+        """The draft follows the schedule stream as a launch does, since another
+        micro-batch was scheduled after the verify's own schedule; and the
+        write-after-read barrier follows the draft, by the event of its reads or by
+        the whole forward stream."""
+        for reads_end_early in (False, True):
+            with self.subTest(reads_end_early=reads_end_early):
+                st, dev = _split_stage(reads_end_early=reads_end_early)
+                with (
+                    envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False),
+                    mock.patch.object(scheduler_pp_mixin, "set_time_batch"),
+                ):
+                    log = self._two_iterations(st, dev)
+                verify = _index(log, ("forward", "forward", "verify"))
+                launched = log[verify + 1 + reads_end_early * 1]
+                self.assertEqual(launched[:2], ("record", "forward"))
+                write = _index(log, ("write", "schedule", "the next micro-batch"))
+                # The launch's barrier covers the verify before that schedule.
+                waited = (
+                    ("wait_event", "schedule", log[verify + 1][2])
+                    if reads_end_early
+                    else ("wait_stream", "schedule", "forward")
+                )
+                self.assertLess(verify, _index(log, waited))
+                self.assertLess(_index(log, waited), write)
+                # No value of the round is read before its event.
+                host_wait = _index(log, ("host_wait", "forward", launched[2]))
+                draft = _index(log, ("forward", "forward", "draft"))
+                self.assertLess(write, host_wait)
+                follows = log.index(("wait_stream", "forward", "schedule"), host_wait)
+                self.assertLess(host_wait, follows)
+                self.assertLess(follows, draft)
+                # verify, draft, next verify on the forward stream.
+                forwards = [e[2] for e in log if e[0] == "forward"]
+                self.assertEqual(forwards, ["verify", "draft", "verify"])
+                # The barrier after the draft: nothing published, the whole stream.
+                barrier = log.index(("wait_stream", "schedule", "forward"), draft)
+                self.assertLess(draft, barrier)
+                self.assertLess(
+                    barrier, log.index(("forward", "forward", "verify"), draft)
+                )
+
+    def test_the_output_goes_before_the_next_proxy_is_received(self):
+        """The round's output send waits on the communication stream for the event
+        recorded behind the draft, and is posted there before the next proxy's
+        receive: that receive, which waits for the previous stage's forward, never
+        holds the output, and it is posted with no verify on the card."""
+        st, dev = _split_stage()
+        with mock.patch.object(scheduler_pp_mixin, "set_time_batch"):
+            log = self._two_iterations(st, dev)
+        draft = _index(log, ("forward", "forward", "draft"))
+        done = next(e for e in log[draft:] if e[:2] == ("record", "forward"))[2]
+        fence = _index(log, ("wait_event", "comm", done))
+        send = _index(log, ("nccl_send", "comm", "send0:output"))
+        recv = _index(log, ("nccl_recv", "comm", "proxy"))
+        self.assertLess(draft, fence)
+        self.assertLess(fence, send)
+        self.assertLess(send, recv)
+        # The next verify waits for the schedule stream and its proxy, as a launch.
+        next_verify = log.index(("forward", "forward", "verify"), draft)
+        recv_ev = next(e for e in log[recv:] if e[:2] == ("record", "comm"))[2]
+        self.assertLess(_index(log, ("wait_event", "forward", recv_ev)), next_verify)
+        # The round's record for its result, and nothing left to send.
+        self.assertIsNotNone(st.mb_metadata[0])
+        self.assertEqual(st.mb_metadata[0].forward_done.name, done)
+        self.assertEqual(len(st.last_rank_comm_queue), 0)
+        self.assertIsNotNone(st._pp_dspark_pending_round)
+
+    def test_a_card_still_on_the_verify_keeps_the_round_for_later(self):
+        """At the top of an iteration the second half runs only if the card is done
+        (one stream); else it runs after the schedule."""
+        st, dev = _split_stage()
+        with mock.patch.object(scheduler_pp_mixin, "set_time_batch"):
+            st._pp_dspark_begin_round(0, st.mbs[0], None)
+            before = list(dev.log)
+            st._pp_dspark_finish_round(only_if_done=True)
+            self.assertEqual(dev.log, before)
+            self.assertIsNotNone(st._pp_dspark_pending_round)
+            dev.card_done = True
+            st._pp_dspark_finish_round(only_if_done=True)
+        self.assertIsNone(st._pp_dspark_pending_round)
+        self.assertIn(("forward", "forward", "draft"), dev.log)
+
+    def test_without_overlap_the_draft_and_the_send_keep_their_order(self):
+        """No communication stream: the output send is on the schedule stream behind
+        the round's event, and the next launch waits for that stream."""
+        st, dev = _split_stage(overlap=False)
+        with mock.patch.object(scheduler_pp_mixin, "set_time_batch"):
+            log = self._two_iterations(st, dev)
+        draft = _index(log, ("forward", "forward", "draft"))
+        done = next(e for e in log[draft:] if e[:2] == ("record", "forward"))[2]
+        send = _index(log, ("nccl_send", "schedule", "send0:output"))
+        self.assertLess(_index(log, ("wait_event", "schedule", done)), send)
+        next_verify = log.index(("forward", "forward", "verify"), draft)
+        self.assertIn(("wait_stream", "forward", "schedule"), log[send:next_verify])
 
 
 class TestSwitchPredicates(CustomTestCase):

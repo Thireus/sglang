@@ -8,12 +8,23 @@ accept, commit and the next draft live on the last stage (DSparkPPLastStage).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import logging
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.schedule_batch import (
+    schedule_batch_field_names,
+    schedule_batch_field_values,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STAGE_RUN_BATCH,
+    scheduler_stage_method,
+)
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
 from sglang.srt.speculative.dspark_components.dspark_pp_relay import (
@@ -31,6 +42,9 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.speculative.dspark_components.dspark_pp_round import PendingRound
+
+logger = logging.getLogger(__name__)
 
 
 def pp_dspark_round_runs_plain(batch: Optional[ScheduleBatch]) -> bool:
@@ -160,6 +174,136 @@ def _run_last_stage(
         batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
     batch.input_ids = None
     self.update_cache_from_scheduler(batch, result)
+    return result
+
+
+@dataclass
+class PendingLastStageRound:
+    """A verify round of the last stage between its halves
+    (SGLANG_PP_DSPARK_SPLIT_ROUND)."""
+
+    batch: ScheduleBatch
+    round: PendingRound
+    # The batch's fields as the first half left them, for the second.
+    batch_state: Dict[str, Any]
+    # Filled by the loop: the micro-batch slot, the step's launch record and an
+    # event recorded on the forward stream behind the first half.
+    mb_id: int = 0
+    launch: Any = None
+    launched: Any = None
+
+
+def pp_dspark_round_splits(batch: ScheduleBatch) -> bool:
+    """Whether the last stage runs this launch in two halves: a verify round. A
+    prefill batch and a plain round keep the whole round, and so does a round
+    whose rows are not labelled in the batch's order: the whole round relabels
+    them on the forward stream."""
+    if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        return False
+    relay = batch.spec_info
+    if not isinstance(relay, DSparkPPRelayInput):
+        return False
+    if relay.rids != [req.rid for req in batch.reqs]:
+        return False
+    return not relay.runs_plain(
+        batch, verify_max_bs=envs.SGLANG_PP_DSPARK_VERIFY_MAX_BS.get()
+    )
+
+
+def _field_values(batch: ScheduleBatch) -> Dict[str, Any]:
+    return dict(
+        zip(
+            schedule_batch_field_names(type(batch)),
+            schedule_batch_field_values(batch),
+        )
+    )
+
+
+def begin_last_stage_round(
+    self: Scheduler,
+    batch: ScheduleBatch,
+    pp_proxy_tensors: Optional[PPProxyTensors],
+) -> PendingLastStageRound:
+    """``_run_last_stage`` of a verify round up to the round's first host read."""
+    relay = _aligned_relay(batch)
+    mb_id = next((i for i, mb in enumerate(self.mbs) if mb is batch), 0)
+    decoding_requests = sum(mb.batch_size() for mb in self.running_mbs)
+    with self._forward_isolation(batch, overlap=False):
+        half = self.model_worker.pp_last_stage.begin_round(
+            batch,
+            relay,
+            pp_proxy_tensors=pp_proxy_tensors,
+            mb_id=mb_id,
+            decoding_requests=decoding_requests,
+        )
+        # The isolation hands the scheduler its batch back for the statements
+        # that run between the halves; the second half takes these fields again.
+        batch_state = _field_values(batch)
+    return PendingLastStageRound(batch=batch, round=half, batch_state=batch_state)
+
+
+def finish_last_stage_round(
+    self: Scheduler, pending: PendingLastStageRound
+) -> GenerationBatchResult:
+    """The rest of ``_run_last_stage``: the second half inside the same isolation,
+    then the batch's new lengths."""
+    batch = pending.batch
+    scheduler_state = _field_values(batch)
+    batch.__dict__.update(pending.batch_state)
+    try:
+        result, new_seq_lens_cpu = self.model_worker.pp_last_stage.finish_round(
+            batch, pending.round
+        )
+    finally:
+        batch.__dict__.update(scheduler_state)
+    batch.spec_info = pending.round.relay
+    batch.seq_lens = result.new_seq_lens
+    if batch.seq_lens_cpu is not None:
+        batch.seq_lens_cpu = new_seq_lens_cpu
+        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+    batch.input_ids = None
+    self.update_cache_from_scheduler(batch, result)
+    return result
+
+
+@scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
+def run_batch_begin(
+    self: Scheduler,
+    batch: ScheduleBatch,
+    pp_proxy_tensors: Optional[PPProxyTensors],
+) -> PendingLastStageRound:
+    """``Scheduler.run_batch`` for a verify round of the last stage, up to the
+    round's first host read: the statements it runs before the round."""
+    launch = self._on_step_launch(batch)
+    if self.forward_sleep_time is not None:
+        logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
+        time.sleep(self.forward_sleep_time)
+    num_reqs = len(batch.reqs)
+    batch.sampling_info.set_rows(
+        self.sampling_params_pool.gather(
+            batch.req_pool_indices[:num_reqs],
+            batch.req_pool_indices_cpu[:num_reqs],
+        )
+    )
+    batch.sampling_info.set_step_state(batch.reqs)
+    pending = begin_last_stage_round(self, batch, pp_proxy_tensors)
+    pending.launch = launch
+    return pending
+
+
+@scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
+def run_batch_finish(
+    self: Scheduler, pending: PendingLastStageRound
+) -> GenerationBatchResult:
+    """The rest of ``Scheduler.run_batch`` for that round. Its other tail
+    statements do nothing on this launch: no unified memory and no external linker
+    (dspark_pp_launch.split_round_refusal), and a verify round returns no
+    logprobs."""
+    result = finish_last_stage_round(self, pending)
+    result.extend_input_len_per_req = None
+    result.extend_logprob_start_len_per_req = None
+    self._maybe_report_active_ranks()
+    result.forward_launch = pending.launch
     return result
 
 

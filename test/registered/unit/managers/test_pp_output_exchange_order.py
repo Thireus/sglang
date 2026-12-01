@@ -130,6 +130,168 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     self.assertNotIn(("wait", "own-forward"), ops)
 
 
+def _last_stage_for_split(pp_size, ops, queue):
+    """A last stage whose output exchange logs what it posts; the send and the
+    receive are the mixin's own."""
+    scheduler = SchedulerPPMixin()
+    scheduler._pp_spec_relay = True
+    scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+    scheduler.launch_event = None
+    scheduler.pp_comm_stream_ctx = nullcontext()
+    scheduler.schedule_stream = None
+    scheduler.copy_stream = SimpleNamespace(
+        wait_stream=lambda stream: None, wait_event=lambda event: None
+    )
+    scheduler.copy_stream_ctx = nullcontext()
+    scheduler.device_module = SimpleNamespace(
+        Event=lambda: SimpleNamespace(record=lambda stream: None),
+        current_stream=lambda: SimpleNamespace(wait_event=lambda event: None),
+    )
+    scheduler._pp_prep_batch_result = lambda *args: SimpleNamespace(logits_output=None)
+    scheduler._pp_send_dict_to_next_stage = lambda tensors, **kw: (
+        ops.append(("send", tensors["round"])) or []
+    )
+    scheduler._pp_recv_dict_from_prev_stage = lambda: (
+        ops.append(("recv", "relay")) or ({}, None)
+    )
+
+    def decode_batch():
+        return SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            reqs=[object(), object()],
+            contains_last_prefill_chunk=True,
+            return_logprob=False,
+        )
+
+    scheduler.mbs = [decode_batch() for _ in range(pp_size)]
+    scheduler.mb_metadata = [None] * pp_size
+    scheduler.last_rank_comm_queue = queue
+    scheduler.send_output_work = []
+    scheduler.pp_outputs = None
+    return scheduler
+
+
+class TestSplitRoundExchange(CustomTestCase):
+    """SGLANG_PP_DSPARK_SPLIT_ROUND: the last stage launches a verify round in one
+    iteration and sends its output from the next, after the round's second half."""
+
+    def test_an_iteration_that_began_a_round_only_receives(self):
+        """Its exchange posts the receive and takes nothing from the output queue:
+        the round's output is not there yet. Today's exchange would take it."""
+        ops, queue = [], deque()
+        scheduler = _last_stage_for_split(3, ops, queue)
+        with published_topology(role="scheduler", ranks={"world_rank": 2}, pp_size=3):
+            got = scheduler._pp_dspark_recv_outputs(0, 1)
+            self.assertEqual(ops, [("recv", "relay")])
+            self.assertEqual(len(got), 3)
+            self.assertIsNotNone(got[1])
+            # The micro-batches themselves are as they were.
+            self.assertTrue(all(mb is not None for mb in scheduler.mbs))
+            with self.assertRaises(IndexError):
+                scheduler._pp_send_recv_and_preprocess_output_tensors(
+                    0, 1, scheduler.mbs, scheduler.mb_metadata, queue, None
+                )
+
+    def test_the_last_stage_keeps_send_then_receive(self):
+        """Per iteration the last stage of three still posts one output send, then
+        one receive, as an even rank does today: the send is the previous round's
+        (posted with its second half), the receive this iteration's. An odd last
+        rank receives first today, an order the split does not keep, so the switch
+        is refused there (dspark_pp_launch.split_round_refusal)."""
+        ops, queue = [], deque()
+        scheduler = _last_stage_for_split(3, ops, queue)
+        with published_topology(role="scheduler", ranks={"world_rank": 2}, pp_size=3):
+            # Today: iteration n sends round n's output, then receives.
+            queue.append((None, SimpleNamespace(tensors={"round": "n"})))
+            scheduler._pp_send_recv_and_preprocess_output_tensors(
+                0, 1, scheduler.mbs, scheduler.mb_metadata, queue, None
+            )
+            today = [kind for kind, _ in ops]
+            ops.clear()
+            # Split: iteration n sends round n - 1's output with its second half,
+            # then begins round n and receives.
+            queue.append((None, SimpleNamespace(tensors={"round": "n - 1"})))
+            scheduler.send_output_work = scheduler._pp_send_output_to_next_stage(
+                2, scheduler.mbs, queue, None
+            )
+            scheduler._pp_dspark_recv_outputs(0, 1)
+        self.assertEqual(today, ["send", "recv"])
+        self.assertEqual(ops, [("send", "n - 1"), ("recv", "relay")])
+        self.assertEqual(len(queue), 0)
+
+
+def _ring_streams(rounds, split):
+    """What three stages post on their communication streams, in order, with every
+    micro-batch a verify round, launch first, depth 0 (read off event_loop_pp).
+    ("send" | "recv", kind, round, peer): a proxy goes 0 -> 1 -> 2, an output goes
+    2 -> 0 -> 1 -> 2, relayed one iteration after it was received. ``split``: the
+    last stage sends round n - 1's output before it receives proxy n."""
+    streams = [deque(), deque(), deque()]
+
+    def post(rank, op, kind, n, peer):
+        if 0 <= n < rounds:
+            streams[rank].append((op, kind, n, peer))
+
+    for n in range(rounds + 4):
+        # Stage 0: launch; relay the output received one iteration ago, receive
+        # the last stage's; then its proxy.
+        post(0, "send", "output", n - 3, 1)
+        post(0, "recv", "output", n - 2, 2)
+        post(0, "send", "proxy", n, 1)
+        # Stage 1 (odd: receives before it relays).
+        post(1, "recv", "proxy", n, 0)
+        post(1, "recv", "output", n - 2, 0)
+        post(1, "send", "output", n - 3, 2)
+        post(1, "send", "proxy", n, 2)
+        # The last stage.
+        if split:
+            post(2, "send", "output", n - 1, 0)
+            post(2, "recv", "proxy", n, 1)
+        else:
+            post(2, "recv", "proxy", n, 1)
+            post(2, "send", "output", n, 0)
+        post(2, "recv", "output", n - 2, 1)
+    return streams
+
+
+def _drain(streams):
+    """The worst case: an operation completes only with its peer's matching one,
+    each at the head of its stream. Returns what is left when nothing moves."""
+    moved = True
+    while moved:
+        moved = False
+        for rank, stream in enumerate(streams):
+            if not stream or stream[0][0] != "send":
+                continue
+            _, kind, n, peer = stream[0]
+            if streams[peer] and streams[peer][0] == ("recv", kind, n, rank):
+                stream.popleft()
+                streams[peer].popleft()
+                moved = True
+    return [list(stream) for stream in streams]
+
+
+class TestSplitRoundRingOrder(CustomTestCase):
+    def test_three_stages_drain_with_the_last_stage_split(self):
+        """One stream a stage and rendezvous sends: today's order drains, and so
+        does the order with the last stage's verify round in two halves, where the
+        output send moved ahead of the proxy receive."""
+        for split in (False, True):
+            with self.subTest(split=split):
+                streams = _ring_streams(rounds=12, split=split)
+                self.assertEqual([len(s) for s in streams], [36, 48, 36])
+                self.assertEqual(_drain(streams), [[], [], []])
+
+    def test_the_model_does_see_a_cross_wait(self):
+        """The same model on the order the parity rule forbids: two stages that
+        both send first never drain."""
+        streams = [
+            deque([("send", "output", 0, 1), ("recv", "output", 1, 1)]),
+            deque([("send", "output", 1, 0), ("recv", "output", 0, 0)]),
+        ]
+        self.assertEqual([len(s) for s in _drain(streams)], [2, 2])
+
+
 class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
     def test_middle_prefill_chunks_keep_their_output_message(self):
         """The output message carries a chunk's routed experts to the first
