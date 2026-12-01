@@ -213,7 +213,7 @@ GGUF_SERVED_IDS = frozenset(
 )
 
 # Types the hot/cold cold tier serves (hotcold_manifest.COLD_GGML_TYPES).
-HOTCOLD_COLD_IDS = frozenset({22, 137, 144, 145, 156, 157})
+HOTCOLD_COLD_IDS = frozenset({22, 137, 144, 145, 153, 154, 156, 157, 158})
 
 # Types with no matmul kernel of their own that the GGUF model path serves by
 # dequantising on the GPU at every call and multiplying dense
@@ -230,7 +230,7 @@ DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 # tier, an all-GGUF MoE layer, a dense layer at decode-size batches); the rest
 # of the model stays on the dequantise path. SGLANG_GGUF_NATIVE_TYPES names the
 # ones in use.
-GGUF_NATIVE_IDS = frozenset({137, 156, 157})
+GGUF_NATIVE_IDS = frozenset({137, 153, 154, 156, 157, 158})
 NATIVE_SWITCH = "SGLANG_GGUF_NATIVE_TYPES"
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}

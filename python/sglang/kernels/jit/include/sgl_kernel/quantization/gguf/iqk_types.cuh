@@ -4,16 +4,19 @@
 // Copyright (C) 2024-2025 Iwan Kawrakow (ikawrakow) and the ik_llama.cpp authors
 //
 // Block layouts, value tables and table lookups of ik_llama.cpp's IQ2_K (ggml type 137),
-// IQ4_KS (144), IQ2_KS (145), IQ3_KS (156) and IQ2_KL (157), copied from ik_llama.cpp 7c1deaf3:
+// IQ4_KS (144), IQ2_KS (145), IQ3_KS (156) and IQ2_KL (157), and the block layouts and value
+// generator of its trellis types IQ2_KT (153), IQ3_KT (154) and IQ1_KT (158), copied from
+// ik_llama.cpp 7c1deaf3:
 // ggml/src/ggml-common.h (block_iq2_k, block_iq4_ks, block_iq2_ks, block_iq3_ks, block_iq2_kl,
-// iq2nl_values, iq3nl_values, iq4k_values, iq2kl_values),
+// block_iq1_kt, block_iq2_kt, block_iq3_kt, iq2nl_values, iq3nl_values, iq4k_values, iq2kl_values),
+// ggml/src/ggml-cuda/iqk_mmvq_templates.cuh (kt_dot4, kt_dot4_signed: the generator),
 // ggml/src/ggml-cuda/iqk_cuda_common.h (get_int_from_table_8) and
 // ggml/src/ggml-cuda/vecdotq.cuh (get_int_from_table_16).
 //
 // The KS / KL types carry a per-row header before the first block: IQ4_KS one float (4 bytes),
 // IQ2_KS, IQ3_KS and IQ2_KL one half (2 bytes). A row of K values is therefore
 // meta + K / 256 * sizeof(block) bytes (ggml_row_size), not a whole number of blocks. IQ2_K has
-// no row header: its block starts with its own half scale.
+// no row header: its block starts with its own half scale. A trellis row starts with one float.
 //
 // One definition of a type's tables serves the matmul kernels (moe_vec_iqk.cuh, gguf_mma) and the
 // dequantise kernel (dequant/iqk.cuh, which checks its Format sizes against the blocks here).
@@ -25,8 +28,11 @@
 #define GGML_TYPE_IQ2_K_ID 137
 #define GGML_TYPE_IQ4_KS_ID 144
 #define GGML_TYPE_IQ2_KS_ID 145
+#define GGML_TYPE_IQ2_KT_ID 153
+#define GGML_TYPE_IQ3_KT_ID 154
 #define GGML_TYPE_IQ3_KS_ID 156
 #define GGML_TYPE_IQ2_KL_ID 157
+#define GGML_TYPE_IQ1_KT_ID 158
 
 typedef struct {
   uint8_t scales[QK_K / 32];
@@ -76,6 +82,30 @@ static_assert(
     sizeof(block_iq2_kl) == sizeof(uint16_t) + QK_K / 64 + QK_K / 4 + QK_K / 16, "wrong iq2_kl block size/padding");
 #define IQ2_KL_ROW_META 2
 
+// The trellis types: a float scale a row, then blocks of whole 4-byte words. An index stands
+// for a group of 8 values: 13 bits (IQ1_KT: ql, 4 bits of qh, 1 bit of sh) or 16 bits (ql).
+typedef struct {
+  uint8_t sh[QK_K / 32];  // 4-bit scales + 13th bits for groups of 8
+  uint8_t ql[QK_K / 8];   // low 8 bits for groups of 8
+  uint8_t qh[QK_K / 16];  // high 4 bits for groups of 8
+} block_iq1_kt;
+static_assert(sizeof(block_iq1_kt) == QK_K / 8 + QK_K / 16 + QK_K / 32, "wrong iq1_kt block size/padding");
+
+typedef struct {
+  uint8_t scales[QK_K / 64];
+  uint8_t ql[QK_K / 4];
+} block_iq2_kt;
+static_assert(sizeof(block_iq2_kt) == QK_K / 4 + QK_K / 64, "wrong iq2_kt block size/padding");
+
+// qh: the sign of weight w of the block is bit w / 32 of qh[w % 32].
+typedef struct {
+  uint8_t scales[QK_K / 64];
+  uint8_t ql[QK_K / 4];
+  uint8_t qh[QK_K / 8];
+} block_iq3_kt;
+static_assert(sizeof(block_iq3_kt) == QK_K / 4 + QK_K / 8 + QK_K / 64, "wrong iq3_kt block size/padding");
+#define IQK_KT_ROW_META 4
+
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};
 
@@ -114,4 +144,34 @@ static __device__ __forceinline__ int2 iqk_get_int_from_table_16(const int& q4, 
   v4 = __byte_perm(v1, v2, mask >> 16);
 
   return make_int2(__byte_perm(v3, v4, 0x6420), __byte_perm(v3, v4, 0x7531));
+}
+
+// The trellis types have no code table: a group's index (plus 4096) seeds a 32-bit generator
+// and each step gives one value, the sum of the four 6-bit fields of the state minus 126
+// (QuantizerIQKT<..., is_int = true>::set_values). One definition for the dequantise kernel
+// (dequant/kt.cuh) and the matmul kernels.
+static __device__ __forceinline__ int iqk_trellis_next(uint32_t& x) {
+  x *= 0xCBAC1FEDu;
+  return __dp4a(static_cast<int>(x & 0x3F3F3F3Fu), 0x01010101, -126);
+}
+
+// Four steps as int8 in one word, the first value in the low byte.
+static __device__ __forceinline__ int iqk_trellis4(uint32_t& x) {
+  int v4 = 0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    v4 |= (iqk_trellis_next(x) & 0xff) << 8 * k;
+  }
+  return v4;
+}
+
+// The same for IQ3_KT, whose codes are magnitudes: negated where `signs` holds 0xff in the
+// value's byte.
+static __device__ __forceinline__ int iqk_trellis4_signed(uint32_t& x, const uint32_t signs) {
+  int v4 = 0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    v4 |= abs(iqk_trellis_next(x)) << 8 * k;
+  }
+  return __vsub4(v4 ^ signs, signs);
 }

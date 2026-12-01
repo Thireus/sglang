@@ -25,12 +25,10 @@ namespace sglang {
 namespace gguf {
 namespace dequant {
 
-// One step of the generator: the next value of the group seeded into x.
+// One step of the generator (iqk_types.cuh, shared with the matmul kernels): the next value of
+// the group seeded into x.
 __device__ __forceinline__ float trellis_next(uint32_t& x) {
-  x *= 0xCBAC1FEDu;
-  const uint32_t s = x & 0x3F3F3F3Fu;
-  const int sum = static_cast<int>((s & 0xFF) + ((s >> 8) & 0xFF) + ((s >> 16) & 0xFF) + (s >> 24));
-  return static_cast<float>(sum) - 126.f;
+  return static_cast<float>(iqk_trellis_next(x));
 }
 
 // row: float d; block_iq1_kt: sh[8], ql[32], qh[16]
@@ -127,6 +125,11 @@ struct Format<155> {
     }
   }
 };
+
+// The types that also have matmul kernels: one layout, the blocks of iqk_types.cuh.
+static_assert(Format<153>::kBlockBytes == sizeof(block_iq2_kt) && Format<153>::kRowMeta == IQK_KT_ROW_META);
+static_assert(Format<154>::kBlockBytes == sizeof(block_iq3_kt) && Format<154>::kRowMeta == IQK_KT_ROW_META);
+static_assert(Format<158>::kBlockBytes == sizeof(block_iq1_kt) && Format<158>::kRowMeta == IQK_KT_ROW_META);
 
 }  // namespace dequant
 }  // namespace gguf

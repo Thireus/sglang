@@ -4,12 +4,15 @@
 // Copyright (C) 2024-2025 Iwan Kawrakow (ikawrakow) and the ik_llama.cpp authors
 //
 // GGUF vector MoE projection for ik_llama.cpp's IQ4_KS (144), IQ2_KS (145), IQ3_KS (156),
-// IQ2_KL (157) and IQ2_K (137). The vec_dot_<type>_q8_1 functions are copied from ik_llama.cpp
-// 7c1deaf3 ggml/src/ggml-cuda/template-instances/mmvq-instance-{iq4_ks,iq2_ks,iq3_ks,iq2_kl,
-// iq2_k}.cu (CUDA branch). The kernel follows moe_vec_q (moe_vec.cuh) but addresses rows in
-// bytes: a KS / KL row starts with a 4-byte (IQ4_KS) or 2-byte scale before its first block, so
-// the block-count expert offset of moe_vec_q would mis-stride them (IQ2_K has no row header and
-// takes the same kernel with a header of 0). JIT-only: the AOT build does not include this file.
+// IQ2_KL (157), IQ2_K (137) and the trellis types IQ2_KT (153), IQ3_KT (154) and IQ1_KT (158).
+// The vec_dot_<type>_q8_1 functions are copied from ik_llama.cpp 7c1deaf3
+// ggml/src/ggml-cuda/template-instances/mmvq-instance-{iq4_ks,iq2_ks,iq3_ks,iq2_kl,iq2_k,
+// iq1_kt,iq2_kt,iq3_kt}.cu (CUDA branch; whole blocks of 256 only: a row that ends in ik's
+// 32-value tail blocks is refused on the host). The kernel follows moe_vec_q (moe_vec.cuh) but
+// addresses rows in bytes: a KS / KL / KT row starts with a 4-byte (IQ4_KS, KT) or 2-byte scale
+// before its first block, so the block-count expert offset of moe_vec_q would mis-stride them
+// (IQ2_K has no row header and takes the same kernel with a header of 0). JIT-only: the AOT
+// build does not include this file.
 //
 // Each function adds, for the eight 4-value words of one thread, scale x activation scale x the
 // integer dot product of the codes' int8 values (the tables of iqk_types.cuh, the values the
@@ -241,6 +244,79 @@ static __device__ __forceinline__ void vec_dot_iq2_k_q8_1(
               __low2float(bq8_1[4 * (i4 / 4) + 2].ds) * sumi3 + __low2float(bq8_1[4 * (i4 / 4) + 3].ds) * sumi4);
 }
 
+// The trellis types: a thread takes one 32-value sub-block, four groups of 8 values that each
+// come from the generator seeded with the group's index (iqk_types.cuh, the values the
+// dequantise kernel makes in dequant/kt.cuh), times one scale a sub-block.
+//
+// IQ1_KT: a 13-bit index (ql, 4 bits of qh, 1 bit of sh), the scale iq4k[4 bits of sh].
+static __device__ __forceinline__ void vec_dot_iq1_kt_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  float scale = *(const float*)vbq;
+  const block_iq1_kt* bq1 = (const block_iq1_kt*)((const char*)vbq + sizeof(float)) + kbx;
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const int ls = iqk_iq4k_values[bq1->sh[ib32] & 0xf];
+  const float dl = scale * ls;
+  int sumi = 0;
+  for (int j = 0; j < 4; ++j) {
+    uint32_t val = bq1->ql[4 * ib32 + j] + 4096 + ((bq1->qh[4 * (ib32 % 4) + j] << (8 - 4 * (ib32 / 4))) & 0xf00) +
+                   ((bq1->sh[ib32] << (8 - j)) & 0x1000);
+    sumi = __dp4a(iqk_trellis4(val), q8[2 * j + 0], sumi);
+    sumi = __dp4a(iqk_trellis4(val), q8[2 * j + 1], sumi);
+  }
+  *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+// IQ2_KT: a 16-bit index, the scale iq4k[4 bits]. The value is that of ik's
+// dequantize_row_iq2_kt, which the dequantise kernel reproduces; ik's own matmul kernels scale
+// this type by 1.05 more (mmvq-instance-iq2_kt.cu), its dequantiser does not.
+static __device__ __forceinline__ void vec_dot_iq2_kt_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  float scale = *(const float*)vbq;
+  const block_iq2_kt* bq2 = (const block_iq2_kt*)((const char*)vbq + sizeof(float)) + kbx;
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const int ls = iqk_iq4k_values[(bq2->scales[ib32 % 4] >> 4 * (ib32 / 4)) & 0xf];
+  const float dl = scale * ls;
+  auto ql = (const uint16_t*)bq2->ql;
+  int sumi = 0;
+  for (int j = 0; j < 4; ++j) {
+    uint32_t val = ql[4 * ib32 + j] + 4096;
+    sumi = __dp4a(iqk_trellis4(val), q8[2 * j + 0], sumi);
+    sumi = __dp4a(iqk_trellis4(val), q8[2 * j + 1], sumi);
+  }
+  *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+// IQ3_KT: a 16-bit index for the magnitudes, a 4-bit scale, and one sign bit a weight (bit
+// w / 32 of qh[w % 32]): a sign that a zero-sign repair set is applied as it is. The row scale
+// is multiplied by 1.01 first, as the dequantiser does.
+static __device__ __forceinline__ void vec_dot_iq3_kt_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  const float scale = *(const float*)vbq * 1.01f;
+  const block_iq3_kt* bq3 = (const block_iq3_kt*)((const char*)vbq + sizeof(float)) + kbx;
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const int ls = (bq3->scales[ib32 % 4] >> 4 * (ib32 / 4)) & 0xf;
+  const float dl = scale * ls;
+  auto ql = (const uint16_t*)bq3->ql;
+  const uint32_t mask = 0x01010101u << ib32;
+  const uint32_t* qh = (const uint32_t*)bq3->qh;
+  int sumi = 0;
+  for (int j = 0; j < 4; ++j) {
+    uint32_t val = ql[4 * ib32 + j] + 4096;
+    sumi = __dp4a(iqk_trellis4_signed(val, __vcmpne4(qh[2 * j + 0] & mask, 0)), q8[2 * j + 0], sumi);
+    sumi = __dp4a(iqk_trellis4_signed(val, __vcmpne4(qh[2 * j + 1] & mask, 0)), q8[2 * j + 1], sumi);
+  }
+  *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 template <typename scalar_t, typename block_q_t, int row_meta, int vdr, vec_dot_iqk_cuda_t vec_dot>
 static __global__ void moe_vec_iqk(
     const void* __restrict__ vx,
@@ -313,5 +389,8 @@ SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_ks_q8_1_cuda, block_iq2_ks, IQ2_KS_ROW_M
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq3_ks_q8_1_cuda, block_iq3_ks, IQ3_KS_ROW_META, vec_dot_iq3_ks_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_kl_q8_1_cuda, block_iq2_kl, IQ2_KL_ROW_META, vec_dot_iq2_kl_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_k_q8_1_cuda, block_iq2_k, IQ2_K_ROW_META, vec_dot_iq2_k_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_kt_q8_1_cuda, block_iq1_kt, IQK_KT_ROW_META, vec_dot_iq1_kt_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_kt_q8_1_cuda, block_iq2_kt, IQK_KT_ROW_META, vec_dot_iq2_kt_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq3_kt_q8_1_cuda, block_iq3_kt, IQK_KT_ROW_META, vec_dot_iq3_kt_q8_1)
 
 #undef SGLANG_MOE_VEC_IQK_LAUNCHER

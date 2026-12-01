@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// Host entry of the GGUF MoE int8 tensor-core matmul (IQ2_S, IQ2_K, IQ4_KS, IQ2_KS, IQ3_KS and
-// IQ2_KL). The device code is ported from ik_llama.cpp (Copyright (C) 2024-2025 Iwan Kawrakow and
-// the ik_llama.cpp authors, MIT), see sgl_kernel/quantization/gguf_mma/mmq_id.cuh.
+// Host entry of the GGUF MoE int8 tensor-core matmul (IQ2_S, IQ2_K, IQ4_KS, IQ2_KS, IQ3_KS,
+// IQ2_KL and the trellis types IQ1_KT, IQ2_KT, IQ3_KT). The device code is ported from ik_llama.cpp (Copyright (C)
+// 2024-2025 Iwan Kawrakow and the ik_llama.cpp authors, MIT), see sgl_kernel/quantization/gguf_mma/mmq_id.cuh.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
