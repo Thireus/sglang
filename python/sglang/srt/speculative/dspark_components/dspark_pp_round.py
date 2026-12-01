@@ -13,7 +13,7 @@ reads it, so nothing rolls back.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -67,7 +67,23 @@ class _RoundOutcome(NamedTuple):
     stride: int
 
 
+class PendingRound(NamedTuple):
+    """A verify round between its two halves (SGLANG_PP_DSPARK_SPLIT_ROUND)."""
+
+    relay: DSparkPPRelayInput
+    outcome: _RoundOutcome
+    rids: List[str]
+    sampling_info: object
+    return_logprob: bool
+    mb_id: int
+    decoding_requests: int
+
+
 class DSparkPPLastStage:
+    # The requests that finished while a verify round was between its halves; None
+    # when no round is.
+    _held_finished: Optional[List[str]] = None
+
     def __init__(
         self,
         worker: DSparkWorkerV2,
@@ -183,6 +199,89 @@ class DSparkPPLastStage:
             new_seq_lens=outcome.new_seq_lens,
             next_verify_chain=chain,
         )
+
+    # ---- the round in two halves (SGLANG_PP_DSPARK_SPLIT_ROUND) -------------------
+
+    def begin_round(
+        self,
+        batch: ScheduleBatch,
+        relay: DSparkPPRelayInput,
+        *,
+        pp_proxy_tensors,
+        mb_id: int,
+        decoding_requests: int,
+    ) -> PendingRound:
+        """``forward_round`` of a verify round up to its first host read: the verify
+        is launched, the accept and the commits are queued behind it, and nothing
+        waits for the card. ``finish_round`` is the rest. Runs inside the scheduler's
+        forward isolation; the other half runs on the batch as this one left it."""
+        rids = [req.rid for req in batch.reqs]
+        sampling_info = batch.sampling_info
+        return_logprob = batch.return_logprob
+        outcome = self._run_verify(batch, relay, pp_proxy_tensors, rids)
+        # The stash and the switch hear of a request that finishes from here on
+        # after this round's draft, as when the round ran whole.
+        if self._held_finished is None:
+            self._held_finished = []
+        return PendingRound(
+            relay=relay,
+            outcome=outcome,
+            rids=rids,
+            sampling_info=sampling_info,
+            return_logprob=return_logprob,
+            mb_id=mb_id,
+            decoding_requests=decoding_requests,
+        )
+
+    def finish_round(
+        self, batch: ScheduleBatch, pending: PendingRound
+    ) -> Tuple[GenerationBatchResult, torch.Tensor]:
+        """``forward_round`` from its first host read, on what ``begin_round`` left:
+        the same statements in the same order. Also returns the new lengths on the
+        host, read before the draft is queued: read after it, they wait for it."""
+        relay, outcome, rids = pending.relay, pending.outcome, pending.rids
+        try:
+            if self.verify_stats is None:
+                self.switch.note_verify(rids, outcome.commit_lens.tolist())
+            else:
+                commit_lens, verify_lens = read_round(
+                    outcome.commit_lens,
+                    relay.verify_cutoff() if verify_schedule_enabled() else None,
+                )
+                self.switch.note_verify(rids, commit_lens)
+                self.verify_stats.note(commit_lens, verify_lens)
+            new_seq_lens_cpu = outcome.new_seq_lens.to("cpu")
+            chain = None
+            if self.switch.should_draft(
+                mb_id=pending.mb_id,
+                rids=rids,
+                decoding_requests=pending.decoding_requests,
+                return_logprob=pending.return_logprob,
+            ):
+                chain = self._tail_draft(batch, outcome, rids, pending.sampling_info)
+            else:
+                # This request's chain will not be verified; nor will its logits be read.
+                for rid in rids:
+                    self.stash.drop(rid)
+            result = GenerationBatchResult(
+                logits_output=outcome.logits_output,
+                next_token_ids=outcome.next_token_ids,
+                accept_lens=outcome.commit_lens,
+                can_run_cuda_graph=outcome.can_run_graph,
+                next_draft_input=make_next_draft_input(
+                    bonus_tokens=outcome.bonus,
+                    new_seq_lens=outcome.new_seq_lens,
+                ),
+                speculative_num_draft_tokens=self.width,
+                speculative_output_stride=outcome.stride,
+                new_seq_lens=outcome.new_seq_lens,
+                next_verify_chain=chain,
+            )
+        finally:
+            held, self._held_finished = self._held_finished, None
+        for rid in held or ():
+            self.note_request_finished(rid)
+        return result, new_seq_lens_cpu
 
     # ---- this round ------------------------------------------------------------
 
@@ -434,6 +533,10 @@ class DSparkPPLastStage:
     # ---- housekeeping ------------------------------------------------------------
 
     def note_request_finished(self, rid: str) -> None:
+        if self._held_finished is not None:
+            # A verify round is between its halves: finish_round passes this on.
+            self._held_finished.append(rid)
+            return
         self.stash.drop(rid)
         self.switch.forget(rid)
         if self.verify_stats is not None:

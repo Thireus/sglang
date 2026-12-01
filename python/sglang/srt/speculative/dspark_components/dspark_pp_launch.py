@@ -107,6 +107,27 @@ def pp_dspark_refusal(cfg: Any, hf_config: Any) -> Optional[str]:
             "SGLANG_PP_DSPARK_VERIFY_SURVIVAL does not run with "
             "SGLANG_DSPARK_USE_ONLINE_ESTIMATOR"
         )
+    if envs.SGLANG_PP_DSPARK_SPLIT_ROUND.get():
+        return split_round_refusal(cfg)
+    return None
+
+
+def split_round_refusal(cfg: Any) -> Optional[str]:
+    """Why SGLANG_PP_DSPARK_SPLIT_ROUND cannot split this launch's rounds, or None."""
+    if int(cfg.pp_size) % 2 == 0:
+        # The split keeps the last stage's order of output send, then receive,
+        # which is the order of an even rank only (the parity of the exchange).
+        return "SGLANG_PP_DSPARK_SPLIT_ROUND needs an odd --pp-size"
+    if cfg.pp_async_batch_depth > 0:
+        return "SGLANG_PP_DSPARK_SPLIT_ROUND needs --pp-async-batch-depth 0"
+    if cfg.enable_unified_memory:
+        # The pool's record of a forward covers the whole round.
+        return "SGLANG_PP_DSPARK_SPLIT_ROUND does not run with --enable-unified-memory"
+    if cfg.enable_unified_cache_external_linker:
+        return (
+            "SGLANG_PP_DSPARK_SPLIT_ROUND does not run with "
+            "--enable-unified-cache-external-linker"
+        )
     return None
 
 

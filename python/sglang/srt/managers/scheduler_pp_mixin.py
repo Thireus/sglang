@@ -67,6 +67,7 @@ if TYPE_CHECKING:
         RpcReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_pp_dspark import PendingLastStageRound
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
@@ -153,6 +154,10 @@ class SchedulerPPMixin:
     # The relay's DSpark flow (scheduler_pp_dspark.py), also per instance.
     _pp_dspark_relay: bool = False
     _pp_dspark_launch_first: bool = False
+    # SGLANG_PP_DSPARK_SPLIT_ROUND on the last stage, and the verify round that
+    # is between its two halves; also per instance.
+    _pp_dspark_split_round: bool = False
+    _pp_dspark_pending_round: Optional[PendingLastStageRound] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -199,6 +204,9 @@ class SchedulerPPMixin:
                     mb_id + get_parallel().pp_size
                 ) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
+                if self._pp_dspark_pending_round is not None:
+                    # Its verify may be over already (one stream): draft at once.
+                    self._pp_dspark_finish_round(only_if_done=True)
                 self._pp_mark_capacity_digest()
                 with torch.profiler.record_function("recv_requests"):
                     recv_reqs = self._pp_ingest_requests()
@@ -221,6 +229,10 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if self._pp_dspark_pending_round is not None:
+                    # The round launched one iteration ago: its second half and
+                    # its output, before this iteration's proxy and launch.
+                    self._pp_dspark_finish_round()
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
@@ -242,7 +254,18 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
-                if cur_batch:
+                round_begun = self._pp_dspark_split_round and self._pp_dspark_splits(
+                    cur_batch
+                )
+                if round_begun:
+                    # The first half of a verify round: the receive below, the
+                    # result it brings and the next iteration's schedule run
+                    # while the verify is on the card.
+                    self._pp_dspark_begin_round(mb_id, cur_batch, pp_proxy_tensors)
+                    next_pp_outputs, next_batch_result, d2h_event = (
+                        self._pp_dspark_recv_outputs(next_first_rank_mb_id, next_mb_id)
+                    )
+                elif cur_batch:
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
                         cur_batch,
@@ -250,7 +273,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
-                if not exchange_outputs_before_forward:
+                if not exchange_outputs_before_forward and not round_begun:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -730,6 +753,21 @@ class SchedulerPPMixin:
         self._pp_dspark_launch_first = (
             self._pp_dspark_relay and envs.SGLANG_PP_DSPARK_LAUNCH_FIRST.get()
         )
+        # An even last rank at depth 0 sends its output, then receives: the order
+        # the two halves keep (dspark_pp_launch.split_round_refusal).
+        self._pp_dspark_split_round = (
+            self._pp_dspark_relay
+            and self.pp_group.is_last_rank
+            and get_parallel().pp_rank % 2 == 0
+            and get_parallel().pp_async_batch_depth == 0
+            and envs.SGLANG_PP_DSPARK_SPLIT_ROUND.get()
+        )
+        self._pp_dspark_pending_round = None
+        if self._pp_dspark_split_round:
+            logger.info(
+                "DSpark on the pipeline, last stage: verify rounds run in two "
+                "halves around the wait for the card."
+            )
 
         self.send_req_work = []
         self.send_proxy_work = []
@@ -2051,6 +2089,146 @@ class SchedulerPPMixin:
                         (ready_event, PPProxyTensors(tensor_dict))
                     )
         return result, event
+
+    # ---- SGLANG_PP_DSPARK_SPLIT_ROUND: a verify round of the last stage in two
+    # halves. The first is `_pp_launch_batch` and `run_batch` up to the round's
+    # first host read, the second is the rest of both and the round's output send;
+    # between them the loop receives and processes the next micro-batch's result
+    # and schedules it. On the forward stream the order stays verify, draft, next
+    # verify, and all of it is this micro-batch's rows.
+
+    def _pp_dspark_splits(self: Scheduler, batch: Optional[ScheduleBatch]) -> bool:
+        """Whether this launch is a verify round, which runs in two halves. A
+        prefill batch and a plain round keep the whole round."""
+        if not batch:
+            return False
+        from sglang.srt.managers.scheduler_pp_dspark import pp_dspark_round_splits
+
+        return pp_dspark_round_splits(batch)
+
+    def _pp_dspark_begin_round(
+        self: Scheduler,
+        mb_id: int,
+        cur_batch: ScheduleBatch,
+        pp_proxy_tensors: PPProxyTensors,
+    ) -> None:
+        """The first half: launch the verify, queue the accept and the commits."""
+        with torch.profiler.record_function("run_batch"):
+            with self.forward_stream_ctx:
+                self._pp_wait_forward_dependencies()
+                set_time_batch(
+                    cur_batch.reqs,
+                    "set_run_batch_cpu_start_time",
+                    trace_only=True,
+                )
+                if pp_proxy_tensors is not None:
+                    # Prevent allocator reuse of received tensors while the forward
+                    # stream is still consuming them.
+                    for tensor in pp_proxy_tensors.tensors.values():
+                        if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
+                            tensor.record_stream(self.forward_stream)
+                pending = self._pp_dspark_run_batch_begin(cur_batch, pp_proxy_tensors)
+                # Complete when the card has run the verify, the accept and the
+                # commits: the second half reads no value of the round before it.
+                pending.launched = self.device_module.Event()
+                pending.launched.record(self.device_module.current_stream())
+        pending.mb_id = mb_id
+        self._pp_dspark_pending_round = pending
+
+    def _pp_dspark_finish_round(self: Scheduler, only_if_done: bool = False) -> None:
+        """The second half of the round between its halves, then its output to the
+        first stage, in the order of a whole round's iteration. ``only_if_done``
+        leaves the round alone while the card is still on its first half."""
+        pending = self._pp_dspark_pending_round
+        if only_if_done and not pending.launched.query():
+            return
+        self._pp_dspark_pending_round = None
+        mb_id, cur_batch = pending.mb_id, pending.batch
+        with torch.profiler.record_function("run_batch"):
+            with self.forward_stream_ctx:
+                pending.launched.synchronize()
+                # The draft is a launch of its own: a micro-batch was scheduled
+                # since the verify's, so it follows the schedule stream as a
+                # launch does, and the write-after-read barrier follows it.
+                self.forward_stream.wait_stream(self.schedule_stream)
+                result = self._pp_dspark_run_batch_finish(pending)
+                set_time_batch(
+                    cur_batch.reqs,
+                    "set_run_batch_cpu_end_time",
+                    trace_only=True,
+                    attrs={"pp_mb_id": mb_id},
+                )
+                event = self.device_module.Event()
+                event.record(self.device_module.current_stream())
+                self.mb_metadata[mb_id] = PPBatchMetadata(
+                    can_run_cuda_graph=result.can_run_cuda_graph,
+                    fwd_batch=_pp_snapshot_forward_batch(cur_batch),
+                    verify_out_cache_loc=result.spec_verify_out_cache_loc,
+                    spec_verify_ids=result.spec_verify_ids,
+                    fpm_timing=result.fpm_timing,
+                    routed_experts_slots=_pp_routed_experts_slots(result),
+                    forward_launch=result.forward_launch,
+                    unified_forward_done=result.unified_forward_done,
+                    forward_done=event,
+                )
+                tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
+                ready_event = event
+                if pp_output_rows_to_host(tensor_dict):
+                    # The send waits for these copies, which follow the forward.
+                    ready_event = self.device_module.Event()
+                    ready_event.record(self.device_module.current_stream())
+                self.last_rank_comm_queue.append(
+                    (ready_event, PPProxyTensors(tensor_dict))
+                )
+        self.launch_event = event
+        self._pp_apply_war_barrier()
+        self._pp_commit_comm_work(work=self.send_output_work)
+        self.send_output_work = self._pp_send_output_to_next_stage(
+            mb_id, self.mbs, self.last_rank_comm_queue, self.pp_outputs
+        )
+
+    def _pp_dspark_recv_outputs(
+        self: Scheduler, next_first_rank_mb_id: int, next_mb_id: int
+    ) -> Tuple[
+        Optional[PPProxyTensors],
+        Optional[GenerationBatchResult],
+        Optional[torch.Event],
+    ]:
+        """The output exchange of an iteration that began a round: its receive
+        alone. That round's output goes with its second half, which also commits
+        the send before it."""
+        # No output is due: the send finds no micro-batch at its slot.
+        mbs = list(self.mbs)
+        mbs[next_first_rank_mb_id] = None
+        next_pp_outputs, next_batch_result, d2h_event, _ = (
+            self._pp_send_recv_and_preprocess_output_tensors(
+                next_first_rank_mb_id,
+                next_mb_id,
+                mbs,
+                self.mb_metadata,
+                self.last_rank_comm_queue,
+                self.pp_outputs,
+            )
+        )
+        return next_pp_outputs, next_batch_result, d2h_event
+
+    def _pp_dspark_run_batch_begin(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> PendingLastStageRound:
+        """`run_batch` for that round, up to its first host read."""
+        from sglang.srt.managers.scheduler_pp_dspark import run_batch_begin
+
+        return run_batch_begin(self, batch, pp_proxy_tensors)
+
+    def _pp_dspark_run_batch_finish(
+        self: Scheduler, pending: PendingLastStageRound
+    ) -> GenerationBatchResult:
+        """The rest of `run_batch` for that round."""
+        from sglang.srt.managers.scheduler_pp_dspark import run_batch_finish
+
+        return run_batch_finish(self, pending)
 
     def get_rids(
         self: Scheduler, req_queue: List[Req], is_send: bool, *poll_statuses_group

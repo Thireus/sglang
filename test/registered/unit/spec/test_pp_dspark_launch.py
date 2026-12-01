@@ -93,6 +93,36 @@ class TestRefusals(CustomTestCase):
         with envs.SGLANG_PP_DSPARK_SWITCH.override("maybe"):
             self.assertIn("auto, on or off", self._refusal())
 
+    def test_the_split_round_names_what_it_cannot_run_with(self):
+        """SGLANG_PP_DSPARK_SPLIT_ROUND: an even last rank keeps its output send
+        before its receive, depth 0 has one output a round, and run_batch's tail
+        for unified memory and the external linker stays whole."""
+        fits = dict(
+            pp_async_batch_depth=0,
+            enable_unified_memory=False,
+            enable_unified_cache_external_linker=False,
+        )
+        self.assertIsNone(launch.split_round_refusal(_cfg(**fits)))
+        self.assertIsNone(launch.split_round_refusal(_cfg(**fits, pp_size=5)))
+        for overrides, expect in (
+            (dict(pp_size=2), "odd --pp-size"),
+            (dict(pp_size=4), "odd --pp-size"),
+            (dict(pp_async_batch_depth=1), "--pp-async-batch-depth 0"),
+            (dict(enable_unified_memory=True), "--enable-unified-memory"),
+            (dict(enable_unified_cache_external_linker=True), "external-linker"),
+        ):
+            with self.subTest(expect=expect):
+                refusal = launch.split_round_refusal(_cfg(**{**fits, **overrides}))
+                self.assertIn("SGLANG_PP_DSPARK_SPLIT_ROUND", refusal)
+                self.assertIn(expect, refusal)
+        # Off, the launch is asked none of it; on, it is the launch's refusal.
+        blocked = _cfg(**{**fits, "pp_async_batch_depth": 1})
+        self.assertIsNone(self._refusal(blocked))
+        self.assertIsNone(self._refusal())
+        with envs.SGLANG_PP_DSPARK_SPLIT_ROUND.override(True):
+            self.assertIsNone(self._refusal(_cfg(**fits)))
+            self.assertIn("--pp-async-batch-depth 0", self._refusal(blocked))
+
     def test_validate_raises_with_the_name(self):
         server_args = object()
         with (

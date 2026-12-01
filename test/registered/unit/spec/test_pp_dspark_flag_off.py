@@ -47,10 +47,20 @@ NEW_FUNCTIONS = {
     "_pp_dspark_launches_first",
     "_pp_dspark_draft_layers",
     "_maybe_add_pp_dspark_plain_family",
+    # SGLANG_PP_DSPARK_SPLIT_ROUND (test_pp_dspark_split_round_off.py folds that
+    # switch alone, the relay on).
+    "_pp_dspark_splits",
+    "_pp_dspark_begin_round",
+    "_pp_dspark_finish_round",
+    "_pp_dspark_recv_outputs",
+    "_pp_dspark_run_batch_begin",
+    "_pp_dspark_run_batch_finish",
 }
 NEW_ATTRIBUTES = {
     "_pp_dspark_relay",
     "_pp_dspark_launch_first",
+    "_pp_dspark_split_round",
+    "_pp_dspark_pending_round",
     "spec_verify_ids",
     "pp_last_stage",
     "plain_decode_family",
@@ -75,14 +85,16 @@ class _FlagOff(ast.NodeTransformer):
         if isinstance(node.value, ast.Name) and node.value.id == "self":
             if node.attr in ("_pp_dspark_relay", "_pp_dspark_launch_first"):
                 return ast.Constant(False)
+            if node.attr == "_pp_dspark_split_round":
+                return ast.Constant(False)
             if node.attr == "plain_decode_family":
                 return ast.Constant(False)
-            if node.attr == "pp_last_stage":
+            if node.attr in ("pp_last_stage", "_pp_dspark_pending_round"):
                 return ast.Constant(None)
         return node
 
     def visit_Name(self, node):
-        if node.id in ("launch_first", "plain_decode_family"):
+        if node.id in ("launch_first", "plain_decode_family", "round_begun"):
             return ast.Constant(False)
         if node.id == "relay_cls":
             return ast.Name("PPSpecRelayInput", ast.Load())
@@ -177,6 +189,12 @@ class _FlagOff(ast.NodeTransformer):
         if text in ("verify_max_bs", "relay_cls", "self.plain_decode_family"):
             return None
         if text in ("self._pp_dspark_relay", "self._pp_dspark_launch_first"):
+            return None
+        if text in (
+            "self._pp_dspark_split_round",
+            "self._pp_dspark_pending_round",
+            "round_begun",
+        ):
             return None
         if text == "self.pp_last_stage" or text.startswith(
             ("SGLANG_PP_DSPARK_", "SGLANG_DSV41_DRAFT_DUMP_")
