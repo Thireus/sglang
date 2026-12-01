@@ -6,9 +6,10 @@ penalty index, its seed, and the watermark algorithm's per-request values.
   one `gather`, so a step with no admission copies none of them to the device.
 - Writes and gathers are enqueued on the scheduler's stream in host order: a
   launch's gather runs before a later admission rewrites a reused slot.
-- A launch over the same slots as the previous gather, with no write since,
-  reuses that gather's tensors: a decode batch whose requests did not change
-  keeps one set of them. Callers must not write them in place.
+- A launch over the same slots as one of the last few gathers, with no write
+  since, reuses that gather's tensors: a decode batch whose requests did not
+  change keeps one set of them, and so does each of a pipeline's micro-batches,
+  which launch in turn. Callers must not write them in place.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
 class SamplingRows(NamedTuple):
     """One launch's state read from its rows of `SamplingParamsPool`, in batch
     order; field names match `SamplingBatchInfo`'s. All fields but `step_penalties`
-    may be the previous launch's (see the module docstring)."""
+    may be an earlier launch's (see the module docstring)."""
 
     temperatures: torch.Tensor  # [bs, 1] fp32
     top_ps: torch.Tensor  # [bs] fp32
@@ -84,6 +85,11 @@ class SamplingRows(NamedTuple):
         )
 
 
+# Gathers kept between writes: a pipeline rotates pp_size + pp_async_batch_depth
+# micro-batches, each with its own slots; 8 covers that with room for a prefill.
+_MAX_CACHED_GATHERS = 8
+
+
 class SamplingParamsPool:
     # Fields of `table`, one row each, floats as fp32 bits and int64 values as
     # (low, high) int32 halves: one int32 gather reads them all, top_k exact.
@@ -116,9 +122,9 @@ class SamplingParamsPool:
         self.has_seed_host = np.zeros(num_rows, dtype=bool)
         self.penalty_indices_host = np.full(num_rows, -1, dtype=np.int64)
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
-        # The last gather's slots, its rows without penalties, and its rows'
-        # penalty indices; a write invalidates it.
-        self._last_gather: Optional[tuple[bytes, SamplingRows, torch.Tensor]] = None
+        # The recent gathers by their slots: the rows without penalties and the
+        # rows' penalty indices, oldest first; a write invalidates them all.
+        self._gathers: dict[bytes, tuple[SamplingRows, torch.Tensor]] = {}
 
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
@@ -154,7 +160,7 @@ class SamplingParamsPool:
             host_values[self.WATERMARK : -1] = np.array(values, dtype=np.int32).T
         values = async_h2d_tensor(torch.from_numpy(host_values), self.table.device)
         self.table.index_copy_(1, values[-1].long(), values[:-1])
-        self._last_gather = None
+        self._gathers.clear()
 
     def gather(
         self, req_pool_indices: torch.Tensor, req_pool_indices_cpu: torch.Tensor
@@ -163,9 +169,12 @@ class SamplingParamsPool:
         if slots.size == 0:
             return SamplingRows.empty(self.table.device)
         key = slots.tobytes()
-        if self._last_gather is None or self._last_gather[0] != key:
-            self._last_gather = (key, *self._gather_rows(req_pool_indices, slots))
-        _, rows, penalty_indices = self._last_gather
+        cached = self._gathers.get(key)
+        if cached is None:
+            if len(self._gathers) >= _MAX_CACHED_GATHERS:
+                del self._gathers[next(iter(self._gathers))]
+            cached = self._gathers[key] = self._gather_rows(req_pool_indices, slots)
+        rows, penalty_indices = cached
         # Built each step: a StepPenalties caches its step's penalties from the
         # current counts.
         return rows._replace(
