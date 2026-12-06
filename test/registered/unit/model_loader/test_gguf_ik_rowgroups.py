@@ -187,7 +187,8 @@ class TestNativeSwitch(CustomTestCase):
         self.assertTrue(T.GGUF_NATIVE_IDS <= T.HOTCOLD_COLD_IDS)
         self.assertEqual(
             {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS},
-            {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"},
+            {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
+            | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"},
         )
 
     def test_cold_table_matches(self):
@@ -233,6 +234,8 @@ class TestNativeSwitch(CustomTestCase):
             self.assertTrue(T.served_today(T.BY_NAME["IQ3_KS"]))
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq3_ks, IQ2_K"):
             self.assertEqual(T.native_served_ids(), {156, 137})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_K, iq6_k"):
+            self.assertEqual(T.native_served_ids(), {138, 141})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KT"):
             self.assertEqual(T.native_served_ids(), {154})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ4_KS"):

@@ -20,12 +20,21 @@
 //
 // One definition of a type's tables serves the matmul kernels (moe_vec_iqk.cuh, gguf_mma) and the
 // dequantise kernel (dequant/iqk.cuh, which checks its Format sizes against the blocks here).
+//
+// The wider members of the K family, IQ3_K (138), IQ4_K (139), IQ5_K (140) and IQ6_K (141), are
+// built as IQ2_K is: no row header, a half scale a block, one table bit ("extra") and one integer
+// scale a 16 values (ggml-common.h block_iq3_k, block_iq4_k, block_iq5_k, block_iq6_k, iq5nl_values
+// and iq6nl_values; ggml-cuda/iqk_mmvq_templates.cuh int_from_table).
 #pragma once
 
 #include "ggml-common.h"
 
 #define GGML_TYPE_IQ2_S_ID 22
 #define GGML_TYPE_IQ2_K_ID 137
+#define GGML_TYPE_IQ3_K_ID 138
+#define GGML_TYPE_IQ4_K_ID 139
+#define GGML_TYPE_IQ5_K_ID 140
+#define GGML_TYPE_IQ6_K_ID 141
 #define GGML_TYPE_IQ4_KS_ID 144
 #define GGML_TYPE_IQ2_KS_ID 145
 #define GGML_TYPE_IQ2_KT_ID 153
@@ -61,6 +70,67 @@ static_assert(
     sizeof(block_iq2_k) == sizeof(half) + sizeof(uint16_t) + QK_K / 32 + QK_K / 4, "wrong iq2_k block size/padding");
 #define IQ2_K_ROW_META 0
 #define IQ2_K_ALIGNMENT 4
+
+// IQ3_K: a sign bit (scales_h) and a 4-bit magnitude m (scales_l) a 16 values, the scale is
+// +-(2 m + 1). A 110-byte block stays on a 2-byte address only: every field is read as bytes or
+// 16-bit words.
+typedef struct {
+  half d;
+  uint16_t extra;
+  uint16_t scales_h;
+  uint8_t scales_l[QK_K / 32];
+  uint8_t qs[QK_K / 4];
+  uint8_t qh[QK_K / 8];
+} block_iq3_k;
+static_assert(
+    sizeof(block_iq3_k) == sizeof(half) + 2 * sizeof(uint16_t) + QK_K / 32 + QK_K / 4 + QK_K / 8,
+    "wrong iq3_k block size/padding");
+#define IQ3_K_ROW_META 0
+#define IQ3_K_ALIGNMENT 2
+
+// IQ4_K and IQ5_K: a 6-bit scale a 16 values (4 bits in scales_l, 2 in scales_h), minus 32.
+// The codes (and IQ5_K's and IQ6_K's high bits) are read as 32-bit words: blocks of 144, 176 and
+// 212 bytes keep a 4-byte address when the tensor starts on one.
+typedef struct {
+  half d;
+  uint16_t extra;
+  uint8_t scales_h[QK_K / 64];
+  uint8_t scales_l[QK_K / 32];
+  uint8_t qs[QK_K / 2];
+} block_iq4_k;
+static_assert(
+    sizeof(block_iq4_k) == sizeof(half) + sizeof(uint16_t) + QK_K / 2 + 3 * QK_K / 64,
+    "wrong iq4_k block size/padding");
+#define IQ4_K_ROW_META 0
+#define IQ4_K_ALIGNMENT 4
+
+typedef struct {
+  half d;
+  uint16_t extra;
+  uint8_t scales_h[QK_K / 64];
+  uint8_t scales_l[QK_K / 32];
+  uint8_t qs[QK_K / 2];
+  uint8_t qh[QK_K / 8];
+} block_iq5_k;
+static_assert(
+    sizeof(block_iq5_k) == sizeof(half) + sizeof(uint16_t) + QK_K / 2 + QK_K / 8 + 3 * QK_K / 64,
+    "wrong iq5_k block size/padding");
+#define IQ5_K_ROW_META 0
+#define IQ5_K_ALIGNMENT 4
+
+// IQ6_K: an int8 scale a 16 values.
+typedef struct {
+  half d;
+  uint16_t extra;
+  int8_t scales[QK_K / 16];
+  uint8_t qs[QK_K / 2];
+  uint8_t qh[QK_K / 4];
+} block_iq6_k;
+static_assert(
+    sizeof(block_iq6_k) == sizeof(half) + sizeof(uint16_t) + QK_K / 2 + QK_K / 4 + QK_K / 16,
+    "wrong iq6_k block size/padding");
+#define IQ6_K_ROW_META 0
+#define IQ6_K_ALIGNMENT 4
 
 typedef struct {
   uint16_t extra;
@@ -122,6 +192,11 @@ alignas(16) static const __device__ int8_t iqk_iq4k_values[32] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
     -123, -100, -79, -61, -45, -31, -18, -6,  5, 17, 29, 42, 57, 73, 93, 117};
 
+alignas(16) static const __device__ int8_t iqk_iq5nl_values[64] = {
+    -126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36,  -30,  -24,  -18, -12, -6,  -1,  5,   11,  17,  23,  29,
+    36,   43,   51,   59,  68,  77,  87,  97,  109, 121, -124, -112, -101, -90, -81, -72, -63, -55, -48, -41, -34, -28,
+    -22,  -16,  -10,  -4,  1,   7,   13,  19,  25,  31,  38,   45,   53,   61,  70,  79,  89,  99,  111, 123};
+
 // 8 3-bit indices per byte pair -> 8 int8 values (iq2nl table of IQ2_KS and IQ2_K).
 static __device__ __forceinline__ int2 iqk_get_int_from_table_8(const int& q4, const int8_t* values) {
   const uint32_t* values32 = (const uint32_t*)values;
@@ -144,6 +219,24 @@ static __device__ __forceinline__ int2 iqk_get_int_from_table_16(const int& q4, 
   v4 = __byte_perm(v1, v2, mask >> 16);
 
   return make_int2(__byte_perm(v3, v4, 0x6420), __byte_perm(v3, v4, 0x7531));
+}
+
+// IQ6_K as ik's matmul kernels and its quantiser read it: the cubic of the 6-bit code that
+// ik's dequantize_row_iq6_k evaluates in fp32 (dequant/iqk.cuh), rounded to the nearest integer;
+// the second half is the first plus 1. An int8 product can only take these.
+alignas(16) static const __device__ int8_t iqk_iq6nl_values[128] = {
+    -127, -121, -115, -109, -104, -98, -93, -88, -84, -79, -74, -70, -66, -62, -58, -54, -51, -47, -44, -40, -37,  -34,
+    -31,  -28,  -25,  -22,  -19,  -16, -13, -11, -8,  -5,  -2,  0,   3,   6,   9,   12,  14,  17,  20,  23,  27,   30,
+    33,   36,   40,   44,   47,   51,  55,  59,  63,  68,  72,  77,  82,  87,  92,  98,  103, 109, 115, 121, -126, -120,
+    -114, -108, -103, -97,  -92,  -87, -83, -78, -73, -69, -65, -61, -57, -53, -50, -46, -43, -39, -36, -33, -30,  -27,
+    -24,  -21,  -18,  -15,  -12,  -10, -7,  -4,  -1,  1,   4,   7,   10,  13,  15,  18,  21,  24,  28,  31,  34,   37,
+    41,   45,   48,   52,   56,   60,  64,  69,  73,  78,  83,  88,  93,  99,  104, 110, 116, 122};
+
+// 4 indices, one a byte -> 4 int8 values in one word, the first in the low byte (the 64- and
+// 128-entry tables of IQ5_K and IQ6_K, whose index carries the table bit).
+static __device__ __forceinline__ int iqk_get_int_from_table_bytes(const uint8_t* idx, const int8_t* values) {
+  const uint8_t* v = (const uint8_t*)values;
+  return v[idx[0]] | (v[idx[1]] << 8) | (v[idx[2]] << 16) | (v[idx[3]] << 24);
 }
 
 // The trellis types have no code table: a group's index (plus 4096) seeds a 32-bit generator

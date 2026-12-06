@@ -78,6 +78,10 @@ GGUF_MOE_VEC_FORMAT_META(156, QK_K, block_iq3_ks, IQ3_KS_ROW_META, moe_vec_iq3_k
 GGUF_MOE_VEC_FORMAT_META(157, QK_K, block_iq2_kl, IQ2_KL_ROW_META, moe_vec_iq2_kl_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_META(158, QK_K, block_iq1_kt, IQK_KT_ROW_META, moe_vec_iq1_kt_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_ALIGNED(137, QK_K, block_iq2_k, IQ2_K_ROW_META, IQ2_K_ALIGNMENT, moe_vec_iq2_k_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_ALIGNED(138, QK_K, block_iq3_k, IQ3_K_ROW_META, IQ3_K_ALIGNMENT, moe_vec_iq3_k_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_ALIGNED(139, QK_K, block_iq4_k, IQ4_K_ROW_META, IQ4_K_ALIGNMENT, moe_vec_iq4_k_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_ALIGNED(140, QK_K, block_iq5_k, IQ5_K_ROW_META, IQ5_K_ALIGNMENT, moe_vec_iq5_k_q8_1_cuda);
+GGUF_MOE_VEC_FORMAT_ALIGNED(141, QK_K, block_iq6_k, IQ6_K_ROW_META, IQ6_K_ALIGNMENT, moe_vec_iq6_k_q8_1_cuda);
 
 #undef GGUF_MOE_VEC_FORMAT
 #undef GGUF_MOE_VEC_FORMAT_META

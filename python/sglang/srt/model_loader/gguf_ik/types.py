@@ -232,6 +232,11 @@ DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 # ones in use.
 GGUF_NATIVE_IDS = frozenset({137, 153, 154, 156, 157, 158})
 NATIVE_SWITCH = "SGLANG_GGUF_NATIVE_TYPES"
+# The wider members of the K family (IQ3_K, IQ4_K, IQ5_K, IQ6_K) have the kernels
+# of IQ2_K and are cold types as it is.
+_K_FAMILY_NATIVE_IDS = frozenset({138, 139, 140, 141})
+HOTCOLD_COLD_IDS |= _K_FAMILY_NATIVE_IDS
+GGUF_NATIVE_IDS |= _K_FAMILY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
 
