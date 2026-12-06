@@ -187,16 +187,56 @@ class TestColdKernelChoice(CustomTestCase):
         keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ3_KS")
         self.assertEqual(self._sel(6, 156, built, **keep), "vec")
         self.assertEqual(self._sel(6, 157, built, **keep), "dequant")
-        for qtype in (22, 144, 145):
+        for qtype in (22,):
             self.assertEqual(self._sel(65, qtype, built, **none), "mmq")
         self.assertEqual(self._sel(6, 22, built, **none), "vecm")
         with _env(**none), patch.object(hc, "_mmq_types", lambda: built):
             self.assertEqual(hc.select_cold_kernel(6, 156, 22), "dequant")
             self.assertEqual(hc.cold_dequant_types(156, 22), {156})
-            self.assertEqual(hc.cold_dequant_types(22, 144), frozenset())
+            self.assertEqual(hc.cold_dequant_types(22, 22), frozenset())
             self.assertEqual(hc.select_decode_align(6, 156, 156, 162), 0)
         with _env(), patch.object(hc, "_mmq_types", lambda: built):
             self.assertEqual(hc.cold_dequant_types(156, 137), frozenset())
+
+    def test_the_ks_types_follow_the_switch(self):
+        """IQ4_KS and IQ2_KS, the first cold types with kernels: on their kernels by
+        default as before, and on the dequantise path at every size and in every mode
+        when SGLANG_GGUF_NATIVE_TYPES leaves them out, as the other ik types. IQ4_KSS,
+        IQ5_KS and IQ4_KT likewise."""
+        none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
+        for qtype in (144, 145):
+            self.assertEqual({self._sel(n, qtype) for n in (1, 6, 54, 64)}, {"vec"})
+            self.assertEqual(self._sel(65, qtype), "mmq")
+            for n in (1, 64, 65, 4096):
+                self.assertEqual(self._sel(n, qtype, **none), "dequant")
+                for mode in ("vec", "mmq", "legacy"):
+                    self.assertEqual(
+                        self._sel(n, qtype, SGLANG_HOTCOLD_COLD_KERNEL=mode, **none),
+                        "dequant",
+                    )
+        keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ4_KS")
+        self.assertEqual(self._sel(65, 144, **keep), "mmq")
+        self.assertEqual(self._sel(65, 145, **keep), "dequant")
+        with _env(**none), patch.object(hc, "_mmq_types", lambda: BUILT):
+            self.assertEqual(hc.cold_dequant_types(22, 144), {144})
+            self.assertEqual(hc.select_cold_kernel(6, 145, 22), "dequant")
+        with _env(), patch.object(hc, "_mmq_types", lambda: BUILT):
+            self.assertEqual(hc.cold_dequant_types(144, 145), frozenset())
+        # IQ4_KSS, IQ5_KS and the trellis type IQ4_KT: the same rule
+        built = BUILT | {146, 152, 155}
+        for qtype in (146, 152, 155):
+            self.assertEqual(
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+            )
+            self.assertEqual(self._sel(65, qtype, built), "mmq")
+            self.assertEqual(self._sel(65, qtype), "vec")  # no MMQ build for it
+            with self.assertRaises(RuntimeError):
+                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            for n in (1, 64, 65, 4096):
+                self.assertEqual(self._sel(n, qtype, built, **none), "dequant")
+        keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ4_KT")
+        self.assertEqual(self._sel(6, 155, built, **keep), "vec")
+        self.assertEqual(self._sel(6, 152, built, **keep), "dequant")
 
     def test_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):

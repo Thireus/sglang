@@ -2336,8 +2336,8 @@ class Envs:
     # multiplied in runs of rows.
     SGLANG_GGUF_DEQUANT_SCRATCH_MB = EnvInt(1024)
     # The ik_llama.cpp types that multiply straight from the packed rows where a
-    # layer has such a kernel: IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ1_KT,
-    # IQ2_KT and IQ3_KT (rows of whole blocks of 256) in a hot/cold cold tier, in
+    # layer has such a kernel: IQ2_K, IQ2_KL, the KS types IQ2_KS to IQ5_KS, IQ4_KSS
+    # and the trellis types IQ1_KT to IQ4_KT (blocks of 256) in a hot/cold cold tier, in
     # an all-GGUF MoE layer (the vector kernel up to 64 tokens, MMQ above) and in a
     # dense layer at decode-size batches (the vector kernel). "all" is every one of
     # them, "none" sends them back to dequantise-and-multiply, a comma separated

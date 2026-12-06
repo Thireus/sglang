@@ -247,8 +247,9 @@ def native_mmq_types() -> frozenset:
 # A dense layer's row limit for the types whose packed rows are long enough that one
 # dequantise and a dense matmul win before the common limit: IQ5_K and IQ6_K (176 and
 # 212 bytes a 256 values) cross over near 10 rows of input on a 5120 x 5120 matrix
-# (RTX 5090). Used while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS is not set.
-_NATIVE_VEC_DEFAULT_MAX_ROWS = {140: 8, 141: 8}
+# (RTX 5090), IQ5_KS (168 bytes) near 12. Used while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
+# is not set.
+_NATIVE_VEC_DEFAULT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
 
 
 def native_vec_max_rows(qweight_type: int) -> int:

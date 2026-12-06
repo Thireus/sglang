@@ -17,6 +17,8 @@
 // IQ2_KS, IQ3_KS and IQ2_KL one half (2 bytes). A row of K values is therefore
 // meta + K / 256 * sizeof(block) bytes (ggml_row_size), not a whole number of blocks. IQ2_K has
 // no row header: its block starts with its own half scale. A trellis row starts with one float.
+// IQ4_KSS (146) and IQ5_KS (152) are KS types with a float row header, IQ4_KT (155) is the fourth
+// trellis type (block_iq4_kss, block_iq5_ks, block_iq4_kt and iq5nl_values of ggml-common.h).
 //
 // One definition of a type's tables serves the matmul kernels (moe_vec_iqk.cuh, gguf_mma) and the
 // dequantise kernel (dequant/iqk.cuh, which checks its Format sizes against the blocks here).
@@ -37,8 +39,11 @@
 #define GGML_TYPE_IQ6_K_ID 141
 #define GGML_TYPE_IQ4_KS_ID 144
 #define GGML_TYPE_IQ2_KS_ID 145
+#define GGML_TYPE_IQ4_KSS_ID 146
+#define GGML_TYPE_IQ5_KS_ID 152
 #define GGML_TYPE_IQ2_KT_ID 153
 #define GGML_TYPE_IQ3_KT_ID 154
+#define GGML_TYPE_IQ4_KT_ID 155
 #define GGML_TYPE_IQ3_KS_ID 156
 #define GGML_TYPE_IQ2_KL_ID 157
 #define GGML_TYPE_IQ1_KT_ID 158
@@ -57,6 +62,24 @@ typedef struct {
 } block_iq2_ks;
 static_assert(sizeof(block_iq2_ks) == sizeof(uint16_t) + QK_K / 64 + QK_K / 4, "wrong iq2_ks block size/padding");
 #define IQ2_KS_ROW_META 2
+
+// IQ4_KSS: IQ4_KS without its scale bytes. A 32-value sub-block is eight 16-bit words: bit 0 of
+// word w is bit w of the sub-block's scale byte, and the other 15 bits, xored with themselves
+// shifted down by one, are the word's four 4-bit codes.
+typedef struct {
+  uint32_t qs[QK_K / 8];
+} block_iq4_kss;
+static_assert(sizeof(block_iq4_kss) == QK_K / 8 * sizeof(uint32_t), "wrong iq4_kss block size/padding");
+#define IQ4_KSS_ROW_META 4
+
+// IQ5_KS: IQ4_KS with a fifth code bit in qh (bit s of qh[j] for value j of sub-block s).
+typedef struct {
+  uint8_t scales[QK_K / 32];
+  uint8_t qs[QK_K / 2];
+  uint8_t qh[QK_K / 8];
+} block_iq5_ks;
+static_assert(sizeof(block_iq5_ks) == QK_K / 32 + QK_K / 2 + QK_K / 8, "wrong iq5_ks block size/padding");
+#define IQ5_KS_ROW_META 4
 
 // The 32-bit fields of the kernels' loads (scales and qs as words) need the block on a 4-byte
 // address: rows of whole 76-byte blocks keep it when the tensor starts on one.
@@ -174,6 +197,14 @@ typedef struct {
   uint8_t qh[QK_K / 8];
 } block_iq3_kt;
 static_assert(sizeof(block_iq3_kt) == QK_K / 4 + QK_K / 8 + QK_K / 64, "wrong iq3_kt block size/padding");
+
+// IQ4_KT: an index stands for a group of 4 values. qs[0..7]: one word a 32-value sub-block (bit 0
+// the seed offset, bits 1-7 the scale, bits 8-31 the top three index bits of its 8 groups), then
+// 64 bytes of low index bits and 32 bytes of 4-bit middle ones.
+typedef struct {
+  uint32_t qs[QK_K / 8];
+} block_iq4_kt;
+static_assert(sizeof(block_iq4_kt) == QK_K / 2, "wrong iq4_kt block size/padding");
 #define IQK_KT_ROW_META 4
 
 // The lookups below read the tables as 32-bit words.

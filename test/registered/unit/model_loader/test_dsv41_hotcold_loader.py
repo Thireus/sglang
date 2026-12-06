@@ -90,6 +90,22 @@ class TestManifestRules(CustomTestCase):
             with self.assertRaises(HotColdManifestError):
                 parse(raw)
 
+    def test_the_ks_family_cold_types_parse(self):
+        """IQ4_KSS, IQ5_KS and the trellis type IQ4_KT as the cold type of both tensors,
+        and two of them side by side."""
+        for w13, w2 in ((146, 146), (152, 152), (155, 155), (152, 146)):
+            raw = copy.deepcopy(self.good)
+            raw["cold_quant"]["ggml_type"].update(w1=w13, w3=w13, w2=w2)
+            raw["cold_quant"]["row_bytes"].update(
+                w1=cold_row_bytes(w13, HID),
+                w3=cold_row_bytes(w13, HID),
+                w2=cold_row_bytes(w2, INTER),
+            )
+            m = parse(raw)
+            self.assertEqual((m.w13_type, m.w2_type), (w13, w2))
+            self.assertEqual(m.row_bytes["w1"], cold_row_bytes(w13, HID))
+            self.assertEqual(m.row_bytes["w2"], cold_row_bytes(w2, INTER))
+
     def test_row_bytes_match_ggml_row_size(self):
         # DeepSeek-V4.1-Flash's widths: hidden 5120, moe_intermediate 2304.
         self.assertEqual(cold_row_bytes(22, 5120), 1640)
@@ -97,6 +113,13 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(145, 5120), 1402)
         self.assertEqual(cold_row_bytes(145, 2304), 632)
         self.assertEqual(cold_row_bytes(144, 5120), 4 + 20 * 136)
+        # IQ4_KSS, IQ5_KS and the trellis type IQ4_KT: a 4-byte float a row
+        self.assertEqual(cold_row_bytes(146, 5120), 2564)
+        self.assertEqual(cold_row_bytes(146, 2304), 1156)
+        self.assertEqual(cold_row_bytes(152, 5120), 3364)
+        self.assertEqual(cold_row_bytes(152, 2304), 1516)
+        self.assertEqual(cold_row_bytes(155, 5120), 2564)
+        self.assertEqual(cold_row_bytes(155, 2304), 1156)
         # IQ3_KS and IQ2_KL: a 2-byte row header; IQ2_K: none
         self.assertEqual(cold_row_bytes(156, 5120), 2042)
         self.assertEqual(cold_row_bytes(156, 2304), 920)
