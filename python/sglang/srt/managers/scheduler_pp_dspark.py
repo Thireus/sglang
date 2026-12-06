@@ -278,14 +278,7 @@ def run_batch_begin(
     if self.forward_sleep_time is not None:
         logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
         time.sleep(self.forward_sleep_time)
-    num_reqs = len(batch.reqs)
-    batch.sampling_info.set_rows(
-        self.sampling_params_pool.gather(
-            batch.req_pool_indices[:num_reqs],
-            batch.req_pool_indices_cpu[:num_reqs],
-        )
-    )
-    batch.sampling_info.set_step_state(batch.reqs)
+    self._set_sampling_launch_state(batch)
     pending = begin_last_stage_round(self, batch, pp_proxy_tensors)
     pending.launch = launch
     return pending
