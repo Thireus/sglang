@@ -2312,6 +2312,7 @@ class SchedulerPPMixin:
         from sglang.srt.managers.scheduler_pp_dspark import run_batch_finish
 
         return run_batch_finish(self, pending)
+
     def _pp_check_batch_layout(
         self: Scheduler,
         cur_batch: ScheduleBatch,

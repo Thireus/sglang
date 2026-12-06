@@ -237,6 +237,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # instance built without __init__ keeps the stock order.
     _demote_chunk_tails_enabled = False
     _demote_superseded_tails_enabled = False
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after

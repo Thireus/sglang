@@ -22,6 +22,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockResult,
@@ -341,6 +342,12 @@ class DSparkPPLastStage:
             )
             if sampling_info.facts.edits_logits:
                 sampling_info = info
+        else:
+            # A batch without sampling info decides greedily: upstream's accept and
+            # draft parameters read a SamplingBatchInfo, so take its greedy one.
+            sampling_info = SamplingBatchInfo.greedy(
+                bs, vocab_size=target_logits.shape[-1], device=worker.device
+            )
         accept = executor.accept_and_finalize(
             folded_accept=False,
             bs=bs,

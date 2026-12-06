@@ -52,6 +52,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
