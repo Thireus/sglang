@@ -374,7 +374,7 @@ class DSparkPPLastStage:
         worker.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
-            commit_lens=accept.accept_lens,
+            accept_lens=accept.accept_lens,
         )
         with worker._draft_context():
             executor.commit_hidden(

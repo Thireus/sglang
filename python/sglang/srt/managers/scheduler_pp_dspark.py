@@ -314,7 +314,7 @@ def commit_relayed_engram(
     self.tp_worker.model_runner.ngram_embedding_manager.update_after_verify(
         verify_ids_2d=verify_ids_2d,
         req_pool_indices=fwd_batch.req_pool_indices.to(verify_ids_2d.device),
-        commit_lens=pp_outputs["spec_accept_lens"].to(verify_ids_2d.device),
+        accept_lens=pp_outputs["spec_accept_lens"].to(verify_ids_2d.device),
     )
 
 

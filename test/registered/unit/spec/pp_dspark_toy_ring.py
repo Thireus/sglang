@@ -251,9 +251,11 @@ class ToyEngram:
     def __init__(self):
         self.committed: Dict[int, List[int]] = {}
 
-    def update_after_verify(self, *, verify_ids_2d, req_pool_indices, commit_lens):
+    # The manager's own keywords (upstream renamed commit_lens to accept_lens):
+    # test_pp_dspark_call_shapes.py holds this stub to the real signature.
+    def update_after_verify(self, *, verify_ids_2d, req_pool_indices, accept_lens):
         for row, slot in enumerate(req_pool_indices.tolist()):
-            n = int(commit_lens[row])
+            n = int(accept_lens[row])
             self.committed.setdefault(slot, []).extend(verify_ids_2d[row, :n].tolist())
 
     def commit_forward(self, ids, req_pool_indices):
