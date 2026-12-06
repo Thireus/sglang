@@ -75,7 +75,9 @@ def _device_context(model_path):
 
 
 def _masked(mask):
-    fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+    fb = SimpleNamespace(
+        moe_num_token_non_padded=None, moe_verify_row_mask=mask, moe_dp_real_rows=None
+    )
     return fc.forward_context(fc.ForwardContext(attn_backend=None), forward_batch=fb)
 
 
