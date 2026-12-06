@@ -11,7 +11,7 @@ from triton.runtime.jit import JITFunction
 from sglang.kernels.ops.speculative.reject_sampling import (
     speculative_sampling_classic_kernel,
 )
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_pp_round as round_module
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -234,7 +234,7 @@ class TestLastStageKeepsTheLogitsOfEachChain(CustomTestCase):
             spec_info=None,
         )
         return stage._tail_draft(
-            batch, outcome, rids, SimpleNamespace(is_all_greedy=False)
+            batch, outcome, rids, SimpleNamespace(facts=SamplingFacts())
         )
 
     def _read(self, stage, rids, seq_lens):
@@ -246,7 +246,7 @@ class TestLastStageKeepsTheLogitsOfEachChain(CustomTestCase):
                 rids,
                 torch.tensor(seq_lens, dtype=torch.int64),
                 _tokens(),
-                SimpleNamespace(is_all_greedy=False),
+                SimpleNamespace(facts=SamplingFacts()),
                 torch.zeros(1, VOCAB),
             ).corrected_logits
 
@@ -332,14 +332,14 @@ class TestSampledAcceptLaw(CustomTestCase):
             need_top_k_sampling=False,
             need_top_p_sampling=False,
             top_ks=torch.full((n,), 100),
+            # The accept reads its fast paths from the batch's facts (upstream #53655).
+            facts=SamplingFacts(),
         )
         correct, bonus, _ = dspark_verify.accept_draft_tokens(
             candidates=candidates,
             target_logits=target_logits,
             draft_block=block,
             sampling_info=info,
-            # The accept's fast paths come from the verify route (upstream #52159).
-            route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
             draft_input=SimpleNamespace(max_top_k=v, uniform_top_k_value=v),
             gamma=gamma,
             verify_num_draft_tokens=gamma + 1,

@@ -21,7 +21,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
@@ -66,6 +65,8 @@ class _Req:
         )
         self.retracted_stain = False
         self.inflight_middle_chunks = 0
+        # upstream #53143: a pipeline linker verdict a chunk may wait on (none here)
+        self.pp_linker_verdict_pending = False
         self.beam_group = None
         self.token_indices_to_pool = None
         self.next_round_inputs = 0
@@ -243,7 +244,7 @@ class TestScheduler(CustomTestCase):
         s.max_running_requests = CAP * NUM_MICRO_BATCHES
         s.dllm_config = None
         s.enable_lora = False
-        s.disaggregation_mode = DisaggregationMode.NULL
+        # disaggregation_mode is a read-only property upstream (NULL by default)
         s.disagg_prefill_bootstrap_queue = None
         s.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         s.enable_hicache_storage = False

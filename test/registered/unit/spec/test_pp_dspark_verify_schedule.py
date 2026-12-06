@@ -62,7 +62,7 @@ from sglang.srt.speculative.dspark_components import dspark_pp_launch as launch
 from sglang.srt.speculative.dspark_components import dspark_pp_verify_schedule as vs
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftNoise
 from sglang.srt.speculative.dspark_components.dspark_pp_relay import DSparkPPRelayInput
-from sglang.srt.speculative.dspark_components.dspark_verify import build_accept_outs
+from sglang.srt.speculative.dspark_components.dspark_verify import build_block_accept
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
@@ -104,6 +104,13 @@ def _toy_draft_model(confidence):
     )
 
 
+def _sampling_params_table(num_rows):
+    from sglang.srt.sampling import sampling_params_pool as sp_pool
+
+    with mock.patch.object(sp_pool, "num_watermark_fields", return_value=0):
+        return sp_pool.SamplingParamsTable(num_rows, "cpu")
+
+
 def _folded_sampler(model, acceptance_estimator=None):
     """The draft graph's tail on CPU, as maybe_build_draft_sampler builds it."""
     with (
@@ -122,6 +129,8 @@ def _folded_sampler(model, acceptance_estimator=None):
             noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
             greedy_draft=True,
             tp_sync="sync",
+            # upstream #53197: the graph reads each slot's sampling table
+            sampling_params_table=_sampling_params_table(8),
             acceptance_estimator=acceptance_estimator,
         )
 
@@ -337,7 +346,8 @@ class TestAcceptWithLengths(CustomTestCase):
             verify_num_draft_tokens=WIDTH,
             cutoff_verify_lens=lens,
         )
-        return build_accept_outs(
+        # upstream #54404: the accept outs are a BlockAccept
+        return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=trim,
@@ -367,21 +377,21 @@ class TestAcceptWithLengths(CustomTestCase):
             cut = self._outs(candidates, dirty.view(bs * WIDTH, VOCAB), lens)
             for row in range(bs):
                 rows = int(lens[row])
-                want = min(int(full.commit_lens[row]), rows)
-                self.assertEqual(int(cut.commit_lens[row]), want)
+                want = min(int(full.accept_lens[row]), rows)
+                self.assertEqual(int(cut.accept_lens[row]), want)
                 self.assertEqual(int(cut.new_seq_lens[row]), 100 + want)
                 # The tokens a round commits: the accepted drafts, then the
                 # target's choice at the last row it read.
-                committed = cut.out_tokens.view(bs, -1)[row, :want].tolist()
+                committed = cut.tokens.view(bs, -1)[row, :want].tolist()
                 expect = candidates[row, 1:want].tolist() + [int(truth[row, want - 1])]
                 self.assertEqual(committed, expect)
-                self.assertEqual(int(cut.bonus[row]), int(truth[row, want - 1]))
+                self.assertEqual(int(cut.bonus_tokens[row]), int(truth[row, want - 1]))
                 # The same tokens the full verify commits first.
                 self.assertEqual(
                     committed[: want - 1],
-                    full.out_tokens.view(bs, -1)[row, : want - 1].tolist(),
+                    full.tokens.view(bs, -1)[row, : want - 1].tolist(),
                 )
-                seen_cut += int(want < int(full.commit_lens[row]))
+                seen_cut += int(want < int(full.accept_lens[row]))
                 seen_bonus_row += int(want == rows)
                 rounds += 1
         self.assertGreater(rounds, 1000)
@@ -395,8 +405,8 @@ class TestAcceptWithLengths(CustomTestCase):
             logits[col, tok] = 9.0
         for rows in range(1, WIDTH + 1):
             cut = self._outs(candidates, logits, torch.tensor([rows]))
-            self.assertEqual(int(cut.commit_lens[0]), rows)
-            self.assertEqual(int(cut.bonus[0]), 5 + rows)
+            self.assertEqual(int(cut.accept_lens[0]), rows)
+            self.assertEqual(int(cut.bonus_tokens[0]), 5 + rows)
 
 
 class TestScheduledRing(_ScheduleCase):
@@ -603,7 +613,8 @@ class TestDraftGivesLengths(_ScheduleCase):
         sampler.verify_lens_out.fill_(-1)
         tokens = torch.full((4, GAMMA), 7)
         with mock.patch.object(ds, "draft_markov_block", return_value=(tokens, None)):
-            sampler(torch.ones(4 * GAMMA, 16), torch.arange(4 * GAMMA))
+            # upstream #53197: the tail reads each row's slot of the sampling table
+            sampler(torch.ones(4 * GAMMA, 16), torch.arange(4 * GAMMA), torch.arange(4))
         self.assertEqual(sampler.verify_lens_out[:4].tolist(), [6, 2, 1, 4])
         # Only the rows of the batch are written.
         self.assertEqual(sampler.verify_lens_out[4:].tolist(), [-1] * 4)
@@ -727,7 +738,11 @@ class TestGraphSlotAndRoutes(_ScheduleCase):
 
     def test_the_context_publishes_the_batch_mask(self):
         mask = torch.tensor([1, 0, 1], dtype=torch.int32)
-        fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+        fb = SimpleNamespace(
+            moe_dp_real_rows=None,
+            moe_num_token_non_padded=None,
+            moe_verify_row_mask=mask,
+        )
         ctx = fc.ForwardContext(attn_backend=None)
         self.assertIsNone(fc.current_moe_row_mask())
         with fc.forward_context(ctx, forward_batch=fb):
@@ -736,7 +751,9 @@ class TestGraphSlotAndRoutes(_ScheduleCase):
             with fc.forward_context(fc.ForwardContext(attn_backend=None)):
                 self.assertIs(fc.current_moe_row_mask(), mask)
             # A nested forward with its own batch (the draft) has its own.
-            other = SimpleNamespace(moe_num_token_non_padded=None)
+            other = SimpleNamespace(
+                moe_dp_real_rows=None, moe_num_token_non_padded=None
+            )
             with fc.forward_context(ctx, forward_batch=other):
                 self.assertIsNone(fc.current_moe_row_mask())
         self.assertIsNone(fc.current_moe_row_mask())
@@ -746,7 +763,11 @@ class TestGraphSlotAndRoutes(_ScheduleCase):
         weights = torch.rand(3, 2)
         logits = torch.zeros(3, 4)
         mask = torch.tensor([1, 0, 1], dtype=torch.int32)
-        fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+        fb = SimpleNamespace(
+            moe_dp_real_rows=None,
+            moe_num_token_non_padded=None,
+            moe_verify_row_mask=mask,
+        )
         experts = SimpleNamespace(
             num_experts=4, _dsv4_mxfp4_backend="flashinfer_cutlass_sm120"
         )
@@ -776,7 +797,9 @@ class TestGraphSlotAndRoutes(_ScheduleCase):
                 with self.assertRaises(RuntimeError):
                     row_mask_module.mask_plain_routes(refused, out)
             short = SimpleNamespace(
-                moe_num_token_non_padded=None, moe_verify_row_mask=mask[:2]
+                moe_dp_real_rows=None,
+                moe_num_token_non_padded=None,
+                moe_verify_row_mask=mask[:2],
             )
             with fc.forward_context(
                 fc.ForwardContext(attn_backend=None), forward_batch=short
@@ -809,18 +832,19 @@ def _verify_graph_runner(*, glp_alpha_per_request, max_bs=4):
     runner.captured_req_width = WIDTH
     runner.capture_bs = [1, 2, max_bs]
     runner.max_num_token = max_bs * WIDTH
-    registry = build_decode_registry(
-        device=runner.device,
-        max_bs=max_bs,
-        max_num_token=runner.max_num_token,
-        seq_len_fill_value=1,
-        cache_loc_dtype=torch.int64,
-        share_pool=False,
-    )
-    runner.buffer_registry = registry
     with get_context().override_server_args(
         glp_alpha_per_request=glp_alpha_per_request
     ):
+        # upstream: the registry sizes its DP rows from the published config
+        registry = build_decode_registry(
+            device=runner.device,
+            max_bs=max_bs,
+            max_num_token=runner.max_num_token,
+            seq_len_fill_value=1,
+            cache_loc_dtype=torch.int64,
+            share_pool=False,
+        )
+        runner.buffer_registry = registry
         if (
             get_serving().glp_alpha_per_request
             and not runner.model_runner.is_draft_worker
@@ -1069,7 +1093,11 @@ class TestHotColdLayerMask(_ScheduleCase):
         return ids, torch.rand(tokens, top_k, generator=self.gen) + 0.1
 
     def _layer(self, x, ids, weights, mask):
-        fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+        fb = SimpleNamespace(
+            moe_dp_real_rows=None,
+            moe_num_token_non_padded=None,
+            moe_verify_row_mask=mask,
+        )
         out = StandardTopKOutput(weights, ids, torch.zeros(x.shape[0], 8))
         with fc.forward_context(fc.ForwardContext(attn_backend=None), forward_batch=fb):
             with torch.no_grad():
@@ -1195,7 +1223,11 @@ class TestHotColdLayerMask(_ScheduleCase):
         ids = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
         out = StandardTopKOutput(torch.ones(2, 3), ids, torch.zeros(2, 8))
         mask = torch.tensor([0, 1], dtype=torch.int32)
-        fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+        fb = SimpleNamespace(
+            moe_dp_real_rows=None,
+            moe_num_token_non_padded=None,
+            moe_verify_row_mask=mask,
+        )
         plain = Plain()
         with fc.forward_context(fc.ForwardContext(attn_backend=None), forward_batch=fb):
             masked = row_mask_module.mask_plain_routes(plain, out)
@@ -1231,7 +1263,11 @@ class TestBlockCallSites(_ScheduleCase):
         )
 
     def _forward(self, block, mask):
-        fb = SimpleNamespace(moe_num_token_non_padded=None, moe_verify_row_mask=mask)
+        fb = SimpleNamespace(
+            moe_dp_real_rows=None,
+            moe_num_token_non_padded=None,
+            moe_verify_row_mask=mask,
+        )
         x = torch.randn(4, 256, generator=torch.Generator().manual_seed(8))
         with fc.forward_context(fc.ForwardContext(attn_backend=None), forward_batch=fb):
             with torch.no_grad():

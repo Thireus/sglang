@@ -15,7 +15,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.glp_alpha import alpha_namespace  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.schedule_batch import Req  # noqa: E402
@@ -39,7 +38,9 @@ def _scheduler(spec_algorithm=None):
     )
     # The prompt-length check takes the embedding task's kept last token (upstream).
     scheduler._embedding_preserve_last_token_id = None
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
+    # disaggregation_mode is a read-only property upstream (the disagg config's
+    # role, NULL by default); the external linker is off.
+    scheduler.enable_unified_cache_external_linker = False
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
     scheduler.tokenizer = None
     scheduler.dllm_config = None
@@ -48,6 +49,8 @@ def _scheduler(spec_algorithm=None):
         is_dflash_family=lambda: False,
         is_uno=lambda: False,
         is_none=lambda: True,
+        # upstream: the block-verify admission check reads this
+        uses_block_verify=lambda: False,
     )
     # The key each request has when the elastic namespacing sees it.
     scheduler.keys_at_namespacing = []
@@ -119,7 +122,7 @@ class _GlpCase(CustomTestCase):
         with (
             get_context().override_server_args(glp_alpha_per_request=flag),
             patch(f"{_LOGGER}.per_request_armed", return_value=armed),
-            patch("sglang.srt.managers.schedule_batch.get_parallel") as parallel,
+            patch("sglang.srt.managers.req.get_parallel") as parallel,
         ):
             parallel().tp_rank = 0
             scheduler.handle_generate_request(recv_req)
@@ -263,7 +266,7 @@ class TestEmbeddingRefusal(CustomTestCase):
         with (
             get_context().override_server_args(glp_alpha_per_request=True),
             patch(f"{_LOGGER}.per_request_armed", return_value=True),
-            patch("sglang.srt.managers.schedule_batch.get_parallel") as parallel,
+            patch("sglang.srt.managers.req.get_parallel") as parallel,
         ):
             parallel().tp_rank = 1
             scheduler._handle_embedding_request(recv_req, ExitStack())

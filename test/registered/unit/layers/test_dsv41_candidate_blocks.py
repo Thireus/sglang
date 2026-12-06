@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     topk_among_blocks,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4 import v41_indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
@@ -128,6 +129,8 @@ class TestCandidateIndexerGating(CustomTestCase):
                 page_size=64,
                 candidate_topk_blocks=4,
                 candidate_block_size=8,
+                # upstream #50651: the --dsa-topk-backend selections (sgl-kernel default)
+                selector=v41_indexer.TopKSelector(DSATopKBackend.SGL_KERNEL),
             )
 
     def test_sm12x_takes_dense_blocks(self):

@@ -739,7 +739,8 @@ class TestHttpCheck(unittest.TestCase):
             {GLP_ALPHA_PARAM: 2.5},
             {GLP_ALPHA_PARAM: 2.25},
             {"other": "x"},
-            [1],
+            # A non-object (upstream b375ad39a4 now refuses it in verify) is not
+            # this check's to pass.
         ):
             with self.subTest(custom_params=custom_params):
                 SamplingParams(custom_params=custom_params).verify(vocab_size=128)

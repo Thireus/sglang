@@ -90,6 +90,8 @@ class TestFlashinferEnvironmentKey(CustomTestCase):
                 get_parallel=lambda: parallel,
                 # no runner argument since upstream's managed tactic store
                 get_flashinfer_autotune_skip_ops=lambda: set(),
+                # upstream #55787: the served model's quantization method, per model scope
+                target_model_quantization=lambda: None,
             ),
             patch.object(
                 autotune.torch.cuda, "get_device_capability", return_value=(12, 0)

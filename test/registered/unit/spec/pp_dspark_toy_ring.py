@@ -421,6 +421,8 @@ class ToyStage(SchedulerPPMixin):
         # The loops run the state checks through it (upstream #48997); a toy checks nothing.
         self.invariant_checker = SimpleNamespace(run=lambda *a, **k: None)
         self.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        # upstream #53143: the pipeline's linker checks; no linker here
+        self.enable_unified_cache_external_linker = False
         self.pp_group = SimpleNamespace(
             is_first_rank=rank == 0,
             is_last_rank=rank == PP - 1,
@@ -794,7 +796,7 @@ class ToyRing:
             device="cpu",
             _block_pos_offsets=torch.arange(WIDTH, dtype=torch.int64),
             _greedy_draft=False,
-            _simulated_correct_len=None,
+            _simulated_num_correct_drafts=None,  # upstream renamed it (#54404)
             _tp_sync=tp_sync,
             _kv_injector=self.injector,
             _proposer=self.proposer,
