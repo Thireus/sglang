@@ -12,7 +12,9 @@ reads it, so nothing rolls back.
 
 from __future__ import annotations
 
+import importlib
 import logging
+import time
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -50,12 +52,47 @@ from sglang.srt.speculative.dspark_components.dspark_pp_verify_schedule import (
 from sglang.srt.speculative.dspark_components.dspark_switch import DsparkPPSwitch
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyResult
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.utils import is_flashinfer_available
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 
 logger = logging.getLogger(__name__)
+
+# The FlashInfer modules only a sampled round calls, by the function that loads
+# each: the top-k select of the accept's sparse rows (radix_topk), and the module
+# of the softmax, the renormalizations and the draws.
+SAMPLED_ROUND_KERNELS = (
+    ("flashinfer.topk", "get_topk_module"),
+    ("flashinfer.sampling", "get_sampling_module"),
+)
+
+
+def load_sampled_round_kernels(device) -> None:
+    """Load the FlashInfer modules of a sampled round before the stage serves.
+
+    FlashInfer loads a module at its first call. Where it ships no prebuilt copy
+    for the card and none is in its cache, that call compiles the module, for the
+    top-k select more than ten minutes: at the first request that sets a top-k
+    the last stage would sit in the compiler inside its round, the ring would
+    wait for it and the scheduler's watchdog would end the stages. Here the same
+    compile only makes the launch longer. Loading runs nothing on the card."""
+    if torch.device(device).type != "cuda" or not is_flashinfer_available():
+        return
+    logger.info(
+        "DSpark on the pipeline, last stage: loading the FlashInfer modules of a "
+        "sampled round; one without a prebuilt copy is compiled first."
+    )
+    for module_name, loader in SAMPLED_ROUND_KERNELS:
+        start = time.perf_counter()
+        getattr(importlib.import_module(module_name), loader)()
+        logger.info(
+            "DSpark on the pipeline, last stage: %s.%s() took %.1f s.",
+            module_name,
+            loader,
+            time.perf_counter() - start,
+        )
 
 
 class _RoundOutcome(NamedTuple):
@@ -143,6 +180,7 @@ class DSparkPPLastStage:
                 "%d request-rounds and at each request's end.",
                 envs.SGLANG_PP_DSPARK_VERIFY_STATS.get(),
             )
+        load_sampled_round_kernels(worker.device)
         return cls(worker, embedding=embedding)
 
     def forward_round(
