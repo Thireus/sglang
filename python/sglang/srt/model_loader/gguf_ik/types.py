@@ -26,7 +26,7 @@ from __future__ import annotations
 import functools
 from typing import Dict, Optional, Tuple
 
-IK_SOURCE = "ik_llama.cpp 7c1deaf3"
+IK_SOURCE = "ik_llama.cpp 77183881"
 
 QK_K = 256
 
@@ -61,13 +61,12 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (28, "F64", 1, 8, 0),
     (29, "IQ1_M", 256, 56, 0),
     (30, "BF16", 1, 2, 0),
-    (31, "Q4_0_4_4", 32, 18, 0),
-    (32, "Q4_0_4_8", 32, 18, 0),
-    (33, "Q4_0_8_8", 32, 18, 0),
     (36, "I2_S", 1, 1, 0),
     (39, "MXFP4", 32, 17, 0),
+    (40, "NVFP4", 64, 36, 0),
     (41, "Q1_0_G128", 128, 18, 0),
     (42, "Q2_0", 64, 18, 0),
+    (43, "F8_E4M3", 1, 1, 0),
     (97, "Q8_0_X4", 32, 34, 0),
     (98, "Q8_1_X4", 32, 36, 0),
     (99, "Q8_2_X4", 32, 36, 0),
@@ -106,6 +105,9 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (165, "TQP5", 128, 42, 0),
     (166, "TQP6", 128, 50, 0),
     (167, "TQP7", 128, 58, 0),
+    (168, "NVFP4_KS", 64, 36, 4),
+    (169, "F8_E4M3_KS", 1, 1, 16),
+    (170, "F8_E4M3_B128", 128, 132, 0),
     (202, "Q4_0_R8", 32, 18, 0),
     (206, "Q5_0_R4", 32, 22, 0),
     (208, "Q8_0_R8", 32, 34, 0),
@@ -195,10 +197,18 @@ ROW_GROUPS: Dict[str, int] = {"IQ1_S_R4": 4, "IQ1_M_R4": 4, "Q8_K_R8": 8}
 
 # Ids a reader cannot size without knowing which ik_llama.cpp a file came from.
 AMBIGUOUS_IDS: Dict[int, str] = {
-    142: "PQ2_0 in ik_llama.cpp 7c1deaf3 but IQ2_TN in older trees (a0f1047e)",
-    143: "PTQ1_0 in ik_llama.cpp 7c1deaf3 but IQ1_TN in older trees (a0f1047e)",
+    142: "PQ2_0 in ik_llama.cpp since 7c1deaf3 but IQ2_TN in older trees (a0f1047e)",
+    143: "PTQ1_0 in ik_llama.cpp since 7c1deaf3 but IQ1_TN in older trees (a0f1047e)",
     36: "I2_S keeps one scale for the whole tensor after its data, which a "
     "per-row reader cannot place",
+}
+
+# Ids ggml and ik_llama.cpp retired (commented out of ik's enum ggml_type): no
+# tool writes them any more and no ggml loads them.
+RETIRED_IDS: Dict[int, str] = {
+    31: "Q4_0_4_4",
+    32: "Q4_0_4_8",
+    33: "Q4_0_8_8",
 }
 
 # A GGUF metadata key whose presence means ids 144-149 are the trellis TQ*
@@ -309,6 +319,12 @@ def by_id(tid: int) -> GGMLType:
         raise GGMLTypeError(
             f"ggml type id {tid} is {AMBIGUOUS_IDS[tid]}; refusing rather than "
             f"guessing the layout"
+        )
+    if tid in RETIRED_IDS:
+        raise GGMLTypeError(
+            f"ggml type id {tid} is {RETIRED_IDS[tid]}, a type ggml and "
+            f"ik_llama.cpp retired ({IK_SOURCE} no longer loads it); requantise "
+            f"the file from its source weights"
         )
     t = BY_ID.get(tid)
     if t is None:
