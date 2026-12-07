@@ -30,6 +30,14 @@
 //
 // The scalar types Q6_0 (133) and Q8_KV (151), one scale times an integer code, are here as well
 // (ggml-common.h block_q6_0; ggml.c: a Q8_KV row is 8 bytes of row header and one int8 a value).
+//
+// The row-group format IQ1_S_R4 (219) is here as ROWS. ik_llama.cpp stores four rows interleaved
+// (four half scales, then blocks that hold the bytes of the four rows); the loader regroups them
+// into one row after the other, each with its own scale and the bytes of its own blocks
+// (model_loader/gguf_ik/rowgroups.py: the same bytes, permuted), and that row is what the
+// dequantise kernel (dequant/iq1_r4.cuh) and the matmul kernels read. The value arithmetic is
+// ik_llama.cpp 77183881's: ggml/src/iqk/iqk_quantize.cpp dequantize_row_iq1_s_r4 and
+// ggml/src/ggml-cuda/mmq_id_common.cuh load_tiles_iq1_s_r4.
 #pragma once
 
 #include "ggml-common.h"
@@ -52,6 +60,7 @@
 #define GGML_TYPE_IQ3_KS_ID 156
 #define GGML_TYPE_IQ2_KL_ID 157
 #define GGML_TYPE_IQ1_KT_ID 158
+#define GGML_TYPE_IQ1_S_R4_ID 219
 
 typedef struct {
   uint8_t scales[QK_K / 32];
@@ -237,6 +246,23 @@ static_assert(sizeof(block_q8_kv) == QK_K, "wrong q8_kv step size/padding");
 #define Q8_KV_ROW_META 8
 #define Q8_KV_ALIGNMENT 4
 
+// IQ1_S_R4 as a row (see the top): a half scale, then blocks of 32 values: the low index bytes
+// of the block's four groups of 8 and qh (3 high index bits a group, 3 bits of scale and, in bit
+// 15, the sign of the shift). It shares IQ1_S's codebook and is a quantiser of its own: blocks of
+// 32 values where IQ1_S has 256, one scale a row where IQ1_S has one a block. The kernels step
+// through a row 256 values at a time: eight blocks.
+typedef struct {
+  uint8_t qs[4];
+  uint16_t qh;
+} block_iq1_s_r4_row;
+static_assert(sizeof(block_iq1_s_r4_row) == 6, "wrong iq1_s_r4 row block size/padding");
+typedef struct {
+  block_iq1_s_r4_row b[QK_K / 32];
+} block_iq1_s_r4_x8;
+static_assert(sizeof(block_iq1_s_r4_x8) == QK_K / 32 * 6, "wrong iq1_s_r4 step size/padding");
+#define IQ1_S_R4_ROW_META 2
+#define IQ1_S_R4_ALIGNMENT 2
+
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};
 
@@ -311,6 +337,21 @@ static __device__ __forceinline__ int2 iqk_q6_0_values(const block_q6_0* bq6, co
   return make_int2(
       __vsub4(((vl >> 0) & 0x0F0F0F0F) | ((vh << 4) & 0x30303030), 0x20202020),
       __vsub4(((vl >> 4) & 0x0F0F0F0F) | ((vh << 2) & 0x30303030), 0x20202020));
+}
+
+// IQ1_S_R4: the 8 values of codebook entry `index` in eighths, as int8. A value is g + 1/8 or
+// g - 1/8 (`minus`) with g in -1, 0, 1, so 8 g + 1 or 8 g - 1, and the eighth goes into the scale
+// (as ik's MMQ tile loader does). iq1s_grid_gpu keeps g + 1 in a nibble: .x the values 0...3 (the
+// low nibbles of its bytes 0...3), .y the values 4...7. One definition for both matmul kernels.
+static __device__ __forceinline__ int2 iqk_iq1_r4_values(const int index, const bool minus) {
+  const uint32_t grid = static_cast<uint32_t>(iq1s_grid_gpu[index]);
+  const uint32_t shift = minus ? 0x09090909 : 0x07070707;
+  return make_int2(__vsub4((grid & 0x0f0f0f0f) << 3, shift), __vsub4(((grid >> 4) & 0x0f0f0f0f) << 3, shift));
+}
+
+// IQ1_S_R4: the scale of a block's int8 values: the row scale x (2 x (3 bits of qh) + 1) / 8.
+static __device__ __forceinline__ float iqk_iq1_s_r4_scale(const float d, const uint32_t qh) {
+  return 0.125f * d * (2 * ((qh >> 12) & 7) + 1);
 }
 
 // The trellis types have no code table: a group's index (plus 4096) seeds a 32-bit generator

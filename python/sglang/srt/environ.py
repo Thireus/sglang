@@ -2349,6 +2349,8 @@ class Envs:
     # types too. IQ6_K's kernels multiply ik's int8 value table, its dequantise path
     # the unrounded cubic of ik's dequantiser: the two differ by that rounding as well.
     # Q6_0 and Q8_KV, the scalar types, are such types too (rows of whole 256 values).
+    # IQ1_S_R4, a row-group format, is one in a dense layer and an all-GGUF MoE layer (on
+    # the rows the loader regroups), not in a cold tier.
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
     # input and dequantise-and-multiply above: the vector kernel costs a pass over

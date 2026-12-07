@@ -9,6 +9,7 @@ the bit-exact reference on the stored groups. The loader's view of the types
 served by dequantising, the switch that names them and its refusals follow.
 """
 
+import os
 import unittest
 
 import numpy as np
@@ -184,13 +185,19 @@ class TestNativeSwitch(CustomTestCase):
     def test_native_types_keep_their_dequantise_path(self):
         # the layer kinds and shapes without a kernel fall back to it
         self.assertTrue(T.GGUF_NATIVE_IDS <= T.GGUF_DEQUANT_IDS)
-        self.assertTrue(T.GGUF_NATIVE_IDS <= T.HOTCOLD_COLD_IDS)
+        # each is a cold type too, but the ones served in the GGUF model path only
+        self.assertTrue(
+            T.GGUF_NATIVE_IDS - T.GGUF_ONLY_NATIVE_IDS <= T.HOTCOLD_COLD_IDS
+        )
+        self.assertTrue(T.GGUF_ONLY_NATIVE_IDS <= T.GGUF_NATIVE_IDS)
+        self.assertFalse(T.GGUF_ONLY_NATIVE_IDS & T.HOTCOLD_COLD_IDS)
         self.assertEqual(
             {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS},
             {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
-            | {"Q6_0", "Q8_KV"},
+            | {"Q6_0", "Q8_KV"}
+            | {"IQ1_S_R4"},
         )
 
     def test_cold_table_matches(self):
@@ -250,11 +257,63 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {155, 152, 146})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("Q6_0, q8_kv"):
             self.assertEqual(T.native_served_ids(), {133, 151})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq1_s_r4"):
+            self.assertEqual(T.native_served_ids(), {219})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ1_BN"):
             with self.assertRaisesRegex(
                 T.GGMLTypeError, "'IQ1_BN' is not a type with matmul kernels"
             ):
                 T.native_served_ids()
+
+
+def kernel_form(name: str, row: np.ndarray, k: int):
+    """One self-contained row as the matmul kernels multiply it (iqk_types.cuh): the
+    int8 value of every weight and the fp32 scale it is multiplied by, [k] each."""
+    grid = ref._grid("IQ1_S").astype(np.int64)
+    if name == "IQ1_S_R4":
+        d = f16(row[0:2])
+        blk = row[2:].reshape(k // 32, 6).astype(np.int64)
+        qh = blk[:, 4] | (blk[:, 5] << 8)
+        idx = blk[:, 0:4] | (((qh[:, None] >> (3 * np.arange(4))) & 7) << 8)
+        # 8 g + 1 or 8 g - 1 eighths, the eighth in the scale
+        values = 8 * grid[idx] + np.where(qh & 0x8000, -1, 1)[:, None, None]
+        scales = F32(0.125) * d * (2 * ((qh >> 12) & 7) + 1).astype(F32)
+        return values.reshape(k), np.repeat(scales.astype(F32), 32)
+    raise KeyError(name)
+
+
+class TestKernelForm(CustomTestCase):
+    """The matmul kernels of these types multiply an int8 value by an fp32 scale. That
+    form, decoded here from the rows the loader hands on, is the reference's dequantised
+    value of every weight bit for bit, and ik_llama.cpp's own when IK_LIBGGML names its
+    library."""
+
+    NAMES = ("IQ1_S_R4",)
+
+    def test_scale_times_int8_is_the_dequantised_value(self):
+        rng = np.random.default_rng(3)
+        lib = ref.LibGGML() if os.environ.get(ref.LIB_ENV) else None
+        for name in self.NAMES:
+            t = T.BY_NAME[name]
+            tid = int(t)
+            for k in (256, 2304):
+                stored = ref.random_rows(tid, 16, k, rng)
+                want = ref.dequantize(tid, stored, k)
+                if lib is not None:
+                    theirs = lib.dequant(tid, stored, k)
+                    self.assertTrue(
+                        np.array_equal(theirs.view(np.uint32), want.view(np.uint32)),
+                        f"{name} K={k} against libggml",
+                    )
+                rows = split_row_groups(t, stored) if name in T.ROW_GROUPS else stored
+                for r in range(16):
+                    values, scales = kernel_form(name, rows[r], k)
+                    self.assertTrue(-128 <= values.min() and values.max() <= 127)
+                    got = (scales * values.astype(F32)).astype(F32)
+                    self.assertTrue(
+                        np.array_equal(got.view(np.uint32), want[r].view(np.uint32)),
+                        f"{name} K={k} row {r}",
+                    )
 
 
 if __name__ == "__main__":

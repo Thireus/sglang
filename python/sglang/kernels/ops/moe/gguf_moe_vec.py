@@ -41,6 +41,9 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     # behind 8 bytes of header (the kernel wants a row on the header's size)
     133: (0, 208, 2),  # Q6_0
     151: (8, 256, 8),  # Q8_KV
+    # the row-group formats, as the rows the loader regroups (gguf_ik/rowgroups.py):
+    # a half scale a row, then eight 6-byte blocks of 32 values
+    219: (2, 48, 2),  # IQ1_S_R4
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535
@@ -49,8 +52,8 @@ GGUF_MOE_VEC_MAX_ROUTES = 65535
 def gguf_moe_vec_whole_rows(row_bytes: int, type: int) -> bool:
     """Whether packed rows of ``row_bytes`` bytes of an ik type are a row header and
     whole steps of 256 values, which is what the vector and MMQ kernels take. Rows of
-    256-value blocks always are; a Q6_0 or Q8_KV row is any multiple of 32 values, and
-    a layer of another width stays on dequantise-and-multiply."""
+    256-value blocks always are; a row of a type with blocks of 32 or 64 values is any
+    multiple of that wide, and a layer of a width off 256 stays on dequantise-and-multiply."""
     meta, block, _ = GGUF_MOE_VEC_IK_TYPES[int(type)]
     return row_bytes > meta and (row_bytes - meta) % block == 0
 

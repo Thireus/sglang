@@ -43,6 +43,10 @@ rounded cubic, so the two paths differ by that rounding and by nothing else.
 The scalar types Q6_0 (133) and Q8_KV (151) run the same cases too: a Q6_0 row is blocks of
 32 values with a half scale each (eight of them a 256 values), a Q8_KV row one float scale,
 4 bytes no kernel reads and an int8 a value, every byte value of it included.
+
+The row-group format IQ1_S_R4 (219) runs them as well, on the rows the loader regroups (one
+row after the other: a half scale, then 6-byte blocks of 32 values). Its kernels serve the
+GGUF model path only: it has no cold tier case.
 """
 
 import math
@@ -77,6 +81,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
     moe_align_block_size,
 )
 from sglang.srt.model_loader.gguf_ik import types as T
+from sglang.srt.model_loader.gguf_ik.rowgroups import split_row_groups
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -97,6 +102,12 @@ IQ6_K = 141
 # and the scalar types Q6_0 and Q8_KV: codes of at most 32 and 128 times one scale
 SCALAR = (133, 151)
 TYPES += SCALAR
+# and the row-group format IQ1_S_R4, as the rows the loader regroups. A value is 8 g + 1 or
+# 8 g - 1 eighths (g in -1, 0, 1) times a block scale of at most 15: the exact case's row scale
+# is 8 units, so that every value is a whole number of them. No cold tier of this type.
+GGUF_ONLY = (219,)
+EXACT_EIGHTHS = (219,)
+TYPES += GGUF_ONLY
 TOKENS = (1, 6, 18, 54, 2048)
 # (K, N): one block and one row, one block and a height off the 128-row MMQ tile,
 # the two projections of a DeepSeek-V4 cold expert
@@ -146,7 +157,7 @@ def packed_rows(qtype, shape, k, gen, exact=False):
     in_block = meta == 0  # the K family: the scale is the first field of every block
     count = n * blocks if in_block else n
     if exact:
-        scale = EXACT_WEIGHT_SCALE
+        scale = EXACT_WEIGHT_SCALE * (8 if qtype in EXACT_EIGHTHS else 1)
         if qtype == 154:  # the kernels multiply the row scale by 1.01 first
             scale = _row_scale_for(EXACT_WEIGHT_SCALE, 1.01)
         d = torch.full((count,), scale, device="cuda")
@@ -324,10 +335,14 @@ class TestGgufMoeIkNative(CustomTestCase):
         from sglang.srt.model_loader.hotcold_manifest import COLD_GGML_TYPES
 
         self.assertEqual(set(TYPES), set(T.GGUF_NATIVE_IDS))
+        self.assertEqual(set(GGUF_ONLY), set(T.GGUF_ONLY_NATIVE_IDS))
         for qtype in TYPES:
             meta, block, _ = GGUF_MOE_VEC_IK_TYPES[qtype]
             self.assertEqual(GGUF_MOE_MMQ_TYPES[qtype], (meta, block))
-            self.assertEqual(COLD_GGML_TYPES[qtype], (meta, block))
+            # every type but the ones of the GGUF model path only is a cold type too
+            self.assertEqual(qtype in COLD_GGML_TYPES, qtype not in GGUF_ONLY)
+            if qtype not in GGUF_ONLY:
+                self.assertEqual(COLD_GGML_TYPES[qtype], (meta, block))
             t = T.by_id(qtype)
             # the tables' block is 256 values: one K block, or eight blocks of 32
             per256 = t.type_size * (256 // t.blck_size)
@@ -531,7 +546,12 @@ class TestGgufMoeIkNative(CustomTestCase):
         x = rng.standard_normal((96, 1024)).astype(np.float32) * 0.05
         x[rng.random(x.shape) < 0.3] = 0.0
         for qtype in TYPES:
-            packed = torch.from_numpy(lib.quantize(qtype, x)).cuda()
+            packed = lib.quantize(qtype, x)
+            if (
+                T.by_id(qtype).name in T.ROW_GROUPS
+            ):  # groups of rows: as the loader hands them on
+                packed = split_row_groups(qtype, packed)
+            packed = torch.from_numpy(packed).cuda()
             self._zero_sign(
                 qtype, packed, torch.from_numpy(x).cuda(), f"zero-sign type={qtype}"
             )
@@ -754,6 +774,8 @@ class TestGgufMoeIkNative(CustomTestCase):
         gen = torch.Generator(device="cuda").manual_seed(162)
         hidden, inter, cold, top_k = 512, 256, 6, 3
         for qtype in TYPES:
+            if qtype in GGUF_ONLY:  # no cold tier of these types
+                continue
             name = T.by_id(qtype).name
             w13 = packed_rows(qtype, (cold, 2 * inter), hidden, gen)
             w2 = packed_rows(qtype, (cold, hidden), inter, gen)

@@ -28,6 +28,12 @@
 // The scalar types Q6_0 (133) and Q8_KV (151) take the same kernel: Q6_0 after ik's
 // vec_dot_q6_0_q8_1 (ggml-cuda/vecdotq.cuh), a row being whole steps of eight 32-value blocks;
 // Q8_KV, for which ik has no CUDA kernel, as Q8_0 with one float scale a row (8 bytes of header).
+//
+// The row-group format IQ1_S_R4 (219) takes it too, on the rows the loader regroups (iqk_types.cuh).
+// ik_llama.cpp 77183881's vec_dot_iq1_s_r4_q8_1 (mmvq-instance-iq1_s_r4.cu) does the four
+// interleaved rows of a group in one warp and adds the shift through the sum of the activations;
+// here a warp does one row, as for every other type, and the shift is in the int8 values, as in
+// ik's MMQ tile loader: the integer sum is the one of the dequantised values, in eighths.
 #pragma once
 
 #include "iqk_types.cuh"
@@ -608,6 +614,26 @@ static __device__ __forceinline__ void vec_dot_q8_kv_q8_1(
   *result += scale * __low2float(bq8_1[ib32].ds) * sumi;
 }
 
+// IQ1_S_R4: a thread takes one block of 32 values of the row: four codebook entries of 8 values.
+static __device__ __forceinline__ void vec_dot_iq1_s_r4_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  const float d = __half2float(*(const half*)vbq);
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const block_iq1_s_r4_row* bq1 = ((const block_iq1_s_r4_x8*)((const char*)vbq + IQ1_S_R4_ROW_META) + kbx)->b + ib32;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const uint32_t qh = bq1->qh;
+  const bool minus = qh & 0x8000;
+  int sumi = 0;
+  for (int i = 0; i < 4; ++i) {
+    const int2 v = iqk_iq1_r4_values(bq1->qs[i] | (((qh >> 3 * i) & 7) << 8), minus);
+    sumi = __dp4a(v.x, q8[2 * i + 0], sumi);
+    sumi = __dp4a(v.y, q8[2 * i + 1], sumi);
+  }
+  *result += iqk_iq1_s_r4_scale(d, qh) * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 template <typename scalar_t, typename block_q_t, int row_meta, int vdr, vec_dot_iqk_cuda_t vec_dot>
 static __global__ void moe_vec_iqk(
     const void* __restrict__ vx,
@@ -692,5 +718,6 @@ SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_kt_q8_1_cuda, block_iq2_kt, IQK_KT_ROW_M
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq3_kt_q8_1_cuda, block_iq3_kt, IQK_KT_ROW_META, vec_dot_iq3_kt_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q6_0_q8_1_cuda, block_q6_0_x8, Q6_0_ROW_META, vec_dot_q6_0_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q8_kv_q8_1_cuda, block_q8_kv, Q8_KV_ROW_META, vec_dot_q8_kv_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_s_r4_q8_1_cuda, block_iq1_s_r4_x8, IQ1_S_R4_ROW_META, vec_dot_iq1_s_r4_q8_1)
 
 #undef SGLANG_MOE_VEC_IQK_LAUNCHER
