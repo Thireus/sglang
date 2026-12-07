@@ -40,6 +40,7 @@
 // ggml/src/ggml-cuda/mmq_id_common.cuh load_tiles_iq1_s_r4.
 // IQ1_M_R4 (229) is the second such format and is read the same way, as rows (iqk_quantize.cpp
 // dequantize_row_iq1_m_r4).
+// Q8_K_R8 (399), eight rows interleaved in ik's file, is read as rows too (dequantize_row_q8_k_r8).
 #pragma once
 
 #include "ggml-common.h"
@@ -64,6 +65,7 @@
 #define GGML_TYPE_IQ1_KT_ID 158
 #define GGML_TYPE_IQ1_S_R4_ID 219
 #define GGML_TYPE_IQ1_M_R4_ID 229
+#define GGML_TYPE_Q8_K_R8_ID 399
 
 typedef struct {
   uint8_t scales[QK_K / 32];
@@ -282,6 +284,17 @@ typedef struct {
 static_assert(sizeof(block_iq1_m_r4_x8) == QK_K / 32 * 7, "wrong iq1_m_r4 step size/padding");
 #define IQ1_M_R4_ROW_META 2
 #define IQ1_M_R4_ALIGNMENT 2
+
+// Q8_K_R8 as a row: blocks of 256 values, a half scale and an int8 a value (Q8_K's values with the
+// block scale rounded to a half and without its block sums). A 258-byte block keeps a 2-byte
+// address only: the values are read as 16-bit words.
+typedef struct {
+  half d;
+  int8_t qs[QK_K];
+} block_q8_k_r8_row;
+static_assert(sizeof(block_q8_k_r8_row) == sizeof(half) + QK_K, "wrong q8_k_r8 row block size/padding");
+#define Q8_K_R8_ROW_META 0
+#define Q8_K_R8_ALIGNMENT 2
 
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};

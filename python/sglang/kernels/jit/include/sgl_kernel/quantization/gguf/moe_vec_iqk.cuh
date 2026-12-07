@@ -36,6 +36,8 @@
 // ik's MMQ tile loader: the integer sum is the one of the dequantised values, in eighths.
 // IQ1_M_R4 (229) is done the same way (ik: mmvq-instance-iq1_m_r4.cu), with its 4-bit scale a 16
 // values multiplied into the integer sum.
+// Q8_K_R8 (399), for which ik has no CUDA kernel, is Q8_KV's dot product with a half scale a 256
+// values in place of the row's float.
 #pragma once
 
 #include "iqk_types.cuh"
@@ -658,6 +660,23 @@ static __device__ __forceinline__ void vec_dot_iq1_m_r4_q8_1(
   *result += 0.125f * d * __low2float(bq8_1[ib32].ds) * ls;
 }
 
+// Q8_K_R8: a thread takes 32 of the block's int8 values, the scale is the half the block starts
+// with. The values sit two bytes into a 258-byte block: read as 16-bit words.
+static __device__ __forceinline__ void vec_dot_q8_k_r8_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  const block_q8_k_r8_row* bq8 = (const block_q8_k_r8_row*)vbq + kbx;
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const uint16_t* v = (const uint16_t*)bq8->qs + 16 * ib32;
+  int sumi = 0;
+  for (int j = 0; j < 8; ++j) {
+    sumi = __dp4a(static_cast<int>(v[2 * j + 0] | (uint32_t(v[2 * j + 1]) << 16)), q8[j], sumi);
+  }
+  *result += __half2float(bq8->d) * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 template <typename scalar_t, typename block_q_t, int row_meta, int vdr, vec_dot_iqk_cuda_t vec_dot>
 static __global__ void moe_vec_iqk(
     const void* __restrict__ vx,
@@ -744,5 +763,6 @@ SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q6_0_q8_1_cuda, block_q6_0_x8, Q6_0_ROW_META
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q8_kv_q8_1_cuda, block_q8_kv, Q8_KV_ROW_META, vec_dot_q8_kv_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_s_r4_q8_1_cuda, block_iq1_s_r4_x8, IQ1_S_R4_ROW_META, vec_dot_iq1_s_r4_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_m_r4_q8_1_cuda, block_iq1_m_r4_x8, IQ1_M_R4_ROW_META, vec_dot_iq1_m_r4_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q8_k_r8_q8_1_cuda, block_q8_k_r8_row, Q8_K_R8_ROW_META, vec_dot_q8_k_r8_q8_1)
 
 #undef SGLANG_MOE_VEC_IQK_LAUNCHER
