@@ -602,9 +602,7 @@ class TestRunBatchInTwoHalves(CustomTestCase):
         with mock.patch.object(
             scheduler_pp_dspark,
             "run_pp_dspark_decode_round",
-            lambda s, batch, proxies: (
-                whole.append("round") or GenerationBatchResult()
-            ),
+            lambda s, batch, proxies: whole.append("round") or GenerationBatchResult(),
         ):
             s = self._scheduler(whole)
             want = s.run_batch(self._batch(whole), None)
