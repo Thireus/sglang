@@ -4,7 +4,7 @@
 * ``types``  - the ggml / ik type table (ids, blocks, row headers, repacks).
 * ``reader`` - ``IkGGUFReader``: gguf-py's reader plus the ik types.
 * ``split``  - ``open_gguf``: one file, or a ``-NNNNN-of-MMMMM`` split set.
-* ``repack`` - ``undo_repack``: ``_R4`` / ``_R8`` rows back to the base type.
+* ``repack`` - ``undo_repack``: ``_R4`` / ``_R8`` / ``_R16`` rows back to the base type.
 * ``rowgroups`` - ``split_row_groups``: the three types stored as interleaved
   row groups that are not repacks, regrouped into self-contained rows.
 

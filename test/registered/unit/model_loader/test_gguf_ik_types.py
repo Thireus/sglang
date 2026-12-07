@@ -144,12 +144,12 @@ class TestTypeTable(CustomTestCase):
     def test_repacks_share_the_base_layout(self):
         for name, (base, rows) in T.REPACKS.items():
             r, b = T.BY_NAME[name], T.BY_NAME[base]
-            self.assertIn(rows, (4, 8), name)
-            self.assertEqual(
-                (r.blck_size, r.type_size, r.row_meta),
-                (b.blck_size, b.type_size, b.row_meta),
-                name,
-            )
+            self.assertIn(rows, (4, 8, 16), name)
+            # the same bytes a value; the R16 types count blocks of 32
+            self.assertEqual(r.type_size * b.blck_size, b.type_size * r.blck_size, name)
+            # Q8_KV_R8 keeps the scale of each row and drops its sum
+            want_meta = b.row_meta - 4 if name == "Q8_KV_R8" else b.row_meta
+            self.assertEqual(r.row_meta, want_meta, name)
             self.assertEqual(r.repack_of, (b, rows))
         for name in T.NOT_REPACKS:
             self.assertIn(name, T.BY_NAME)
@@ -214,7 +214,9 @@ class TestTypeTable(CustomTestCase):
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_KS"], 5120), 16 + 5120)
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_B128"], 5120), 40 * 132)
         # types SGLang can read and has no kernel for at all
-        msg = T.why_not_served(T.BY_NAME["Q8_KV_R8"])
+        msg = T.why_not_served(T.BY_NAME["Q2_0_R8"])
+        self.assertIn("no dequantise or matmul kernel", msg)
+        msg = T.why_not_served(T.BY_NAME["IQ3_KS_R16"])
         self.assertIn("no dequantise or matmul kernel", msg)
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(136))
         # a type served by dequantising is refused only when the switch leaves it out

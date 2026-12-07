@@ -220,7 +220,7 @@ class TestGgufDequantize(CustomTestCase):
                 self.assertEqual(int(back), tid)
                 self._check(tid, restored, k, f"restored from {name}")
                 seen += 1
-        self.assertEqual(seen, 8)
+        self.assertEqual(seen, 11)
 
     def test_wrong_row_size_is_refused(self):
         for tid in TYPE_IDS:

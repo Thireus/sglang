@@ -14,8 +14,8 @@ ik_llama.cpp source named in ``IK_SOURCE`` (``ggml.h`` enum ggml_type,
 checks every id, block and size, and checks ``row_size`` against
 ``ggml_row_size`` of ik's libggml.
 
-``REPACKS`` lists the row-interleaved types (``_R4`` / ``_R8``) that hold the
-bytes of a base type regrouped by 4 or 8 rows. ik makes them by quantising
+``REPACKS`` lists the row-interleaved types (``_R4`` / ``_R8`` / ``_R16``) that
+hold the bytes of a base type regrouped by 4, 8 or 16 rows. ik makes them by quantising
 with the base type and then repacking, so the base layout can be restored
 exactly (``repack.py``). IQ1_S_R4 and IQ1_M_R4 are quantisers of their own and
 are types, not repacks.
@@ -146,13 +146,16 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
 )
 
 # Row-interleaved types that are a base type's bytes regrouped by ROWS rows:
-# name -> (base name, rows); repack.py restores the base. These are 23 of the
-# 30 pairs of ik's run-time repack table (iqk_quantize.cpp get_repack_info),
-# with ik's row counts: the ones whose inverse is written and proven bit for
-# bit. Of the other seven, Q8_K_R8 is no regrouping (NOT_REPACKS below) and six
-# are left for later: Q2_0_R8, MXFP4_R8, Q8_KV_R8, PQ2_0_R8, Q1_0_G128_R8 and
-# PTQ1_0_R8. Those six are refused like any type without a kernel; none of
-# their bases is served by the GGUF model path yet.
+# name -> (base name, rows); repack.py restores the base. These are 25 of the
+# 31 repacked types of ik's run-time repack table (iqk_quantize.cpp
+# get_repack_info; BF16 and F16 both give BF16_R16), with ik's row counts, plus IQ4_KS_R16 and IQ5_KS_R16, which
+# ik's quantiser writes as the base rows repacked (quantize_iq4_ks_r16): the ones
+# whose inverse is written and proven bit for bit. Of the other six,
+# Q8_K_R8 is no regrouping (NOT_REPACKS below) and five wait for their base
+# type to be served: Q2_0_R8, MXFP4_R8, PQ2_0_R8, Q1_0_G128_R8 and PTQ1_0_R8.
+# IQ3_KS_R16 is a quantiser of its own (an fp32 scale a row and blocks of 32,
+# not IQ3_KS regrouped); Q8_0_R16 and Q8_K_R16 are activation-side types that
+# no file holds. All of these are refused like any type without a kernel.
 REPACKS: Dict[str, Tuple[str, int]] = {
     "Q4_0_R8": ("Q4_0", 8),
     "Q5_0_R4": ("Q5_0", 4),
@@ -177,6 +180,10 @@ REPACKS: Dict[str, Tuple[str, int]] = {
     "IQ4_KS_R4": ("IQ4_KS", 4),
     "IQ5_KS_R4": ("IQ5_KS", 4),
     "IQ2_BN_R4": ("IQ2_BN", 4),
+    "IQ4_KS_R16": ("IQ4_KS", 16),
+    "IQ5_KS_R16": ("IQ5_KS", 16),
+    "Q8_KV_R8": ("Q8_KV", 8),
+    "BF16_R16": ("BF16", 16),
 }
 
 # Types that look like repacks by name but are not a byte-exact regrouping of

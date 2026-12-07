@@ -293,16 +293,21 @@ class TestIkTypes(_Tmp):
         write_gguf(
             self.p("x.gguf"),
             [
-                ("a.weight", (256, 4), 398, rand_bytes(4 * T.row_size(398, 256))),
+                ("a.weight", (256, 16), 346, rand_bytes(16 * T.row_size(346, 256))),
                 ("b.weight", (288, 2), int(kt), rand_bytes(2 * T.row_size(kt, 288))),
                 ("c.weight", (512, 2), int(kt), rand_bytes(2 * T.row_size(kt, 512))),
+                ("d.weight", (256, 8), 398, rand_bytes(8 * T.row_size(398, 256))),
             ],
         )
-        a, b, c = IkGGUFReader(self.p("x.gguf")).tensors
+        a, b, c, d = IkGGUFReader(self.p("x.gguf")).tensors
         with self.assertRaisesRegex(
-            GGMLTypeError, "a.weight: type Q8_KV_R8 .*no dequantise or matmul kernel"
+            GGMLTypeError, "a.weight: type IQ3_KS_R16 .*no dequantise or matmul kernel"
         ):
             served_type(a)
+        # Q8_KV_R8 is restored to Q8_KV, whose rows carry 4 more bytes (the sum)
+        st, rows = served_tensor(d)
+        self.assertEqual(st.name, "Q8_KV")
+        self.assertEqual(rows.shape, (8, T.row_size(st, 256)))
         with self.assertRaisesRegex(
             GGMLTypeError, "b.weight: type IQ2_KT .*a row of 288 values .*tail"
         ):
