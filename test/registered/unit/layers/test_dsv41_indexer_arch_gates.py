@@ -22,6 +22,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4 import index_logits
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4 import v41_indexer as indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
     DenseBlocksBackend,
@@ -30,6 +31,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+# upstream #50651: the --dsa-topk-backend selections (sgl-kernel default, no device buffer)
+SELECTOR = indexer.TopKSelector(DSATopKBackend.SGL_KERNEL)
 
 
 class _FakeCudaArch:
@@ -141,6 +145,7 @@ class TestV41IndexerArchGates(CustomTestCase):
                 req_to_token=torch.empty(0),
                 index_heads=64,
                 index_topk=512,
+                selector=SELECTOR,
             )
             self.assertTrue(full.use_deep_gemm_prefill)
             self.assertFalse(full.use_deep_gemm_decode)
@@ -164,6 +169,7 @@ class TestV41IndexerArchGates(CustomTestCase):
                         req_to_token=torch.empty(0),
                         index_heads=64,
                         index_topk=512,
+                        selector=SELECTOR,
                     )
                     prefill, _ = indexer.make_candidate_indexer(
                         token_to_kv_pool=SimpleNamespace(),
@@ -171,6 +177,7 @@ class TestV41IndexerArchGates(CustomTestCase):
                         page_size=64,
                         candidate_topk_blocks=8,
                         candidate_block_size=8,
+                        selector=SELECTOR,
                     )
                 self.assertEqual(full.use_deep_gemm_prefill, deep_gemm_present)
                 self.assertEqual(prefill.use_deep_gemm_publish, deep_gemm_present)
@@ -199,6 +206,7 @@ class TestV41IndexerArchGates(CustomTestCase):
                         page_size=64,
                         candidate_topk_blocks=8,
                         candidate_block_size=8,
+                        selector=SELECTOR,
                     )
                     self.assertIsInstance(prefill, DenseBlocksBackend)
                     self.assertIs(prefill, decode)

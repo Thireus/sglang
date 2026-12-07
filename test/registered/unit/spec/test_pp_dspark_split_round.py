@@ -18,13 +18,13 @@ import pp_dspark_toy_ring as toy_ring
 import torch
 from pp_dspark_toy_ring import PP, VOCAB, ToyBatch, ToyReq, ToyRing, plain_output
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_dspark, scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dspark_components import (
     dspark_pp_round,
     dspark_pp_verify_schedule,
@@ -571,14 +571,13 @@ class TestRunBatchInTwoHalves(CustomTestCase):
         s.is_generation = True
         s.enable_overlap = False
         s._pp_dspark_relay = True
-        s.disaggregation_mode = DisaggregationMode.NULL
+        # disaggregation_mode is a read-only property upstream (NULL by default)
         s.uocr_runtime = None
         s.enable_unified_memory = False
         s.enable_unified_cache_external_linker = False
         s._on_step_launch = lambda batch: calls.append("step launch") or "the launch"
-        s.sampling_params_pool = SimpleNamespace(
-            gather=lambda rows, rows_cpu: calls.append("gather") or "params"
-        )
+        # upstream #54024 / #54404: run_batch sets a launch's sampling state in one call
+        s._set_sampling_launch_state = lambda batch: calls.append("launch state")
         s._maybe_report_active_ranks = lambda: calls.append("report")
         return s
 
@@ -589,22 +588,25 @@ class TestRunBatchInTwoHalves(CustomTestCase):
             reqs=[object(), object()],
             req_pool_indices=torch.arange(2),
             req_pool_indices_cpu=torch.arange(2),
-            sampling_info=SimpleNamespace(
-                set_rows=lambda rows: calls.append(("set rows", rows)),
-                set_step_state=lambda reqs: calls.append("step state"),
-            ),
+            sampling_info=SimpleNamespace(),
             return_logprob=False,
             return_hidden_states=False,
         )
+
+    def setUp(self):
+        # run_batch reads the PD role from the published config (upstream #49863)
+        # and launches before its result only with the overlap scheduler, which a
+        # pipeline does not run
+        self._config = get_context().override_server_args(disable_overlap_schedule=True)
+        self._config.install()
+        self.addCleanup(self._config.restore)
 
     def test_the_same_statements_around_the_round(self):
         whole, halves = [], []
         with mock.patch.object(
             scheduler_pp_dspark,
             "run_pp_dspark_decode_round",
-            lambda s, batch, proxies: (
-                whole.append("round") or GenerationBatchResult()
-            ),
+            lambda s, batch, proxies: whole.append("round") or GenerationBatchResult(),
         ):
             s = self._scheduler(whole)
             want = s.run_batch(self._batch(whole), None)
@@ -634,11 +636,10 @@ class TestRunBatchInTwoHalves(CustomTestCase):
             got = s._pp_dspark_run_batch_finish(pending)
         self.assertEqual(
             whole,
-            ["step launch", "gather", ("set rows", "params"), "step state"]
-            + ["round", "report"],
+            ["step launch", "launch state", "round", "report"],
         )
-        self.assertEqual(begun, whole[:5])
-        self.assertEqual(halves, whole[:5] + ["rest of the round", "report"])
+        self.assertEqual(begun, whole[:3])
+        self.assertEqual(halves, whole[:3] + ["rest of the round", "report"])
         for name in (
             "forward_launch",
             "extend_input_len_per_req",

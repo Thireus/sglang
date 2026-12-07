@@ -109,6 +109,7 @@ def _build_stack(pool, num_host_pages=3, swa_host_pages=2):
             )
         ),
         mtp_draft_device_pools=(),
+        sidecar_draft_device_pools=(),  # upstream's draft pools beside the target's
         tp_cache_group=None,
         attn_cp_cache_group=None,
         attn_tp_cache_group=None,

@@ -7,6 +7,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4 import v41_indexer
 from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
@@ -44,6 +45,8 @@ class TestFullTopKRouting(CustomTestCase):
                     req_to_token=None,
                     index_heads=64,
                     index_topk=512,
+                    # upstream #50651: the --dsa-topk-backend selections (sgl-kernel default)
+                    selector=v41_indexer.TopKSelector(DSATopKBackend.SGL_KERNEL),
                 )
         finally:
             v41_indexer.is_sm100_or_newer.cache_clear()

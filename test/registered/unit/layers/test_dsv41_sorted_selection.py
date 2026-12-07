@@ -22,12 +22,13 @@ from unittest.mock import patch
 import torch
 
 import sglang.kernels.ops.attention.deep_select as deep_select
-import sglang.kernels.ops.attention.dsv4 as dsv4_ops
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.v41_indexer import (
     dense_blocks,
     full_topk,
     scoring,
 )
+from sglang.srt.layers.attention.dsv4.v41_indexer import selector as selector_mod
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
     DenseBlocksBackend,
 )
@@ -38,6 +39,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+# upstream #50651: every V4.1 index top-k goes through a TopKSelector; sgl-kernel's is
+# the default --dsa-topk-backend and holds no device buffer.
+SELECTOR = selector_mod.TopKSelector(DSATopKBackend.SGL_KERNEL)
 
 BLOCK = 8
 
@@ -233,11 +238,12 @@ class TestFullTopKPrefill(SelectionChecks, CustomTestCase):
             req_to_token=None,
             use_deep_gemm_prefill=True,
             use_deep_gemm_decode=False,
+            selector=SELECTOR,
         )
         with (
             patch.object(full_topk, "get_deep_gemm_prefill_data", return_value=data),
             patch.object(scoring, "score_tiles", tiles(logits, cuts)),
-            patch.object(dsv4_ops, "topk_transform_ragged_v2", kernel),
+            patch.object(selector_mod, "topk_transform_ragged_v2", kernel),
             patch.object(scoring, "flat_selection_slots", flat_selection_slots),
         ):
             indexer.topk_prefill(inputs)
@@ -295,6 +301,7 @@ class TestDenseBlocksPrefill(SelectionChecks, CustomTestCase):
             # SM12x publish and consume on DeepGEMM, as use_deep_gemm_prefill did.
             use_deep_gemm_publish=True,
             use_deep_gemm_consume=True,
+            selector=SELECTOR,
         )
 
     def _publish(self, backend, data, inputs, logits, cuts, seed=0):
@@ -302,7 +309,7 @@ class TestDenseBlocksPrefill(SelectionChecks, CustomTestCase):
         with (
             patch.object(dense_blocks, "get_deep_gemm_prefill_data", return_value=data),
             patch.object(dense_blocks, "score_tiles", tiles(logits, cuts)),
-            patch.object(dsv4_ops, "topk_transform_ragged_v2", kernel),
+            patch.object(selector_mod, "topk_transform_ragged_v2", kernel),
         ):
             published = backend.publish_prefill(inputs)
         self.assertEqual(kernel.calls, len(cuts) - 1)
@@ -333,10 +340,10 @@ class TestDenseBlocksPrefill(SelectionChecks, CustomTestCase):
         gen = torch.Generator().manual_seed(2)
         written = []
 
-        def topk_among_blocks(scores, lens, blocks, k_, block_size):
+        def topk_among_blocks(scores, lens, blocks, k_, block_size, topk_op=None):
             # The real top-k among the published blocks; rows over k positions
             # shuffled, as an unordered top-k may leave them.
-            picks = real(scores, lens, blocks, k_, block_size)
+            picks = real(scores, lens, blocks, k_, block_size, topk_op=topk_op)
             for r in range(picks.shape[0]):
                 if int(lens[r]) > k_:
                     picks[r] = picks[r][torch.randperm(k_, generator=gen)]
@@ -373,9 +380,10 @@ class TestDeepSelectSortedIndex(CustomTestCase):
         offsets = torch.tensor([0, 0, 100], dtype=torch.int32)
         with (
             patch.object(deep_select, "topk", lambda x, k, **kw: calls.append((k, kw))),
-            patch.object(dsv4_ops, "topk_transform_ragged_v2") as v2,
+            patch.object(selector_mod, "topk_transform_ragged_v2") as v2,
         ):
-            scoring.topk_ragged(logits, lens, out=out, offsets=offsets)
+            # upstream #50651 moved topk_ragged into the selector (record 030's sort with it)
+            selector_mod._sgl_kernel_ragged(logits, lens, out=out, offsets=offsets)
         v2.assert_not_called()
         self.assertEqual(len(calls), 1)
         k, kw = calls[0]
@@ -407,6 +415,7 @@ class TestDeepSelectSortedIndex(CustomTestCase):
                 req_to_token=None,
                 use_deep_gemm_prefill=True,
                 use_deep_gemm_decode=False,
+                selector=SELECTOR,
             )
         calls = []
         with (

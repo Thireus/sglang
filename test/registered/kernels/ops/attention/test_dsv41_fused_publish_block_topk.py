@@ -14,13 +14,20 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks, scoring
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.v41_indexer import (
+    TopKSelector,
+    dense_blocks,
+    scoring,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 SWITCH = envs.SGLANG_OPT_DSV41_FUSED_PUBLISH_BLOCK_TOPK
+# sgl-kernel's selections, the default --dsa-topk-backend (no device buffer)
+SELECTOR = TopKSelector(DSATopKBackend.SGL_KERNEL)
 TOPK, TOPK_BLOCKS, BLOCK = 512, 2048, 8
 
 
@@ -29,8 +36,11 @@ def _is_sm12x() -> bool:
 
 
 class TestFusedPublishBlockTopkGate(CustomTestCase):
-    def _backend(self, *, sm120=True, topk_blocks=TOPK_BLOCKS, block=BLOCK, **flags):
+    def _backend(
+        self, *, sm120=True, topk_blocks=TOPK_BLOCKS, block=BLOCK, sgl=True, **flags
+    ):
         platform = SimpleNamespace(is_sm120=sm120)
+        selector = SimpleNamespace(backend=SimpleNamespace(is_sgl_kernel=lambda: sgl))
         with patch.object(dense_blocks, "get_platform", lambda: platform):
             return dense_blocks.DenseBlocksBackend(
                 token_to_kv_pool=Mock(),
@@ -39,6 +49,7 @@ class TestFusedPublishBlockTopkGate(CustomTestCase):
                 candidate_block_size=block,
                 use_deep_gemm_publish=True,
                 use_deep_gemm_consume=True,
+                selector=selector,
                 **flags,
             )
 
@@ -50,6 +61,8 @@ class TestFusedPublishBlockTopkGate(CustomTestCase):
         with SWITCH.override(True):
             self.assertTrue(self._backend().use_fused_publish_block_topk)
             self.assertFalse(self._backend(sm120=False).use_fused_publish_block_topk)
+            # FlashInfer's selections keep their own top-k (--dsa-topk-backend)
+            self.assertFalse(self._backend(sgl=False).use_fused_publish_block_topk)
             self.assertFalse(
                 self._backend(
                     use_sm90_deep_gemm_consume=True
@@ -108,6 +121,7 @@ def _publish(data, tile, fused):
             topk=TOPK,
             topk_blocks=TOPK_BLOCKS,
             block_size=BLOCK,
+            selector=SELECTOR,
             fused_block_topk=fused,
         )
     return blocks
@@ -116,7 +130,12 @@ def _publish(data, tile, fused):
 def _consume(data, tile, blocks):
     with patch.object(dense_blocks, "score_tiles", _one_tile(tile)):
         return dense_blocks._consume_prefill_blocks(
-            data=data, kv=None, topk=TOPK, blocks=blocks, block_size=BLOCK
+            data=data,
+            kv=None,
+            topk=TOPK,
+            blocks=blocks,
+            block_size=BLOCK,
+            topk_op=SELECTOR.dense,
         )
 
 

@@ -278,14 +278,7 @@ def run_batch_begin(
     if self.forward_sleep_time is not None:
         logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
         time.sleep(self.forward_sleep_time)
-    num_reqs = len(batch.reqs)
-    batch.sampling_info.set_rows(
-        self.sampling_params_pool.gather(
-            batch.req_pool_indices[:num_reqs],
-            batch.req_pool_indices_cpu[:num_reqs],
-        )
-    )
-    batch.sampling_info.set_step_state(batch.reqs)
+    self._set_sampling_launch_state(batch)
     pending = begin_last_stage_round(self, batch, pp_proxy_tensors)
     pending.launch = launch
     return pending
@@ -321,7 +314,7 @@ def commit_relayed_engram(
     self.tp_worker.model_runner.ngram_embedding_manager.update_after_verify(
         verify_ids_2d=verify_ids_2d,
         req_pool_indices=fwd_batch.req_pool_indices.to(verify_ids_2d.device),
-        commit_lens=pp_outputs["spec_accept_lens"].to(verify_ids_2d.device),
+        accept_lens=pp_outputs["spec_accept_lens"].to(verify_ids_2d.device),
     )
 
 

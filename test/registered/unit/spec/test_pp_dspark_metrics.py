@@ -9,6 +9,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -47,8 +48,18 @@ def _settle(reqs, tokens, accept, stride):
         speculative_num_draft_tokens=6,
         speculative_output_stride=stride,
     )
-    out = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-        processor, result, SimpleNamespace(reqs=reqs), [True] * len(reqs)
+    # upstream: resolve_output_ids, then _settle_spec_v2_verify (the old
+    # _resolve_spec_v2_tokens in two steps)
+    processor._rows_still_in_batch = lambda b: [True] * len(b.reqs)
+    processor.uocr_runtime = None
+    batch = SimpleNamespace(
+        reqs=reqs,
+        forward_mode=ForwardMode.DECODE,
+        spec_algorithm=SimpleNamespace(is_none=lambda: False),
+    )
+    out = SchedulerBatchResultProcessor.resolve_output_ids(processor, result, batch)
+    SchedulerBatchResultProcessor._settle_spec_v2_verify(
+        processor, result, batch, [True] * len(reqs), out
     )
     return out, commits, result
 

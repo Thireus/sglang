@@ -223,7 +223,8 @@ class TestOverlapFenceOrder(CustomTestCase):
                 st, dev = _stage(overlap=True)
                 st.device = "cpu"
                 st._pp_dspark_block_pos_offsets = torch.arange(6)
-                fb = SimpleNamespace()
+                # prepare_for_verify planned the backend: the stage marks it ready
+                fb = SimpleNamespace(mark_forward_metadata_ready=lambda: None)
                 verify_input = mock.Mock()
                 verify_input.prepare_for_verify.return_value = (fb, graph)
                 out = _result(None)
@@ -488,6 +489,8 @@ class TestSwitchPredicates(CustomTestCase):
                 reqs=[object()] * n,
                 contains_last_prefill_chunk=last,
                 return_logprob=logprob,
+                # upstream #53143: the linker load verdict rides the output trip
+                pp_linker_load=False,
             )
 
         def routed_experts(capturing):

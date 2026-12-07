@@ -12,7 +12,9 @@ reads it, so nothing rolls back.
 
 from __future__ import annotations
 
+import importlib
 import logging
+import time
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -21,7 +23,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockResult,
     make_next_draft_input,
@@ -48,13 +52,47 @@ from sglang.srt.speculative.dspark_components.dspark_pp_verify_schedule import (
 from sglang.srt.speculative.dspark_components.dspark_switch import DsparkPPSwitch
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyResult
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang.srt.speculative.spec_utils import GrammarTree
+from sglang.srt.utils import is_flashinfer_available
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 
 logger = logging.getLogger(__name__)
+
+# The FlashInfer modules only a sampled round calls, by the function that loads
+# each: the top-k select of the accept's sparse rows (radix_topk), and the module
+# of the softmax, the renormalizations and the draws.
+SAMPLED_ROUND_KERNELS = (
+    ("flashinfer.topk", "get_topk_module"),
+    ("flashinfer.sampling", "get_sampling_module"),
+)
+
+
+def load_sampled_round_kernels(device) -> None:
+    """Load the FlashInfer modules of a sampled round before the stage serves.
+
+    FlashInfer loads a module at its first call. Where it ships no prebuilt copy
+    for the card and none is in its cache, that call compiles the module, for the
+    top-k select more than ten minutes: at the first request that sets a top-k
+    the last stage would sit in the compiler inside its round, the ring would
+    wait for it and the scheduler's watchdog would end the stages. Here the same
+    compile only makes the launch longer. Loading runs nothing on the card."""
+    if torch.device(device).type != "cuda" or not is_flashinfer_available():
+        return
+    logger.info(
+        "DSpark on the pipeline, last stage: loading the FlashInfer modules of a "
+        "sampled round; one without a prebuilt copy is compiled first."
+    )
+    for module_name, loader in SAMPLED_ROUND_KERNELS:
+        start = time.perf_counter()
+        getattr(importlib.import_module(module_name), loader)()
+        logger.info(
+            "DSpark on the pipeline, last stage: %s.%s() took %.1f s.",
+            module_name,
+            loader,
+            time.perf_counter() - start,
+        )
 
 
 class _RoundOutcome(NamedTuple):
@@ -142,6 +180,7 @@ class DSparkPPLastStage:
                 "%d request-rounds and at each request's end.",
                 envs.SGLANG_PP_DSPARK_VERIFY_STATS.get(),
             )
+        load_sampled_round_kernels(worker.device)
         return cls(worker, embedding=embedding)
 
     def forward_round(
@@ -304,19 +343,22 @@ class DSparkPPLastStage:
         bs = len(batch.seq_lens)
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
-        # The verify's sampling stages, in the single-stage step's order: the route
-        # before the launch, the grammar mask and the adjustments after it, the
-        # accept, then the commit of the per-request state.
-        verify = worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
         verify_ids_2d = relay.tokens.to(worker.device, dtype=torch.int64)
         draft_tokens = verify_ids_2d[:, 1:]
         seq_lens_cpu = batch.seq_lens_cpu
         verify_window = self._window(batch, bs)
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
-        )
+        # The verify's sampling stages, in the single-stage step's order: bound to
+        # the block before the launch, the adjustments (grammar mask included) after
+        # it, the accept, then the commit of the per-request state.
+        verify = None
+        host_tree = None
+        if sampling_info is not None:
+            verify = worker.model_runner.sampling_pipeline.bind_verify(
+                batch,
+                VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d),
+            )
+            if verify.needs_host_tree:
+                host_tree = HostVerifyTree.from_block(verify_ids_2d)
         executor.begin_simulated_step()
         target_verify: TargetVerifyResult = executor.run_non_compact(
             batch=batch,
@@ -329,15 +371,20 @@ class DSparkPPLastStage:
             moe_row_mask=relay_row_mask(relay, bs, self.width, worker.device),
         )
         logits_output = target_verify.logits_output
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=None
-        )
         target_logits = logits_output.next_token_logits
-        if sampling_info is not None:
+        if verify is not None:
             # Penalty, grammar mask, logit_bias and the custom processors, on the
             # rows of the block; a scheduled verify's masked rows are never read.
-            target_logits, sampling_info = verify.adjust(
-                target_logits, verify_ids_2d, positions=verify_window.positions_2d
+            target_logits, info = verify.adjust(
+                logits_output, host_tree=host_tree, barrier=None
+            )
+            if sampling_info.facts.edits_logits:
+                sampling_info = info
+        else:
+            # A batch without sampling info decides greedily: upstream's accept and
+            # draft parameters read a SamplingBatchInfo, so take its greedy one.
+            sampling_info = SamplingBatchInfo.greedy(
+                bs, vocab_size=target_logits.shape[-1], device=worker.device
             )
         accept = executor.accept_and_finalize(
             folded_accept=False,
@@ -348,7 +395,6 @@ class DSparkPPLastStage:
                 rids, seq_lens_cpu, draft_tokens, sampling_info, target_logits
             ),
             sampling_info=sampling_info,
-            route=verify.route,
             draft_input=relay.alloc_state,
             layout=_cutoff_layout(relay),
             prefix_lens=prefix_lens,
@@ -357,19 +403,16 @@ class DSparkPPLastStage:
                 worker, sampling_info
             ),
         )
-        if batch.sampling_info is not None:
+        if verify is not None:
             # The penalties' per-request state takes the accepted tokens. A round
             # that returns logprobs runs plain, so none are computed here.
-            verify.commit(
-                VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
-                logits_output=logits_output,
-            )
+            accept = verify.commit(accept, logits_output=logits_output)
         # This stage holds a hasher too: no layer here reads it, but it runs in every
         # forward, and one code path commits on all three stages.
         worker.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
         with worker._draft_context():
             executor.commit_hidden(
@@ -378,17 +421,17 @@ class DSparkPPLastStage:
                 hidden_strided=None,
                 verify_window=verify_window,
                 logits_output=logits_output,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
                 bs=bs,
                 run_compact=False,
             )
         logits_output.hidden_states = None
         return _RoundOutcome(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            commit_lens=accept.commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            commit_lens=accept.accept_lens,
             new_seq_lens=accept.new_seq_lens,
-            bonus=accept.bonus,
+            bonus=accept.bonus_tokens,
             can_run_graph=target_verify.can_run_cuda_graph,
             stride=self.width,
         )
@@ -401,7 +444,7 @@ class DSparkPPLastStage:
         params = resolve_draft_params(
             sampling_info=sampling_info, bs=bs, device=worker.device
         )
-        all_greedy = sampling_info is None or sampling_info.is_all_greedy
+        all_greedy = sampling_info is None or sampling_info.facts.all_greedy
         corrected_logits = None
         if worker._greedy_draft or all_greedy:
             # A greedy accept reads no draft logits, and a greedy draft keeps none.
@@ -517,7 +560,7 @@ class DSparkPPLastStage:
                 sampling_info=sampling_info,
             )
         block = proposal.draft_block
-        all_greedy = sampling_info is None or sampling_info.is_all_greedy
+        all_greedy = sampling_info is None or sampling_info.facts.all_greedy
         self.stash.put(
             rids=rids,
             seq_lens=new_seq_lens_cpu.tolist(),
@@ -559,9 +602,9 @@ def _cutoff_layout(relay: DSparkPPRelayInput) -> Optional[_CutoffLayout]:
 def _simulated_bonus_sampling(worker, sampling_info):
     """As the single-stage step: simulated acceptance draws its bonus at that row."""
     if (
-        worker._simulated_correct_len is not None
+        worker._simulated_num_correct_drafts is not None
         and sampling_info is not None
-        and not sampling_info.is_all_greedy
+        and not sampling_info.facts.all_greedy
     ):
         return sampling_info
     return None

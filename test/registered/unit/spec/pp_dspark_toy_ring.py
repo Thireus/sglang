@@ -251,9 +251,11 @@ class ToyEngram:
     def __init__(self):
         self.committed: Dict[int, List[int]] = {}
 
-    def update_after_verify(self, *, verify_ids_2d, req_pool_indices, commit_lens):
+    # The manager's own keywords (upstream renamed commit_lens to accept_lens):
+    # test_pp_dspark_call_shapes.py holds this stub to the real signature.
+    def update_after_verify(self, *, verify_ids_2d, req_pool_indices, accept_lens):
         for row, slot in enumerate(req_pool_indices.tolist()):
-            n = int(commit_lens[row])
+            n = int(accept_lens[row])
             self.committed.setdefault(slot, []).extend(verify_ids_2d[row, :n].tolist())
 
     def commit_forward(self, ids, req_pool_indices):
@@ -421,6 +423,8 @@ class ToyStage(SchedulerPPMixin):
         # The loops run the state checks through it (upstream #48997); a toy checks nothing.
         self.invariant_checker = SimpleNamespace(run=lambda *a, **k: None)
         self.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        # upstream #53143: the pipeline's linker checks; no linker here
+        self.enable_unified_cache_external_linker = False
         self.pp_group = SimpleNamespace(
             is_first_rank=rank == 0,
             is_last_rank=rank == PP - 1,
@@ -794,7 +798,7 @@ class ToyRing:
             device="cpu",
             _block_pos_offsets=torch.arange(WIDTH, dtype=torch.int64),
             _greedy_draft=False,
-            _simulated_correct_len=None,
+            _simulated_num_correct_drafts=None,  # upstream renamed it (#54404)
             _tp_sync=tp_sync,
             _kv_injector=self.injector,
             _proposer=self.proposer,
