@@ -363,6 +363,7 @@ class TestTraceFile(CustomTestCase):
         in milliseconds: an event 3 ms after the anchor is 3 ms after it on the
         host's clock."""
         now = [1_000_000_000]
+        wait = [20_000]
         card_ms = lambda: now[0] / 1e6 + 5.0
 
         class Event:
@@ -374,7 +375,7 @@ class TestTraceFile(CustomTestCase):
                 self.stamp = card_ms()
 
             def synchronize(self):
-                now[0] += 20_000
+                now[0] += wait[0]
 
             def query(self):
                 return True
@@ -397,6 +398,18 @@ class TestTraceFile(CustomTestCase):
             self.assertFalse(clock.stale(now[0]))
             # An event from before the new anchor keeps its place.
             self.assertAlmostEqual(clock.at(event), 1_003_030_000, delta=2)
+            # A card that passes an anchor late (a long kernel) keeps the one it
+            # has while that one is young, and takes the late one when it is old.
+            width = clock.width_ns
+            wait[0] = 900_000
+            now[0] += 400_000_000
+            clock.refresh()
+            self.assertEqual(clock.width_ns, width)
+            self.assertFalse(clock.stale(now[0]))
+            self.assertAlmostEqual(clock.at(event), 1_003_030_000, delta=2)
+            now[0] += 2_000_000_000
+            clock.refresh()
+            self.assertEqual(clock.width_ns, 900_000)
 
 
 if __name__ == "__main__":

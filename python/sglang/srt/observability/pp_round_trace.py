@@ -39,9 +39,13 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 _FORMAT = 1
-# How long an anchor of the device clock is trusted, and how often the wall clock
-# is written.
+# How often the device clock takes a new anchor, the widest bracket a new anchor
+# may have to replace a younger one, how old an anchor may get (a card reads the
+# time between two events as a float of milliseconds), and how often the wall
+# clock is written.
 _ANCHOR_NS = 250_000_000
+_ANCHOR_WIDTH_NS = 100_000
+_ANCHOR_MAX_NS = 2_000_000_000
 _CLOCK_NS = 1_000_000_000
 _FLUSH_LINES = 512
 
@@ -52,7 +56,9 @@ class DeviceClock:
     An anchor is an event recorded on a stream of its own, which nothing else
     uses, and waited for at once: the card passed it between the two host
     readings around that wait. Any other event is the anchor's time plus the
-    card's own reading of the time between the two.
+    card's own reading of the time between the two. A card in the middle of a
+    long kernel passes the anchor late, and the bracket around the wait says so:
+    such an anchor does not replace one that is still young.
     """
 
     def __init__(self, device_module) -> None:
@@ -60,6 +66,7 @@ class DeviceClock:
         self._stream = device_module.Stream()
         self._anchor = None
         self._anchor_ns = 0
+        self._tried_ns = 0
         self.width_ns = 0
         self.refresh()
 
@@ -74,12 +81,19 @@ class DeviceClock:
         event.record(self._stream)
         event.synchronize()
         after = time.monotonic_ns()
+        self._tried_ns = after
+        if (
+            self._anchor is not None
+            and after - before > _ANCHOR_WIDTH_NS
+            and after - self._anchor_ns < _ANCHOR_MAX_NS
+        ):
+            return
         self._anchor = event
         self._anchor_ns = (before + after) // 2
         self.width_ns = after - before
 
     def stale(self, now_ns: int) -> bool:
-        return now_ns - self._anchor_ns > _ANCHOR_NS
+        return now_ns - self._tried_ns > _ANCHOR_NS
 
     def at(self, event) -> int:
         return self._anchor_ns + int(self._anchor.elapsed_time(event) * 1e6)
