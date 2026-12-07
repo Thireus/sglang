@@ -38,6 +38,8 @@
 // dequantise kernel (dequant/iq1_r4.cuh) and the matmul kernels read. The value arithmetic is
 // ik_llama.cpp 77183881's: ggml/src/iqk/iqk_quantize.cpp dequantize_row_iq1_s_r4 and
 // ggml/src/ggml-cuda/mmq_id_common.cuh load_tiles_iq1_s_r4.
+// IQ1_M_R4 (229) is the second such format and is read the same way, as rows (iqk_quantize.cpp
+// dequantize_row_iq1_m_r4).
 #pragma once
 
 #include "ggml-common.h"
@@ -61,6 +63,7 @@
 #define GGML_TYPE_IQ2_KL_ID 157
 #define GGML_TYPE_IQ1_KT_ID 158
 #define GGML_TYPE_IQ1_S_R4_ID 219
+#define GGML_TYPE_IQ1_M_R4_ID 229
 
 typedef struct {
   uint8_t scales[QK_K / 32];
@@ -263,6 +266,23 @@ static_assert(sizeof(block_iq1_s_r4_x8) == QK_K / 32 * 6, "wrong iq1_s_r4 step s
 #define IQ1_S_R4_ROW_META 2
 #define IQ1_S_R4_ALIGNMENT 2
 
+// IQ1_M_R4 as a row: a half scale, then blocks of 32 values in two runs of 16. qs holds the low
+// index bytes of the two groups of 8 of run 0, then of run 1; qh[run] the 3 high index bits and
+// the shift sign of each of its two groups (bits 0-2 and 3, bits 4-6 and 7); scales a 4-bit scale
+// a run. It shares IQ1_S's codebook and is not IQ1_M regrouped: blocks of 32, one scale a row.
+typedef struct {
+  uint8_t qs[4];
+  uint8_t qh[2];
+  uint8_t scales;
+} block_iq1_m_r4_row;
+static_assert(sizeof(block_iq1_m_r4_row) == 7, "wrong iq1_m_r4 row block size/padding");
+typedef struct {
+  block_iq1_m_r4_row b[QK_K / 32];
+} block_iq1_m_r4_x8;
+static_assert(sizeof(block_iq1_m_r4_x8) == QK_K / 32 * 7, "wrong iq1_m_r4 step size/padding");
+#define IQ1_M_R4_ROW_META 2
+#define IQ1_M_R4_ALIGNMENT 2
+
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};
 
@@ -339,7 +359,7 @@ static __device__ __forceinline__ int2 iqk_q6_0_values(const block_q6_0* bq6, co
       __vsub4(((vl >> 4) & 0x0F0F0F0F) | ((vh << 2) & 0x30303030), 0x20202020));
 }
 
-// IQ1_S_R4: the 8 values of codebook entry `index` in eighths, as int8. A value is g + 1/8 or
+// IQ1_S_R4 and IQ1_M_R4: the 8 values of codebook entry `index` in eighths, as int8. A value is g + 1/8 or
 // g - 1/8 (`minus`) with g in -1, 0, 1, so 8 g + 1 or 8 g - 1, and the eighth goes into the scale
 // (as ik's MMQ tile loader does). iq1s_grid_gpu keeps g + 1 in a nibble: .x the values 0...3 (the
 // low nibbles of its bytes 0...3), .y the values 4...7. One definition for both matmul kernels.

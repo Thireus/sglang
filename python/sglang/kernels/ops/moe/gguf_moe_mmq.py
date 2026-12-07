@@ -40,6 +40,7 @@ GGUF_MOE_MMQ_TYPES = {
     133: (0, 208),  # Q6_0 (eight blocks of 32 values)
     151: (8, 256),  # Q8_KV
     219: (2, 48),  # IQ1_S_R4 (rows as the loader regroups them, eight blocks of 32)
+    229: (2, 56),  # IQ1_M_R4 (the same)
 }
 GGUF_MOE_MMQ_BLOCKS = (16, 32)
 # BLOCK 16 beat 32 on SM120 at every measured shape (RTX 5090, 3 types x 2 projections x 7 loads).

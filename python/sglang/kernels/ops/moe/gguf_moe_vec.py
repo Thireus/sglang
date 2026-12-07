@@ -44,6 +44,7 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     # the row-group formats, as the rows the loader regroups (gguf_ik/rowgroups.py):
     # a half scale a row, then eight 6-byte blocks of 32 values
     219: (2, 48, 2),  # IQ1_S_R4
+    229: (2, 56, 2),  # IQ1_M_R4 (7-byte blocks)
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535

@@ -47,6 +47,7 @@ The scalar types Q6_0 (133) and Q8_KV (151) run the same cases too: a Q6_0 row i
 The row-group format IQ1_S_R4 (219) runs them as well, on the rows the loader regroups (one
 row after the other: a half scale, then 6-byte blocks of 32 values). Its kernels serve the
 GGUF model path only: it has no cold tier case.
+IQ1_M_R4 (229) is the second such format: 7-byte blocks, a 4-bit scale a 16 values.
 """
 
 import math
@@ -105,8 +106,8 @@ TYPES += SCALAR
 # and the row-group format IQ1_S_R4, as the rows the loader regroups. A value is 8 g + 1 or
 # 8 g - 1 eighths (g in -1, 0, 1) times a block scale of at most 15: the exact case's row scale
 # is 8 units, so that every value is a whole number of them. No cold tier of this type.
-GGUF_ONLY = (219,)
-EXACT_EIGHTHS = (219,)
+GGUF_ONLY = (219, 229)  # IQ1_S_R4, IQ1_M_R4
+EXACT_EIGHTHS = (219, 229)
 TYPES += GGUF_ONLY
 TOKENS = (1, 6, 18, 54, 2048)
 # (K, N): one block and one row, one block and a height off the 128-row MMQ tile,

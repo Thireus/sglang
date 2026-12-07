@@ -244,9 +244,9 @@ _SCALAR_NATIVE_IDS = frozenset({133, 151})
 HOTCOLD_COLD_IDS |= _SCALAR_NATIVE_IDS
 GGUF_NATIVE_IDS |= _SCALAR_NATIVE_IDS
 # Types with such kernels in the GGUF model path only (a dense layer, an all-GGUF MoE
-# layer), not in a hot/cold cold tier. IQ1_S_R4: its kernels read the rows the loader
-# regroups, and a cold tier stores rows as the quantiser writes them (groups of four).
-GGUF_ONLY_NATIVE_IDS = frozenset({219})
+# layer), not in a hot/cold cold tier. IQ1_S_R4 and IQ1_M_R4: their kernels read the rows
+# the loader regroups, and a cold tier stores rows as the quantiser writes them (groups).
+GGUF_ONLY_NATIVE_IDS = frozenset({219, 229})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}

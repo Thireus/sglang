@@ -34,6 +34,8 @@
 // interleaved rows of a group in one warp and adds the shift through the sum of the activations;
 // here a warp does one row, as for every other type, and the shift is in the int8 values, as in
 // ik's MMQ tile loader: the integer sum is the one of the dequantised values, in eighths.
+// IQ1_M_R4 (229) is done the same way (ik: mmvq-instance-iq1_m_r4.cu), with its 4-bit scale a 16
+// values multiplied into the integer sum.
 #pragma once
 
 #include "iqk_types.cuh"
@@ -634,6 +636,28 @@ static __device__ __forceinline__ void vec_dot_iq1_s_r4_q8_1(
   *result += iqk_iq1_s_r4_scale(d, qh) * __low2float(bq8_1[ib32].ds) * sumi;
 }
 
+// IQ1_M_R4: a thread takes one block of 32 values of the row: two runs of 16, each two codebook
+// entries of 8 values with their own shift sign and one 4-bit scale.
+static __device__ __forceinline__ void vec_dot_iq1_m_r4_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  const float d = __half2float(*(const half*)vbq);
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const block_iq1_m_r4_row* bq1 = ((const block_iq1_m_r4_x8*)((const char*)vbq + IQ1_M_R4_ROW_META) + kbx)->b + ib32;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  int sumi[2] = {0, 0};
+  for (int r = 0; r < 2; ++r) {
+    const int qh = bq1->qh[r];
+    const int2 v1 = iqk_iq1_r4_values(bq1->qs[2 * r + 0] | ((qh & 0x07) << 8), qh & 0x08);
+    const int2 v2 = iqk_iq1_r4_values(bq1->qs[2 * r + 1] | ((qh & 0x70) << 4), qh & 0x80);
+    sumi[r] = __dp4a(v1.x, q8[4 * r + 0], __dp4a(v1.y, q8[4 * r + 1], 0));
+    sumi[r] = __dp4a(v2.x, q8[4 * r + 2], __dp4a(v2.y, q8[4 * r + 3], sumi[r]));
+  }
+  const int ls = (bq1->scales & 0xf) * sumi[0] + (bq1->scales >> 4) * sumi[1];
+  *result += 0.125f * d * __low2float(bq8_1[ib32].ds) * ls;
+}
+
 template <typename scalar_t, typename block_q_t, int row_meta, int vdr, vec_dot_iqk_cuda_t vec_dot>
 static __global__ void moe_vec_iqk(
     const void* __restrict__ vx,
@@ -719,5 +743,6 @@ SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq3_kt_q8_1_cuda, block_iq3_kt, IQK_KT_ROW_M
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q6_0_q8_1_cuda, block_q6_0_x8, Q6_0_ROW_META, vec_dot_q6_0_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q8_kv_q8_1_cuda, block_q8_kv, Q8_KV_ROW_META, vec_dot_q8_kv_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_s_r4_q8_1_cuda, block_iq1_s_r4_x8, IQ1_S_R4_ROW_META, vec_dot_iq1_s_r4_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_m_r4_q8_1_cuda, block_iq1_m_r4_x8, IQ1_M_R4_ROW_META, vec_dot_iq1_m_r4_q8_1)
 
 #undef SGLANG_MOE_VEC_IQK_LAUNCHER

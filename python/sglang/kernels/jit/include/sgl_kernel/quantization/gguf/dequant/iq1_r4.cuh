@@ -72,6 +72,8 @@ struct Format<229> {
   }
 };
 
+static_assert(Format<229>::kBlockBytes == sizeof(block_iq1_m_r4_row) && Format<229>::kRowMeta == IQ1_M_R4_ROW_META);
+
 }  // namespace dequant
 }  // namespace gguf
 }  // namespace sglang

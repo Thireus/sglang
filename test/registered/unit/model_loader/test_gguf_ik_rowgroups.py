@@ -197,7 +197,7 @@ class TestNativeSwitch(CustomTestCase):
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
             | {"Q6_0", "Q8_KV"}
-            | {"IQ1_S_R4"},
+            | {"IQ1_S_R4", "IQ1_M_R4"},
         )
 
     def test_cold_table_matches(self):
@@ -259,6 +259,8 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {133, 151})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq1_s_r4"):
             self.assertEqual(T.native_served_ids(), {219})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ1_S_R4, iq1_m_r4"):
+            self.assertEqual(T.native_served_ids(), {219, 229})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ1_BN"):
             with self.assertRaisesRegex(
                 T.GGMLTypeError, "'IQ1_BN' is not a type with matmul kernels"
@@ -279,6 +281,17 @@ def kernel_form(name: str, row: np.ndarray, k: int):
         values = 8 * grid[idx] + np.where(qh & 0x8000, -1, 1)[:, None, None]
         scales = F32(0.125) * d * (2 * ((qh >> 12) & 7) + 1).astype(F32)
         return values.reshape(k), np.repeat(scales.astype(F32), 32)
+    if name == "IQ1_M_R4":
+        d = f16(row[0:2])
+        blk = row[2:].reshape(k // 32, 7).astype(np.int64)
+        qs = blk[:, 0:4].reshape(-1, 2, 2)  # [block, run of 16, group of 8]
+        qh = blk[:, 4:6]  # [block, run]
+        high = np.stack([(qh & 0x07) << 8, (qh & 0x70) << 4], -1)
+        minus = np.stack([qh & 0x08, qh & 0x80], -1) != 0
+        values = 8 * grid[qs | high] + np.where(minus, -1, 1)[..., None]
+        nibble = np.stack([blk[:, 6] & 15, blk[:, 6] >> 4], -1)  # [block, run]
+        scales = F32(0.125) * d * nibble.astype(F32)
+        return values.reshape(k), np.repeat(scales.astype(F32).reshape(-1), 16)
     raise KeyError(name)
 
 
@@ -288,7 +301,7 @@ class TestKernelForm(CustomTestCase):
     value of every weight bit for bit, and ik_llama.cpp's own when IK_LIBGGML names its
     library."""
 
-    NAMES = ("IQ1_S_R4",)
+    NAMES = ("IQ1_S_R4", "IQ1_M_R4")
 
     def test_scale_times_int8_is_the_dequantised_value(self):
         rng = np.random.default_rng(3)
