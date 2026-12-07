@@ -15,10 +15,15 @@ register_cpu_ci(
     est_time=0, suite="base-a-test-cpu", disabled="PP DSpark accept-first test helpers"
 )
 
-OFF_ATTRIBUTES = {"_pp_dspark_accept_first": False, "_pp_dspark_chain_due": None}
+OFF_ATTRIBUTES = {
+    "_pp_dspark_accept_first": False,
+    "_pp_dspark_accept_first_slots": 0,
+    "_pp_dspark_chain_due": None,
+}
 OFF_NAMES = {"on_accept": None}
 NEW_FIELDS = {
     "_pp_dspark_accept_first",
+    "_pp_dspark_accept_first_slots",
     "_pp_dspark_chain_due",
     "on_accept",
     "accept_keys",

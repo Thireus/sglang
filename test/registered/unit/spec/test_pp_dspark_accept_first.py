@@ -88,11 +88,21 @@ class FirstStageLog:
 
 
 class _AcceptCase(_SplitCase):
-    def _run(self, requests, *, accept_first, split=True, launch_first=True, **kwargs):
+    def _run(
+        self,
+        requests,
+        *,
+        accept_first,
+        split=True,
+        launch_first=True,
+        max_slots=0,
+        **kwargs,
+    ):
         with (
             envs.SGLANG_PP_DSPARK_SPLIT_ROUND.override(split),
             envs.SGLANG_PP_DSPARK_LAUNCH_FIRST.override(launch_first),
             envs.SGLANG_PP_DSPARK_ACCEPT_FIRST.override(accept_first),
+            envs.SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS.override(max_slots),
         ):
             ring = ToyRing(requests, **kwargs)
             card = ToyCard(ring, "mixed") if split else None
@@ -145,8 +155,9 @@ class _AcceptCase(_SplitCase):
             self.assertEqual(events[i - 2 : i], ["result", "schedule"], label)
             self.assertIn("output", events[i - 4 : i - 2], label)
             # The next thing the stage takes or runs is that round's launch, or
-            # nothing of it when its requests are gone.
-            self.assertIn(events[i + 1], ("launch", "output", "schedule"), label)
+            # nothing of it when its requests are gone (or the ring has stopped).
+            if i + 1 < len(events):
+                self.assertIn(events[i + 1], ("launch", "output", "schedule"), label)
         return len(chains)
 
 
@@ -222,6 +233,33 @@ class TestAcceptFirstChangesNoOutput(_AcceptCase):
                 self._assert_plain_greedy(on, requests, aborted={"r1"})
                 self._assert_same_run(off, on, f"abort at {abort_at}")
                 self._assert_first_stage_order(log, abort_at)
+
+    def test_only_while_few_micro_batches_are_in_flight(self):
+        """SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS: with more slots in flight than
+        the limit a round keeps its one message, and a round of either kind gives
+        the same run."""
+        alone = _requests(1, max_new=60)
+        off, _, _ = self._run(alone, accept_first=False, accuracy=1.0)
+        on, _, log = self._run(alone, accept_first=True, max_slots=1, accuracy=1.0)
+        self._assert_same_run(off, on, "one stream, limit 1")
+        # One stream holds one slot: every round of it sends its accept first.
+        self.assertTrue(all(self.accepts_before_draft))
+        self.assertGreater(self._assert_first_stage_order(log, "alone"), 8)
+        many = _requests(6, arrival_gap=2, max_new=40)
+        off, _, _ = self._run(many, accept_first=False, accuracy=0.8, seed=2)
+        counts = {}
+        for limit in (0, 1, 2):
+            on, _, log = self._run(
+                many, accept_first=True, max_slots=limit, accuracy=0.8, seed=2
+            )
+            self._assert_plain_greedy(on, many)
+            self._assert_same_run(off, on, f"six requests, limit {limit}")
+            counts[limit] = self._assert_first_stage_order(log, limit)
+        # Three slots in flight for most of the run: the lower the limit, the
+        # fewer rounds send in two messages.
+        self.assertGreater(counts[0], counts[2])
+        self.assertGreaterEqual(counts[2], counts[1])
+        self.assertGreater(counts[0], 20)
 
     def test_the_trace_names_the_two_messages(self):
         """SGLANG_PP_ROUND_TRACE: the accept's send on the last stage and the

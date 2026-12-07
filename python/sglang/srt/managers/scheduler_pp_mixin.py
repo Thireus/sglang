@@ -214,6 +214,7 @@ class SchedulerPPMixin:
     # SGLANG_PP_DSPARK_ACCEPT_FIRST, and on the first stage the round whose accept
     # came ahead of its chain: (batch, the forward's rids, the output); per instance.
     _pp_dspark_accept_first: bool = False
+    _pp_dspark_accept_first_slots: int = 0
     _pp_dspark_chain_due: Optional[Tuple[ScheduleBatch, List[str], PPProxyTensors]] = (
         None
     )
@@ -885,6 +886,9 @@ class SchedulerPPMixin:
             self._pp_dspark_relay and envs.SGLANG_PP_DSPARK_ACCEPT_FIRST.get()
         )
         self._pp_dspark_chain_due = None
+        self._pp_dspark_accept_first_slots = (
+            envs.SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS.get()
+        )
         if self._pp_dspark_accept_first and self.pp_group.is_last_rank:
             logger.info(
                 "DSpark on the pipeline, last stage: a round in two halves sends "
@@ -2454,6 +2458,11 @@ class SchedulerPPMixin:
             or target.forward_mode.is_prebuilt()
             or _pp_can_skip_output_comm(target)
         ):
+            return
+        slots = self._pp_dspark_accept_first_slots
+        if slots > 0 and sum(mb is not None for mb in self.mbs) > slots:
+            # More micro-batches are in flight than the limit: the first stage
+            # is not waiting for this round alone.
             return
         tensor_dict = self._pp_prepare_tensor_dict(result, pending.batch)
         pending.accept_keys = tuple(tensor_dict)

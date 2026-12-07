@@ -1987,6 +1987,11 @@ class Envs:
     # leaves in two messages. Only rounds in two halves do it
     # (SGLANG_PP_DSPARK_SPLIT_ROUND).
     SGLANG_PP_DSPARK_ACCEPT_FIRST = EnvBool(False)
+    # With SGLANG_PP_DSPARK_ACCEPT_FIRST: a round sends its accept first only
+    # while at most this many micro-batch slots of the last stage hold a batch
+    # (1: a single stream, where the first stage waits for that round); with
+    # more in flight the round keeps its one message. 0: no limit.
+    SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS = EnvInt(0)
     # Measurement only: a path prefix. Each pipeline stage writes
     # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
     # host time between the loop's named points and, on a card, the start and
