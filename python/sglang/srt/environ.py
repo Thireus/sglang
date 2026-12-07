@@ -1979,6 +1979,14 @@ class Envs:
     # the same order, so no output changes. Needs an odd --pp-size,
     # --pp-async-batch-depth 0 and no unified memory.
     SGLANG_PP_DSPARK_SPLIT_ROUND = EnvBool(False)
+    # The last stage sends a verify round's accept to the first stage before it
+    # drafts, and the chain alone behind the draft. The first stage processes the
+    # result, takes its intake and schedules while the draft is on the last card,
+    # then takes the chain before the launch that verifies it. Every stage keeps
+    # its values, its forwards and what it sends on; only the last stage's output
+    # leaves in two messages. Only rounds in two halves do it
+    # (SGLANG_PP_DSPARK_SPLIT_ROUND).
+    SGLANG_PP_DSPARK_ACCEPT_FIRST = EnvBool(False)
     # Measurement only: a path prefix. Each pipeline stage writes
     # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
     # host time between the loop's named points and, on a card, the start and

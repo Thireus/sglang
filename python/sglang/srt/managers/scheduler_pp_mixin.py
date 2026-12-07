@@ -60,6 +60,9 @@ logger = logging.getLogger(__name__)
 
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _VERDICT_TAG = 1
+# SGLANG_PP_DSPARK_ACCEPT_FIRST: in an output message that left before its round's
+# draft, whether the chain follows in a message of its own.
+_PP_DSPARK_CHAIN_FOLLOWS = "spec_chain_follows"
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
@@ -208,6 +211,12 @@ class SchedulerPPMixin:
     _pp_dspark_split_round: bool = False
     _pp_dspark_pending_round: Optional[PendingLastStageRound] = None
     _pp_layout_launch_seq: int = 0
+    # SGLANG_PP_DSPARK_ACCEPT_FIRST, and on the first stage the round whose accept
+    # came ahead of its chain: (batch, the forward's rids, the output); per instance.
+    _pp_dspark_accept_first: bool = False
+    _pp_dspark_chain_due: Optional[Tuple[ScheduleBatch, List[str], PPProxyTensors]] = (
+        None
+    )
     # SGLANG_PP_ROUND_TRACE: this stage's trace of its loop; None when off.
     _pp_round_trace: Optional[PPRoundTrace] = None
     # Side stream of `_pp_result_done_event`; made on first use.
@@ -292,6 +301,12 @@ class SchedulerPPMixin:
                 self.cur_batch_for_debug = cur_batch
                 if trace is not None:
                     trace.mark("schedule")
+                if self._pp_dspark_chain_due is not None:
+                    # The chain behind the accept this stage has processed, before
+                    # the launch that verifies it.
+                    self._pp_dspark_recv_chain()
+                    if trace is not None:
+                        trace.mark("recv_chain")
                 if self._pp_dspark_pending_round is not None:
                     # The round launched one iteration ago: its second half and
                     # its output, before this iteration's proxy and launch.
@@ -865,6 +880,16 @@ class SchedulerPPMixin:
             logger.info(
                 "DSpark on the pipeline, last stage: verify rounds run in two "
                 "halves around the wait for the card."
+            )
+        self._pp_dspark_accept_first = (
+            self._pp_dspark_relay and envs.SGLANG_PP_DSPARK_ACCEPT_FIRST.get()
+        )
+        self._pp_dspark_chain_due = None
+        if self._pp_dspark_accept_first and self.pp_group.is_last_rank:
+            logger.info(
+                "DSpark on the pipeline, last stage: a round in two halves sends "
+                "its accept before its draft%s.",
+                "" if self._pp_dspark_split_round else " (no round is: unused)",
             )
         self._pp_round_trace = None
         if envs.SGLANG_PP_ROUND_TRACE.get():
@@ -1529,7 +1554,13 @@ class SchedulerPPMixin:
             if self._pp_dspark_relay:
                 from sglang.srt.managers.scheduler_pp_dspark import adopt_relayed_chain
 
-                adopt_relayed_chain(self, batch, fwd_rids, pp_outputs)
+                if self._pp_dspark_accept_first and pp_outputs.tensors.pop(
+                    _PP_DSPARK_CHAIN_FOLLOWS, False
+                ):
+                    # The chain comes in a message of its own, before the launch.
+                    self._pp_dspark_chain_due = (batch, fwd_rids, pp_outputs)
+                else:
+                    adopt_relayed_chain(self, batch, fwd_rids, pp_outputs)
             else:
                 self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
             output_result = GenerationBatchResult(
@@ -2325,6 +2356,10 @@ class SchedulerPPMixin:
             return
         self._pp_dspark_pending_round = None
         mb_id, cur_batch = pending.mb_id, pending.batch
+        if self._pp_dspark_accept_first:
+            pending.on_accept = lambda result, chain_follows: (
+                self._pp_dspark_send_accept(pending, result, chain_follows)
+            )
         trace = self._pp_round_trace
         if trace is not None:
             # What the loop did since its last point is not the round's.
@@ -2364,6 +2399,13 @@ class SchedulerPPMixin:
                     forward_done=event,
                 )
                 tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
+                if self._pp_dspark_accept_first and pending.accept_keys:
+                    # The accept left before the draft: the chain is what is left.
+                    tensor_dict = {
+                        key: value
+                        for key, value in tensor_dict.items()
+                        if key not in pending.accept_keys
+                    }
                 ready_event = event
                 if pp_output_rows_to_host(tensor_dict):
                     # The send waits for these copies, which follow the forward.
@@ -2377,11 +2419,98 @@ class SchedulerPPMixin:
         self._pp_commit_comm_work(work=self.send_output_work)
         if trace is not None:
             trace.mark("finish_post")
-        self.send_output_work = self._pp_send_output_to_next_stage(
-            mb_id, self.mbs, self.last_rank_comm_queue, self.pp_outputs
-        )
+        if self._pp_dspark_accept_first and pending.accept_keys:
+            self.send_output_work = self._pp_dspark_send_chain()
+        else:
+            self.send_output_work = self._pp_send_output_to_next_stage(
+                mb_id, self.mbs, self.last_rank_comm_queue, self.pp_outputs
+            )
         if trace is not None:
             trace.mark("send_out")
+
+    # ---- SGLANG_PP_DSPARK_ACCEPT_FIRST: the output of a round in two halves in
+    # two messages. The accept goes to the first stage when the last stage has
+    # read it, the chain behind the draft; the first stage puts the two together
+    # before its launch and sends the whole on, so the other stages see one output.
+
+    def _pp_dspark_send_accept(
+        self: Scheduler,
+        pending: PendingLastStageRound,
+        result: GenerationBatchResult,
+        chain_follows: bool,
+    ) -> None:
+        """The round's output without its chain, before the draft is launched. An
+        output that carries more than the accept keeps the one message behind the
+        draft."""
+        logits_output = result.logits_output
+        if logits_output is not None and (
+            logits_output.sampling_mask_output is not None
+            or logits_output.auxiliary_device_output is not None
+        ):
+            return
+        target = self.mbs[pending.mb_id]
+        if (
+            target is None
+            or target.forward_mode.is_prebuilt()
+            or _pp_can_skip_output_comm(target)
+        ):
+            return
+        tensor_dict = self._pp_prepare_tensor_dict(result, pending.batch)
+        pending.accept_keys = tuple(tensor_dict)
+        tensor_dict[_PP_DSPARK_CHAIN_FOLLOWS] = chain_follows
+        # The values are the verify's, which the host has waited for; the event
+        # orders the send behind what built this message on the forward stream.
+        ready_event = self.device_module.Event()
+        ready_event.record(self.device_module.current_stream())
+        self._pp_commit_comm_work(work=self.send_output_work)
+        with torch.profiler.record_function("send_res_dict_to_next_stage"):
+            self.send_output_work = self._pp_send_dict_to_next_stage(
+                tensor_dict,
+                async_send=True,
+                msg_type="output",
+                ready_event=ready_event,
+            )
+        trace = self._pp_round_trace
+        if trace is not None:
+            trace.mark("accept_send")
+
+    def _pp_dspark_send_chain(self: Scheduler) -> List[P2PWork]:
+        """The rest of that output behind the draft: the chain, if the round
+        drafted."""
+        ready_event, rest = self.last_rank_comm_queue.popleft()
+        if not rest.tensors:
+            return []
+        with torch.profiler.record_function("send_res_dict_to_next_stage"):
+            return self._pp_send_dict_to_next_stage(
+                rest.tensors,
+                async_send=True,
+                msg_type="chain",
+                ready_event=ready_event,
+            )
+
+    def _pp_dspark_recv_chain(self: Scheduler) -> None:
+        """First stage: the chain of the round whose accept came ahead of it, into
+        that round's output, which the next stage gets whole, and into the batch,
+        as the one message would have brought it."""
+        from sglang.srt.managers.scheduler_pp_dspark import adopt_relayed_chain
+
+        batch, fwd_rids, pp_outputs = self._pp_dspark_chain_due
+        self._pp_dspark_chain_due = None
+        with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
+            tensor_dict, recv_event = self._pp_recv_typed_dict(
+                expected_kind="chain", all_gather_group=self.attn_tp_group
+            )
+        tensor_dict.pop("__msg_type__", None)
+        with self.copy_stream_ctx:
+            self.copy_stream.wait_stream(self.schedule_stream)
+            if recv_event is not None:
+                self.copy_stream.wait_event(recv_event)
+            pp_outputs.tensors.update(tensor_dict)
+            adopt_relayed_chain(self, batch, fwd_rids, pp_outputs)
+            adopted = self.device_module.Event()
+            adopted.record(self.device_module.current_stream())
+        # The launch reads the rows on its own stream.
+        adopted.synchronize()
 
     def _pp_dspark_recv_outputs(
         self: Scheduler, next_first_rank_mb_id: int, next_mb_id: int

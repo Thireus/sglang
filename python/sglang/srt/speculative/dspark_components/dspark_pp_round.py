@@ -275,7 +275,7 @@ class DSparkPPLastStage:
         )
 
     def finish_round(
-        self, batch: ScheduleBatch, pending: PendingRound
+        self, batch: ScheduleBatch, pending: PendingRound, on_accept=None
     ) -> Tuple[GenerationBatchResult, torch.Tensor]:
         """``forward_round`` from its first host read, on what ``begin_round`` left:
         the same statements in the same order. Also returns the new lengths on the
@@ -302,8 +302,15 @@ class DSparkPPLastStage:
                 decoding_requests=pending.decoding_requests,
                 return_logprob=pending.return_logprob,
             ):
+                # SGLANG_PP_DSPARK_ACCEPT_FIRST: ``on_accept`` gets the round's
+                # result without its chain, and whether one follows, before the
+                # draft is launched.
+                if on_accept is not None:
+                    on_accept(self._accept_result(outcome), True)
                 chain = self._tail_draft(batch, outcome, rids, pending.sampling_info)
             else:
+                if on_accept is not None:
+                    on_accept(self._accept_result(outcome), False)
                 # This request's chain will not be verified; nor will its logits be read.
                 for rid in rids:
                     self.stash.drop(rid)
@@ -328,6 +335,22 @@ class DSparkPPLastStage:
         for rid in held or ():
             self.note_request_finished(rid)
         return result, new_seq_lens_cpu
+
+    def _accept_result(self, outcome: _RoundOutcome) -> GenerationBatchResult:
+        """``finish_round``'s result before the draft: all of it but the chain."""
+        return GenerationBatchResult(
+            logits_output=outcome.logits_output,
+            next_token_ids=outcome.next_token_ids,
+            accept_lens=outcome.commit_lens,
+            can_run_cuda_graph=outcome.can_run_graph,
+            next_draft_input=make_next_draft_input(
+                bonus_tokens=outcome.bonus,
+                new_seq_lens=outcome.new_seq_lens,
+            ),
+            speculative_num_draft_tokens=self.width,
+            speculative_output_stride=outcome.stride,
+            new_seq_lens=outcome.new_seq_lens,
+        )
 
     # ---- this round ------------------------------------------------------------
 

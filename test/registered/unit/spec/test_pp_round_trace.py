@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from pp_dspark_accept_first_fold import fold_accept_first_off
 from pp_dspark_toy_ring import PP, ToyRing, plain_output
 from pp_round_trace_fold import fold_trace_off
 from test_pp_dspark_split_round import ToyCard, _facts, _requests, _with_stops
@@ -179,7 +180,9 @@ class TestUnsetIsTheBaseProgram(CustomTestCase):
                 base = ast.parse((base_root / rel).read_text())
                 patched = ast.parse((here / rel).read_text())
                 self.assertNotEqual(ast.dump(base), ast.dump(patched))
-                self.assertEqual(ast.dump(base), ast.dump(fold_trace_off(patched)))
+                # SGLANG_PP_DSPARK_ACCEPT_FIRST came after the trace: off first.
+                patched = fold_trace_off(fold_accept_first_off(patched))
+                self.assertEqual(ast.dump(base), ast.dump(patched))
 
 
 class TestTraceTilesTheRound(_TraceCase):

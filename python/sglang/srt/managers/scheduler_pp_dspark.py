@@ -200,6 +200,10 @@ class PendingLastStageRound:
     mb_id: int = 0
     launch: Any = None
     launched: Any = None
+    # SGLANG_PP_DSPARK_ACCEPT_FIRST: what sends the accept before the draft, and
+    # the output keys it sent.
+    on_accept: Any = None
+    accept_keys: tuple = ()
 
 
 def pp_dspark_round_splits(batch: ScheduleBatch) -> bool:
@@ -261,7 +265,7 @@ def finish_last_stage_round(
     batch.__dict__.update(pending.batch_state)
     try:
         result, new_seq_lens_cpu = self.model_worker.pp_last_stage.finish_round(
-            batch, pending.round
+            batch, pending.round, on_accept=pending.on_accept
         )
     finally:
         batch.__dict__.update(scheduler_state)
