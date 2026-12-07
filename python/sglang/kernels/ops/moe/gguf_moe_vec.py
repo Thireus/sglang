@@ -46,6 +46,9 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     219: (2, 48, 2),  # IQ1_S_R4
     229: (2, 56, 2),  # IQ1_M_R4 (7-byte blocks)
     399: (0, 258, 2),  # Q8_K_R8 (no row header: a half scale and 256 int8 a block)
+    # the ternary types: four blocks of 64 values behind the row scale (a half, a float)
+    134: (2, 52, 2),  # IQ1_BN
+    135: (4, 64, 4),  # IQ2_BN
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535

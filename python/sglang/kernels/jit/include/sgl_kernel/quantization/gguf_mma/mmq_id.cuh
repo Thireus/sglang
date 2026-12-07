@@ -30,6 +30,8 @@
 //     scale a 16 values, m16n8k16), with IQ1_S_R4's values.
 //   Q8_K_R8 (399) has no CUDA kernel in ik: its loader copies a block's int8 values into the Q8_0
 //     tile with the block's half scale, as Q8_KV's does with the row's float.
+//   IQ2_BN (135) and IQ1_BN (134) have no MMQ loader in ik: their loaders write the codes minus 1
+//     into the Q8_0 tile with the row's scale.
 // Only the NVIDIA int8-MMA branches are kept (sm_80+, built for SM120 here).
 //
 // Changes from ik:
@@ -951,6 +953,71 @@ static __device__ __forceinline__ void load_tiles_q8_k_r8(
   }
 }
 
+// IQ2_BN: a thread takes a run of 32 values (two quarters of a block of 64); the row's float
+// scale for each of the 8 runs.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq2_bn(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x / 4;
+  const int q = 2 * (kqsx % 2);
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+    int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const float* dptr = (const float*)(x + (int64_t)i * stride);
+    const block_iq2_bn* bxi = ((const block_iq2_bn_x4*)(dptr + 1) + kbx0)->b + kqsx / 2;
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + j + 0] = iqk_iq2_bn_values(bxi, q + 0, j);
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + j + 4] = iqk_iq2_bn_values(bxi, q + 1, j);
+    }
+    x_df[i * kTileXK_Q8_0 + kqsx] = dptr[0];
+  }
+}
+
+// IQ1_BN: a thread takes a run of 32 values (two runs of 16 of a block of 64); the row's half
+// scale for each of the 8 runs.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq1_bn(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x / 4;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+    int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const char* row = x + (int64_t)i * stride;
+    const block_iq1_bn* bxi = ((const block_iq1_bn_x4*)(row + IQ1_BN_ROW_META) + kbx0)->b + kqsx / 2;
+
+#pragma unroll
+    for (int l = 0; l < 2; ++l) {
+      int val[4];
+      iqk_iq1_bn_values(bxi, 2 * (kqsx % 2) + l, val);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        x_qs[i * kTileXK_Q8_0 + 8 * kqsx + 4 * l + j] = val[j];
+      }
+    }
+    x_df[i * kTileXK_Q8_0 + kqsx] = __half2float(*(const half*)row);
+  }
+}
+
 template <int mmq_y, bool need_check>
 static __device__ __forceinline__ void load_tiles_iq2_s(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -1355,7 +1422,8 @@ SGLANG_MMQ_TRAITS_SCALAR(GGML_TYPE_Q8_KV_ID, block_q8_kv, Q8_KV_ROW_META, Q8_KV_
 
 #undef SGLANG_MMQ_TRAITS_SCALAR
 
-// The types read as rows of another layout (the row-group formats as the loader regroups them):
+// The types read as rows of another layout (the row-group formats as the loader regroups them,
+// the ternary types):
 // the tile and its product are named.
 #define SGLANG_MMQ_TRAITS_ROWS(type_id, block, meta, alignment, tile, loader, product)                  \
   template <>                                                                                           \
@@ -1397,6 +1465,22 @@ SGLANG_MMQ_TRAITS_ROWS(
     Q8_K_R8_ALIGNMENT,
     kTileXK_Q8_0,
     load_tiles_q8_k_r8,
+    vec_dot_q8_0_q8_1_mma);
+SGLANG_MMQ_TRAITS_ROWS(
+    GGML_TYPE_IQ2_BN_ID,
+    block_iq2_bn_x4,
+    IQ2_BN_ROW_META,
+    IQ2_BN_ALIGNMENT,
+    kTileXK_Q8_0,
+    load_tiles_iq2_bn,
+    vec_dot_q8_0_q8_1_mma);
+SGLANG_MMQ_TRAITS_ROWS(
+    GGML_TYPE_IQ1_BN_ID,
+    block_iq1_bn_x4,
+    IQ1_BN_ROW_META,
+    IQ1_BN_ALIGNMENT,
+    kTileXK_Q8_0,
+    load_tiles_iq1_bn,
     vec_dot_q8_0_q8_1_mma);
 
 #undef SGLANG_MMQ_TRAITS_ROWS

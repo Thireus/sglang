@@ -246,8 +246,9 @@ GGUF_NATIVE_IDS |= _SCALAR_NATIVE_IDS
 # Types with such kernels in the GGUF model path only (a dense layer, an all-GGUF MoE
 # layer), not in a hot/cold cold tier. The row-group formats IQ1_S_R4, IQ1_M_R4 and
 # Q8_K_R8: their kernels read the rows the loader regroups, and a cold tier stores rows
-# as the quantiser writes them (groups).
-GGUF_ONLY_NATIVE_IDS = frozenset({219, 229, 399})
+# as the quantiser writes them (groups). The ternary types IQ1_BN and IQ2_BN: a model
+# trained ternary is served whole, no cold tier is made of them.
+GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}

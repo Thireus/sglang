@@ -197,7 +197,8 @@ class TestNativeSwitch(CustomTestCase):
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
             | {"Q6_0", "Q8_KV"}
-            | {"IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8"},
+            | {"IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8"}
+            | {"IQ1_BN", "IQ2_BN"},
         )
 
     def test_cold_table_matches(self):
@@ -263,9 +264,11 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {219, 229})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("q8_k_r8"):
             self.assertEqual(T.native_served_ids(), {399})
-        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ1_BN"):
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq2_bn, IQ1_BN"):
+            self.assertEqual(T.native_served_ids(), {135, 134})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,Q4_K"):
             with self.assertRaisesRegex(
-                T.GGMLTypeError, "'IQ1_BN' is not a type with matmul kernels"
+                T.GGMLTypeError, "'Q4_K' is not a type with matmul kernels"
             ):
                 T.native_served_ids()
 
@@ -298,6 +301,22 @@ def kernel_form(name: str, row: np.ndarray, k: int):
         blk = row.reshape(k // 256, 258)
         values = np.ascontiguousarray(blk[:, 2:]).view(np.int8).astype(np.int64)
         return values.reshape(k), np.repeat(f16(blk[:, 0:2]), 256)
+    if name == "IQ2_BN":
+        d = np.ascontiguousarray(row[0:4]).view("<f4")[0]
+        blk = row[4:].reshape(k // 64, 16).astype(np.int64)
+        # the four bit pairs of byte j are the values j, j + 16, j + 32 and j + 48
+        values = np.stack([((blk >> (2 * q)) & 3) - 1 for q in range(4)], 1)
+        return values.reshape(k), np.full(k, d, F32)
+    if name == "IQ1_BN":
+        d = f16(row[0:2])
+        blk = row[2:].reshape(k // 64, 13).astype(np.int64)
+        mult = np.array([81, 27, 9, 3, 1])
+        t = (blk[:, :12, None] * mult) & 0xFF  # five digits a byte
+        runs = (((t + (t >> 1)) >> 7) - 1).reshape(-1, 4, 15)
+        e = (blk[:, 12:13] * mult[:4]) & 0xFF  # the 16th value of each run
+        last = ((e + (e >> 1)) >> 7) - 1
+        values = np.concatenate([runs, last[..., None]], -1)
+        return values.reshape(k), np.full(k, d, F32)
     raise KeyError(name)
 
 
@@ -307,7 +326,7 @@ class TestKernelForm(CustomTestCase):
     value of every weight bit for bit, and ik_llama.cpp's own when IK_LIBGGML names its
     library."""
 
-    NAMES = ("IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8")
+    NAMES = ("IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8", "IQ2_BN", "IQ1_BN")
 
     def test_scale_times_int8_is_the_dequantised_value(self):
         rng = np.random.default_rng(3)
@@ -319,9 +338,14 @@ class TestKernelForm(CustomTestCase):
                 stored = ref.random_rows(tid, 16, k, rng)
                 want = ref.dequantize(tid, stored, k)
                 if lib is not None:
+                    # ik's functions return the ternary types' codes without the row scale
+                    bn = name in ("IQ1_BN", "IQ2_BN")
+                    ours = (
+                        ref.dequantize(tid, stored, k, bn_unscaled=True) if bn else want
+                    )
                     theirs = lib.dequant(tid, stored, k)
                     self.assertTrue(
-                        np.array_equal(theirs.view(np.uint32), want.view(np.uint32)),
+                        np.array_equal(theirs.view(np.uint32), ours.view(np.uint32)),
                         f"{name} K={k} against libggml",
                     )
                 rows = split_row_groups(t, stored) if name in T.ROW_GROUPS else stored

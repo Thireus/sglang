@@ -49,6 +49,8 @@ row after the other: a half scale, then 6-byte blocks of 32 values). Its kernels
 GGUF model path only: it has no cold tier case.
 IQ1_M_R4 (229) is the second such format: 7-byte blocks, a 4-bit scale a 16 values.
 Q8_K_R8 (399) the third: blocks of 256 values, a half scale and an int8 a value.
+The ternary types IQ2_BN (135) and IQ1_BN (134), a row scale times -1, 0 or 1 in blocks of 64
+values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too.
 """
 
 import math
@@ -108,6 +110,11 @@ TYPES += SCALAR
 # 8 g - 1 eighths (g in -1, 0, 1) times a block scale of at most 15: the exact case's row scale
 # is 8 units, so that every value is a whole number of them. No cold tier of this type.
 GGUF_ONLY = (219, 229, 399)  # IQ1_S_R4, IQ1_M_R4, Q8_K_R8
+# and the ternary types IQ2_BN and IQ1_BN. A weight is its row scale times -1, 0 or 1, so the
+# random rows take scales of the size of a weight: with the scales of the other types the layer
+# case's intermediate activations fall below what a Q8_1 block's half scale can carry.
+TERNARY = (135, 134)
+GGUF_ONLY += TERNARY
 EXACT_EIGHTHS = (219, 229)
 TYPES += GGUF_ONLY
 TOKENS = (1, 6, 18, 54, 2048)
@@ -166,6 +173,8 @@ def packed_rows(qtype, shape, k, gen, exact=False):
     else:
         # a value of these rows times its scale reaches 16,000: smaller row scales there
         lo, hi = (1e-5, 1e-4) if meta == 4 else (1e-4, 1e-3)
+        if qtype in TERNARY:
+            lo, hi = 1e-2, 1e-1
         u = torch.rand(count, generator=gen, device="cuda")
         d = torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
         d = d * (

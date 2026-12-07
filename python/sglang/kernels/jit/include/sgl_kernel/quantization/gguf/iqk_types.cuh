@@ -41,12 +41,18 @@
 // IQ1_M_R4 (229) is the second such format and is read the same way, as rows (iqk_quantize.cpp
 // dequantize_row_iq1_m_r4).
 // Q8_K_R8 (399), eight rows interleaved in ik's file, is read as rows too (dequantize_row_q8_k_r8).
+//
+// The ternary types IQ1_BN (134) and IQ2_BN (135), a row scale times -1, 0 or 1, are here as well
+// (ggml-common.h block_iq1_bn and block_iq2_bn; iqk_quantize.cpp dequantize_row_iq1_bn and
+// dequantize_row_iq2_bn, which return the codes and leave the row scale to the dot product).
 #pragma once
 
 #include "ggml-common.h"
 
 #define GGML_TYPE_IQ2_S_ID 22
 #define GGML_TYPE_Q6_0_ID 133
+#define GGML_TYPE_IQ1_BN_ID 134
+#define GGML_TYPE_IQ2_BN_ID 135
 #define GGML_TYPE_IQ2_K_ID 137
 #define GGML_TYPE_IQ3_K_ID 138
 #define GGML_TYPE_IQ4_K_ID 139
@@ -296,6 +302,36 @@ static_assert(sizeof(block_q8_k_r8_row) == sizeof(half) + QK_K, "wrong q8_k_r8 r
 #define Q8_K_R8_ROW_META 0
 #define Q8_K_R8_ALIGNMENT 2
 
+// The ternary types: a row scale (IQ2_BN a float, IQ1_BN a half), then blocks of 64 values of
+// -1, 0 or 1. The kernels step through a row 256 values at a time: four blocks.
+// IQ2_BN: two bits a value in 16 bytes, the four bit pairs of byte j being the values j, j + 16,
+// j + 32 and j + 48 (the code minus 1). The bytes are read as 32-bit words.
+#define QK_IQ1BN 64
+typedef struct {
+  uint8_t qs[QK_IQ1BN / 4];
+} block_iq2_bn;
+static_assert(sizeof(block_iq2_bn) == QK_IQ1BN / 4, "wrong iq2_bn block size/padding");
+typedef struct {
+  block_iq2_bn b[QK_K / QK_IQ1BN];
+} block_iq2_bn_x4;
+static_assert(sizeof(block_iq2_bn_x4) == QK_K / 4, "wrong iq2_bn step size/padding");
+#define IQ2_BN_ROW_META 4
+#define IQ2_BN_ALIGNMENT 4
+
+// IQ1_BN: 13 bytes: 12 bytes of five base-3 digits each (three bytes a run of 16 values) and one
+// byte whose first four digits are the 16th value of each run.
+typedef struct {
+  uint8_t ql[12];
+  uint8_t extra;
+} block_iq1_bn;
+static_assert(sizeof(block_iq1_bn) == 13, "wrong iq1_bn block size/padding");
+typedef struct {
+  block_iq1_bn b[QK_K / QK_IQ1BN];
+} block_iq1_bn_x4;
+static_assert(sizeof(block_iq1_bn_x4) == QK_K / QK_IQ1BN * 13, "wrong iq1_bn step size/padding");
+#define IQ1_BN_ROW_META 2
+#define IQ1_BN_ALIGNMENT 2
+
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};
 
@@ -385,6 +421,36 @@ static __device__ __forceinline__ int2 iqk_iq1_r4_values(const int index, const 
 // IQ1_S_R4: the scale of a block's int8 values: the row scale x (2 x (3 bits of qh) + 1) / 8.
 static __device__ __forceinline__ float iqk_iq1_s_r4_scale(const float d, const uint32_t qh) {
   return 0.125f * d * (2 * ((qh >> 12) & 7) + 1);
+}
+
+// IQ2_BN: word j (0...3) of quarter q (0...3) of a block, the values 16 q + 4 j ... 16 q + 4 j + 3
+// as int8: the 2-bit code minus 1. One definition for both matmul kernels.
+static __device__ __forceinline__ int iqk_iq2_bn_values(const block_iq2_bn* bq2, const int q, const int j) {
+  const uint32_t w = ((const uint32_t*)bq2->qs)[j];
+  return __vsub4((w >> 2 * q) & 0x03030303, 0x01010101);
+}
+
+// IQ1_BN: digit m (0...4) of a byte q is (((q x 3^(4 - m)) mod 256) x 3) / 256, minus 1 (ik's
+// IQ1BNQuantizer::k_mult); `qm` is q x 3^(4 - m).
+static __device__ __forceinline__ uint32_t iqk_iq1_bn_code(const uint32_t qm) {
+  const uint32_t t = qm & 0xff;
+  return (((t + (t >> 1)) >> 7) - 1) & 0xff;
+}
+
+// IQ1_BN: the 16 values of run g (0...3) of a block as four words of int8, the first value in the
+// low byte of val[0]. One definition for both matmul kernels.
+static __device__ __forceinline__ void iqk_iq1_bn_values(const block_iq1_bn* bq1, const int g, int* val) {
+  const uint32_t mult[5] = {81, 27, 9, 3, 1};
+  uint32_t v[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int r = 0; r < 15; ++r) {
+    v[r / 4] |= iqk_iq1_bn_code(bq1->ql[3 * g + r / 5] * mult[r % 5]) << 8 * (r % 4);
+  }
+  v[3] |= iqk_iq1_bn_code(bq1->extra * mult[g]) << 24;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    val[j] = static_cast<int>(v[j]);
+  }
 }
 
 // The trellis types have no code table: a group's index (plus 4096) seeds a 32-bit generator
