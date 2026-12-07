@@ -31,6 +31,8 @@ same tensor in a SPECIAL_SPLIT shard collection when one is mounted.
 from __future__ import annotations
 
 import functools
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Tuple
 
@@ -1166,8 +1168,10 @@ def plan(name: str) -> RepackPlan:
     return RepackPlan(name, base, R, hdr, blk, hdr_map, blk_map, fields)
 
 
-# Groups are restored a few MB at a time, so the temporaries stay small.
+# Groups are restored a few MB at a time, so the temporaries stay small, by up to
+# _THREADS threads (numpy's gathers and copies run without the GIL).
 _CHUNK_BYTES = 1 << 22
+_THREADS = min(8, os.cpu_count() or 1)
 
 _INV_SCRAMBLED = np.zeros(128, np.uint8)
 _INV_SCRAMBLED[np.asarray(_SCRAMBLED_SIGN)] = np.arange(128, dtype=np.uint8)
@@ -1232,7 +1236,8 @@ def undo_repack(tensor_type, data: np.ndarray) -> Tuple[GGMLType, np.ndarray]:
     d = data.reshape(G, R * row_bytes)
     out = np.empty((G, R, row_bytes), np.uint8)
     step = max(1, _CHUNK_BYTES // (R * row_bytes))
-    for g0 in range(0, G, step):
+
+    def restore(g0: int) -> None:
         c = d[g0 : g0 + step]
         n = c.shape[0]
         blk = _apply(c[:, R * p.hdr :].reshape(n, nb, R * p.blk), gb)
@@ -1244,6 +1249,15 @@ def undo_repack(tensor_type, data: np.ndarray) -> Tuple[GGMLType, np.ndarray]:
             out[g0 : g0 + n, :, : p.hdr] = _apply(c[:, : R * p.hdr], gh).reshape(
                 n, R, p.hdr
             )
+
+    starts = range(0, G, step)
+    if _THREADS > 1 and len(starts) > 1:
+        # chunks write disjoint groups of ``out``
+        with ThreadPoolExecutor(min(_THREADS, len(starts))) as ex:
+            list(ex.map(restore, starts))
+    else:
+        for g0 in starts:
+            restore(g0)
     return p.base, out.reshape(shape)
 
 

@@ -114,13 +114,15 @@ class TestPlans(CustomTestCase):
             0, 256, (64, T.row_size(p.base, 1024)), dtype=np.uint8
         )
         y = RP.do_repack(t, x)
-        old = RP._CHUNK_BYTES
+        old = RP._CHUNK_BYTES, RP._THREADS
         try:
             RP._CHUNK_BYTES = 1  # one group a chunk
-            _, z = RP.undo_repack(t, y)
+            for threads in (1, 4):
+                RP._THREADS = threads
+                _, z = RP.undo_repack(t, y)
+                np.testing.assert_array_equal(z, x)
         finally:
-            RP._CHUNK_BYTES = old
-        np.testing.assert_array_equal(z, x)
+            RP._CHUNK_BYTES, RP._THREADS = old
 
     def test_partial_groups_are_refused(self):
         t = T.BY_NAME["IQ4_KS_R4"]
