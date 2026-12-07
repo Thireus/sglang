@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.pp_round_trace import PPRoundTrace
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
 from sglang.srt.sampling.sampling_observer_pp import (
@@ -137,6 +138,16 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     return fwd_batch
 
 
+def _pp_trace_launch_kind(batch: ScheduleBatch, result: GenerationBatchResult) -> str:
+    """SGLANG_PP_ROUND_TRACE: a prefill batch, a verify round or a plain one."""
+    if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        return "x"
+    stride = result.speculative_output_stride
+    if result.spec_verify_ids is not None or (stride is not None and stride > 1):
+        return "v"
+    return "p"
+
+
 def _pp_exchange_outputs_before_forward(
     cur_batch: Optional[ScheduleBatch],
     spec_relay: bool,
@@ -197,6 +208,8 @@ class SchedulerPPMixin:
     _pp_dspark_split_round: bool = False
     _pp_dspark_pending_round: Optional[PendingLastStageRound] = None
     _pp_layout_launch_seq: int = 0
+    # SGLANG_PP_ROUND_TRACE: this stage's trace of its loop; None when off.
+    _pp_round_trace: Optional[PPRoundTrace] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -237,6 +250,9 @@ class SchedulerPPMixin:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
                 self.increment_scheduler_iterations()
+                trace = self._pp_round_trace
+                if trace is not None:
+                    trace.begin(mb_id)
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
                 next_first_rank_mb_id = (
@@ -246,15 +262,21 @@ class SchedulerPPMixin:
                 if self._pp_dspark_pending_round is not None:
                     # Its verify may be over already (one stream): draft at once.
                     self._pp_dspark_finish_round(only_if_done=True)
+                    if trace is not None:
+                        trace.mark("finish_early")
                 self._pp_mark_capacity_digest()
                 with torch.profiler.record_function("recv_requests"):
                     recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
+                if trace is not None:
+                    trace.mark("intake")
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
                         self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
+                    if trace is not None:
+                        trace.mark("pass_reqs")
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
                     if self.pause_state.may_launch():
@@ -268,13 +290,19 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if trace is not None:
+                    trace.mark("schedule")
                 if self._pp_dspark_pending_round is not None:
                     # The round launched one iteration ago: its second half and
                     # its output, before this iteration's proxy and launch.
                     self._pp_dspark_finish_round()
+                    if trace is not None:
+                        trace.mark("finish")
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                    if trace is not None:
+                        trace.mark("recv_proxy")
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
@@ -293,6 +321,8 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
+                if trace is not None:
+                    trace.mark("commit_proxy")
                 round_begun = self._pp_dspark_split_round and self._pp_dspark_splits(
                     cur_batch
                 )
@@ -301,6 +331,9 @@ class SchedulerPPMixin:
                     # result it brings and the next iteration's schedule run
                     # while the verify is on the card.
                     self._pp_dspark_begin_round(mb_id, cur_batch, pp_proxy_tensors)
+                    if trace is not None:
+                        trace.mark("launch")
+                        trace.note(k="v", n=len(cur_batch.reqs))
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_dspark_recv_outputs(next_first_rank_mb_id, next_mb_id)
                     )
@@ -312,6 +345,12 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if trace is not None:
+                        trace.mark("launch")
+                        trace.note(
+                            k=_pp_trace_launch_kind(cur_batch, result),
+                            n=len(cur_batch.reqs),
+                        )
                 if not exchange_outputs_before_forward and not round_begun:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -319,8 +358,12 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
+                if trace is not None:
+                    trace.mark("exchange")
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if trace is not None:
+                        trace.mark("result_wait")
                     process_target = self.mbs[next_mb_id]
                     next_md = self.mb_metadata[next_mb_id]
                     if next_md is not None and next_md.fwd_batch is not None:
@@ -333,15 +376,25 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    if trace is not None:
+                        trace.mark("result")
+                        trace.note(r=next_mb_id)
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
+                        if trace is not None:
+                            trace.mark("send_proxy")
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
                     self._pp_apply_war_barrier()
+                if trace is not None and (
+                    self._pp_dspark_pending_round is not None
+                    or any(mb is not None for mb in self.mbs)
+                ):
+                    trace.keep()
 
                 # `self.last_batch` is the one reloaded for this micro-batch, so
                 # pass the batch this iteration launched.
@@ -813,6 +866,22 @@ class SchedulerPPMixin:
                 "DSpark on the pipeline, last stage: verify rounds run in two "
                 "halves around the wait for the card."
             )
+        self._pp_round_trace = None
+        if envs.SGLANG_PP_ROUND_TRACE.get():
+            self._pp_round_trace = PPRoundTrace.create(
+                rank=get_parallel().pp_rank,
+                device_module=self.device_module,
+                device=self.device,
+                facts=dict(
+                    loop_size=self.pp_loop_size,
+                    dspark=self._pp_dspark_relay,
+                    launch_first=self._pp_dspark_launch_first,
+                    split_round=self._pp_dspark_split_round,
+                ),
+            )
+            last_stage = getattr(self.model_worker, "pp_last_stage", None)
+            if last_stage is not None:
+                last_stage.trace = self._pp_round_trace
 
         self.send_req_work = []
         self.send_proxy_work = []
@@ -1863,6 +1932,9 @@ class SchedulerPPMixin:
                     and not _pp_can_skip_output_comm(target)
                 ):
                     pp_output_rows_to_lists(pp_outputs_to_send.tensors, q_event)
+                    trace = self._pp_round_trace
+                    if trace is not None:
+                        trace.mark("rows_wait")
                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
                         send_output_work = self._pp_send_dict_to_next_stage(
                             pp_outputs_to_send.tensors,
@@ -1926,6 +1998,8 @@ class SchedulerPPMixin:
         # pp_size > 1 (an odd ring still has at least one recv-first rank).
         send_first = (get_parallel().pp_rank % 2) == 0
 
+        trace = self._pp_round_trace
+
         def _do_send():
             return self._pp_send_output_to_next_stage(
                 next_first_rank_mb_id,
@@ -1944,6 +2018,8 @@ class SchedulerPPMixin:
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
                 return
+            if trace is not None:
+                trace.mark("exchange")
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
                 # An early recv spins on an SM and can stall or hang kernels that need every SM
                 # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
@@ -1960,6 +2036,8 @@ class SchedulerPPMixin:
                         )
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
+            if trace is not None:
+                trace.mark("recv_out")
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
@@ -1978,13 +2056,19 @@ class SchedulerPPMixin:
                         return_logprob=target.return_logprob,
                         return_hidden_states=False,
                     )
+            if trace is not None:
+                trace.mark("prep_result")
 
         if send_first:
             send_output_work = _do_send()
+            if trace is not None:
+                trace.mark("send_out")
             _do_recv()
         else:
             _do_recv()
             send_output_work = _do_send()
+            if trace is not None:
+                trace.mark("send_out")
 
         return next_pp_outputs, batch_result, d2h_event, send_output_work
 
@@ -2129,7 +2213,14 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
+                trace = self._pp_round_trace
+                if trace is not None:
+                    trace.mark("launch_deps")
+                    device_start = trace.device_event()
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if trace is not None:
+                    trace.mark("run_batch")
+                    trace.device_span("forward", device_start, trace.device_event())
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
                     verdict_chunked_req.pp_linker_verdict_pending = True
@@ -2210,7 +2301,14 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
+                trace = self._pp_round_trace
+                if trace is not None:
+                    trace.mark("launch_deps")
+                    device_start = trace.device_event()
                 pending = self._pp_dspark_run_batch_begin(cur_batch, pp_proxy_tensors)
+                if trace is not None:
+                    trace.mark("run_batch")
+                    trace.device_span("verify", device_start, trace.device_event())
                 # Complete when the card has run the verify, the accept and the
                 # commits: the second half reads no value of the round before it.
                 pending.launched = self.device_module.Event()
@@ -2227,14 +2325,25 @@ class SchedulerPPMixin:
             return
         self._pp_dspark_pending_round = None
         mb_id, cur_batch = pending.mb_id, pending.batch
+        trace = self._pp_round_trace
+        if trace is not None:
+            # What the loop did since its last point is not the round's.
+            trace.mark("finish_enter")
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 pending.launched.synchronize()
+                if trace is not None:
+                    trace.mark("card_wait")
                 # The draft is a launch of its own: a micro-batch was scheduled
                 # since the verify's, so it follows the schedule stream as a
                 # launch does, and the write-after-read barrier follows it.
                 self.forward_stream.wait_stream(self.schedule_stream)
+                if trace is not None:
+                    device_start = trace.device_event()
                 result = self._pp_dspark_run_batch_finish(pending)
+                if trace is not None:
+                    trace.mark("finish_result")
+                    trace.device_span("draft", device_start, trace.device_event())
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
@@ -2266,9 +2375,13 @@ class SchedulerPPMixin:
         self.launch_event = event
         self._pp_apply_war_barrier()
         self._pp_commit_comm_work(work=self.send_output_work)
+        if trace is not None:
+            trace.mark("finish_post")
         self.send_output_work = self._pp_send_output_to_next_stage(
             mb_id, self.mbs, self.last_rank_comm_queue, self.pp_outputs
         )
+        if trace is not None:
+            trace.mark("send_out")
 
     def _pp_dspark_recv_outputs(
         self: Scheduler, next_first_rank_mb_id: int, next_mb_id: int

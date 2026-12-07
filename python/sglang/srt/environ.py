@@ -1979,6 +1979,14 @@ class Envs:
     # the same order, so no output changes. Needs an odd --pp-size,
     # --pp-async-batch-depth 0 and no unified memory.
     SGLANG_PP_DSPARK_SPLIT_ROUND = EnvBool(False)
+    # Measurement only: a path prefix. Each pipeline stage writes
+    # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
+    # host time between the loop's named points and, on a card, the start and
+    # the end of each launch's device work on the same clock
+    # (observability/pp_round_trace.py). Unset: nothing is recorded.
+    SGLANG_PP_ROUND_TRACE = EnvStr(None)
+    # A stage stops writing its file at this size.
+    SGLANG_PP_ROUND_TRACE_MAX_MB = EnvInt(512)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.

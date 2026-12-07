@@ -13,6 +13,8 @@ import os
 import unittest
 from pathlib import Path
 
+from pp_round_trace_fold import fold_trace_off
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -161,7 +163,8 @@ class _SplitOff(ast.NodeTransformer):
 
 
 def _folded(source, path):
-    return _SplitOff(path).visit(ast.parse(source))
+    # SGLANG_PP_ROUND_TRACE came after the split: unset first (pp_round_trace_fold.py).
+    return _SplitOff(path).visit(fold_trace_off(ast.parse(source)))
 
 
 def _first_difference(base, patched):
