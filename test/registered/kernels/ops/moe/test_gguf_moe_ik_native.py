@@ -39,6 +39,10 @@ matmul kernels multiply the cubic rounded to an int8. ``kernel_weights`` decodes
 rows with that table; ``test_iq6_k_values_are_the_rounded_cubic`` holds the same decode
 with the cubic equal to the dequantise kernel bit for bit and the table equal to the
 rounded cubic, so the two paths differ by that rounding and by nothing else.
+
+The scalar types Q6_0 (133) and Q8_KV (151) run the same cases too: a Q6_0 row is blocks of
+32 values with a half scale each (eight of them a 256 values), a Q8_KV row one float scale,
+4 bytes no kernel reads and an int8 a value, every byte value of it included.
 """
 
 import math
@@ -61,6 +65,7 @@ from sglang.kernels.ops.moe.gguf_moe_vec import (
     gguf_a8_vec_matmul,
     gguf_a8_vec_matmul_serves,
     gguf_moe_a8_vec,
+    gguf_moe_vec_whole_rows,
 )
 from sglang.kernels.ops.quantization.gguf_dequantize import (
     _jit_gguf_dequantize_module,
@@ -89,6 +94,9 @@ K_FAMILY = (138, 139, 140, 141)
 K_EXACT_ACTIVE = {139: 0.5, 140: 0.5, 141: 0.0625}
 TYPES += K_FAMILY
 IQ6_K = 141
+# and the scalar types Q6_0 and Q8_KV: codes of at most 32 and 128 times one scale
+SCALAR = (133, 151)
+TYPES += SCALAR
 TOKENS = (1, 6, 18, 54, 2048)
 # (K, N): one block and one row, one block and a height off the 128-row MMQ tile,
 # the two projections of a DeepSeek-V4 cold expert
@@ -134,7 +142,7 @@ def packed_rows(qtype, shape, k, gen, exact=False):
     )
     flat = packed.view(-1, rb)
     n = flat.shape[0]
-    blocks = k // 256
+    blocks = k // T.by_id(qtype).blck_size  # of 256 values; Q6_0: of 32, a scale each
     in_block = meta == 0  # the K family: the scale is the first field of every block
     count = n * blocks if in_block else n
     if exact:
@@ -150,7 +158,7 @@ def packed_rows(qtype, shape, k, gen, exact=False):
         d = d * (
             1 - 2 * (torch.rand(count, generator=gen, device="cuda") < 0.5).float()
         )
-    if meta == 4:  # a trellis, IQ4_KS, IQ5_KS or IQ4_KSS row: one float
+    if meta >= 4:  # a trellis, IQ4_KS, IQ5_KS, IQ4_KSS or Q8_KV row: one float
         flat[:, 0:4] = d.float().view(torch.uint8).view(n, 4)
         return packed
     half = d.to(torch.float16).view(torch.uint8)
@@ -321,7 +329,9 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertEqual(GGUF_MOE_MMQ_TYPES[qtype], (meta, block))
             self.assertEqual(COLD_GGML_TYPES[qtype], (meta, block))
             t = T.by_id(qtype)
-            self.assertEqual((t.row_meta, t.type_size, t.blck_size), (meta, block, 256))
+            # the tables' block is 256 values: one K block, or eight blocks of 32
+            per256 = t.type_size * (256 // t.blck_size)
+            self.assertEqual((t.row_meta, per256, 256 % t.blck_size), (meta, block, 0))
             self.assertEqual(row_bytes(qtype, HIDDEN), T.row_size(t, HIDDEN))
 
     @torch.inference_mode()
@@ -674,6 +684,66 @@ class TestGgufMoeIkNative(CustomTestCase):
                 out = torch.empty_like(x)
                 layer.moe_sum(y.view(tokens, top_k, -1), out)
                 self.assertTrue(torch.equal(native, out), f"{name} T={tokens}")
+
+    @torch.inference_mode()
+    def test_scalar_rows_off_the_256_step(self):
+        """Q6_0 and Q8_KV rows are any multiple of 32 values wide, the kernels take whole
+        steps of 256: a dense layer and an all-GGUF MoE layer of another width stay on
+        dequantise-and-multiply, with the bits the switch at none gives."""
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(165)
+
+        def rows(qtype, shape, k):
+            t = T.by_id(qtype)
+            w = torch.randint(
+                0,
+                256,
+                (*shape, T.row_size(t, k)),
+                dtype=torch.uint8,
+                device="cuda",
+                generator=gen,
+            )
+            flat = w.view(-1, w.shape[-1])
+            n = flat.shape[0]
+            if t.row_meta:  # Q8_KV: one float a row
+                d = torch.full((n,), 1e-3, device="cuda")
+                flat[:, 0:4] = d.view(torch.uint8).view(n, 4)
+            else:  # Q6_0: a half a block of 32 values
+                d = torch.full((n, k // 32), 1e-3, dtype=torch.float16, device="cuda")
+                blocks = flat.view(n, k // 32, t.type_size)
+                blocks[..., 0:2] = d.view(torch.uint8).view(n, k // 32, 2)
+            return w
+
+        hidden, inter, experts, top_k = 288, 160, 4, 2
+        for qtype in SCALAR:
+            if qtype not in TYPES:
+                continue
+            self.assertTrue(gguf_moe_vec_whole_rows(row_bytes(qtype, HIDDEN), qtype))
+            w = rows(qtype, (64,), hidden)
+            self.assertFalse(gguf_moe_vec_whole_rows(w.shape[1], qtype))
+            x = torch.randn(3, hidden, generator=gen, device="cuda").bfloat16()
+            self.assertFalse(gguf_a8_vec_matmul_serves(x, w, qtype))
+            self.assertTrue(
+                torch.equal(
+                    layer.fused_mul_mat_gguf(x, w, qtype),
+                    gguf_dequantize_matmul(x, w, qtype),
+                )
+            )
+            w13 = rows(qtype, (experts, 2 * inter), hidden)
+            w2 = rows(qtype, (experts, hidden), inter)
+            for tokens in (5, 100):
+                x = torch.randn(tokens, hidden, generator=gen, device="cuda").bfloat16()
+                ids = routes(tokens, experts, top_k, gen).long()
+                weights = torch.rand(
+                    tokens, top_k, generator=gen, device="cuda"
+                ).bfloat16()
+                args = (x, w13, w2, weights, ids, qtype, qtype, "silu")
+                served = layer.fused_moe_gguf(*args)
+                with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
+                    fallback = layer.fused_moe_gguf(*args)
+                self.assertTrue(torch.equal(served, fallback), f"{qtype} T={tokens}")
+                self.assertGreater(float(served.float().abs().max()), 0.0)
 
     @torch.inference_mode()
     def test_cold_tier(self):

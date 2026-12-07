@@ -24,6 +24,10 @@
 // -iq4_k.cu, -iq5_k.cu and -iq6_k.cu; no row header). IQ6_K is the one type whose dequantiser
 // does not multiply integers: ik's dequantize_row_iq6_k evaluates a cubic of the code in fp32,
 // while its matmul kernels, and this one, take the cubic rounded to an int8 (iqk_iq6nl_values).
+//
+// The scalar types Q6_0 (133) and Q8_KV (151) take the same kernel: Q6_0 after ik's
+// vec_dot_q6_0_q8_1 (ggml-cuda/vecdotq.cuh), a row being whole steps of eight 32-value blocks;
+// Q8_KV, for which ik has no CUDA kernel, as Q8_0 with one float scale a row (8 bytes of header).
 #pragma once
 
 #include "iqk_types.cuh"
@@ -568,6 +572,42 @@ static __device__ __forceinline__ void vec_dot_iq4_kt_q8_1(
   *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
 }
 
+// Q6_0: a thread takes one block of 32 values. ik's kernel keeps the codes unsigned and takes
+// the 32 off through the sum that a Q8_1 block carries as a half; here the 32 comes off the codes
+// (iqk_q6_0_values), so the integer sum is the one of the dequantised values and no rounded sum
+// enters the result.
+static __device__ __forceinline__ void vec_dot_q6_0_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const block_q6_0* bq6 = ((const block_q6_0_x8*)vbq + kbx)->b + ib32;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  int sumi = 0;
+  for (int j = 0; j < 4; ++j) {
+    const int2 v = iqk_q6_0_values(bq6, j);
+    sumi = __dp4a(v.x, q8[j + 0], sumi);
+    sumi = __dp4a(v.y, q8[j + 4], sumi);
+  }
+  *result += __half2float(bq6->d) * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+// Q8_KV: a thread takes 32 of the row's int8 values, the scale is the float the row starts with.
+static __device__ __forceinline__ void vec_dot_q8_kv_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs, float* result) {
+  const float scale = *(const float*)vbq;
+  const block_q8_kv* bq8 = (const block_q8_kv*)((const char*)vbq + Q8_KV_ROW_META) + kbx;
+
+  // iqs is 0...28
+  const int ib32 = iqs / 4;
+  const int32_t* q8 = (const int*)bq8_1[ib32].qs;
+  const int32_t* v = (const int*)bq8->qs + 8 * ib32;
+  int sumi = 0;
+  for (int j = 0; j < 8; ++j) {
+    sumi = __dp4a(v[j], q8[j], sumi);
+  }
+  *result += scale * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 template <typename scalar_t, typename block_q_t, int row_meta, int vdr, vec_dot_iqk_cuda_t vec_dot>
 static __global__ void moe_vec_iqk(
     const void* __restrict__ vx,
@@ -650,5 +690,7 @@ SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq6_k_q8_1_cuda, block_iq6_k, IQ6_K_ROW_META
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq1_kt_q8_1_cuda, block_iq1_kt, IQK_KT_ROW_META, vec_dot_iq1_kt_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq2_kt_q8_1_cuda, block_iq2_kt, IQK_KT_ROW_META, vec_dot_iq2_kt_q8_1)
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq3_kt_q8_1_cuda, block_iq3_kt, IQK_KT_ROW_META, vec_dot_iq3_kt_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q6_0_q8_1_cuda, block_q6_0_x8, Q6_0_ROW_META, vec_dot_q6_0_q8_1)
+SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_q8_kv_q8_1_cuda, block_q8_kv, Q8_KV_ROW_META, vec_dot_q8_kv_q8_1)
 
 #undef SGLANG_MOE_VEC_IQK_LAUNCHER

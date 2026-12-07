@@ -189,7 +189,8 @@ class TestNativeSwitch(CustomTestCase):
             {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS},
             {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
-            | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"},
+            | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
+            | {"Q6_0", "Q8_KV"},
         )
 
     def test_cold_table_matches(self):
@@ -201,7 +202,10 @@ class TestNativeSwitch(CustomTestCase):
         self.assertEqual(set(COLD_GGML_TYPES), set(T.HOTCOLD_COLD_IDS))
         for tid, (meta, block) in COLD_GGML_TYPES.items():
             t = T.BY_ID[tid]
-            self.assertEqual((t.row_meta, t.type_size, t.blck_size), (meta, block, 256))
+            # the table's block is 256 values: one K block, or eight blocks of 32
+            self.assertEqual(256 % t.blck_size, 0)
+            per256 = t.type_size * (256 // t.blck_size)
+            self.assertEqual((t.row_meta, per256), (meta, block))
             for k in (256, 2304, 5120):
                 self.assertEqual(cold_row_bytes(tid, k), T.row_size(t, k))
 
@@ -216,7 +220,8 @@ class TestNativeSwitch(CustomTestCase):
             self.assertIn(tid, GGUF_MOE_MMQ_TYPES)
         for tid, (meta, block, alignment) in GGUF_MOE_VEC_IK_TYPES.items():
             t = T.BY_ID[tid]
-            self.assertEqual((t.row_meta, t.type_size), (meta, block))
+            per256 = t.type_size * (256 // t.blck_size)
+            self.assertEqual((t.row_meta, per256), (meta, block))
             for k in (
                 256,
                 2304,
@@ -225,7 +230,7 @@ class TestNativeSwitch(CustomTestCase):
                 self.assertEqual(T.row_size(t, k) % alignment, 0)
         for tid, row in GGUF_MOE_MMQ_TYPES.items():
             t = T.BY_ID[tid]
-            self.assertEqual(row, (t.row_meta, t.type_size))
+            self.assertEqual(row, (t.row_meta, t.type_size * (256 // t.blck_size)))
 
     def test_switch(self):
         self.assertEqual(T.native_served_ids(), T.GGUF_NATIVE_IDS)
@@ -243,6 +248,8 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {144, 145})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ4_KT,IQ5_KS,IQ4_KSS"):
             self.assertEqual(T.native_served_ids(), {155, 152, 146})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("Q6_0, q8_kv"):
+            self.assertEqual(T.native_served_ids(), {133, 151})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ1_BN"):
             with self.assertRaisesRegex(
                 T.GGMLTypeError, "'IQ1_BN' is not a type with matmul kernels"

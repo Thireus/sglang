@@ -13,6 +13,7 @@
 //                 regroups them into one row after the other, which is the layout read here.
 #pragma once
 
+#include "../iqk_types.cuh"
 #include "common.cuh"
 
 namespace sglang {
@@ -69,6 +70,11 @@ struct Format<399> {
     }
   }
 };
+
+// The types that also have matmul kernels: one layout, the blocks of iqk_types.cuh.
+static_assert(Format<133>::kBlockBytes == sizeof(block_q6_0) && Format<133>::kRowMeta == Q6_0_ROW_META);
+static_assert(Format<133>::kBlock == QK6_0 && Format<151>::kRowMeta == Q8_KV_ROW_META);
+static_assert(Format<151>::kBlockBytes * QK_K == Format<151>::kBlock * sizeof(block_q8_kv));
 
 }  // namespace dequant
 }  // namespace gguf
