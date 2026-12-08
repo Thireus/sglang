@@ -1979,6 +1979,27 @@ class Envs:
     # the same order, so no output changes. Needs an odd --pp-size,
     # --pp-async-batch-depth 0 and no unified memory.
     SGLANG_PP_DSPARK_SPLIT_ROUND = EnvBool(False)
+    # The last stage sends a verify round's accept to the first stage before it
+    # drafts, and the chain alone behind the draft. The first stage processes the
+    # result, takes its intake and schedules while the draft is on the last card,
+    # then takes the chain before the launch that verifies it. Every stage keeps
+    # its values, its forwards and what it sends on; only the last stage's output
+    # leaves in two messages. Only rounds in two halves do it
+    # (SGLANG_PP_DSPARK_SPLIT_ROUND).
+    SGLANG_PP_DSPARK_ACCEPT_FIRST = EnvBool(False)
+    # With SGLANG_PP_DSPARK_ACCEPT_FIRST: a round sends its accept first only
+    # while at most this many micro-batch slots of the last stage hold a batch
+    # (1: a single stream, where the first stage waits for that round); with
+    # more in flight the round keeps its one message. 0: no limit.
+    SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS = EnvInt(0)
+    # Measurement only: a path prefix. Each pipeline stage writes
+    # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
+    # host time between the loop's named points and, on a card, the start and
+    # the end of each launch's device work on the same clock
+    # (observability/pp_round_trace.py). Unset: nothing is recorded.
+    SGLANG_PP_ROUND_TRACE = EnvStr(None)
+    # A stage stops writing its file at this size.
+    SGLANG_PP_ROUND_TRACE_MAX_MB = EnvInt(512)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.

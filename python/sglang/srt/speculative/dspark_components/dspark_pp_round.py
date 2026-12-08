@@ -121,6 +121,8 @@ class DSparkPPLastStage:
     # The requests that finished while a verify round was between its halves; None
     # when no round is.
     _held_finished: Optional[List[str]] = None
+    # SGLANG_PP_ROUND_TRACE: the stage's trace of its loop; None when off.
+    trace = None
 
     def __init__(
         self,
@@ -273,12 +275,13 @@ class DSparkPPLastStage:
         )
 
     def finish_round(
-        self, batch: ScheduleBatch, pending: PendingRound
+        self, batch: ScheduleBatch, pending: PendingRound, on_accept=None
     ) -> Tuple[GenerationBatchResult, torch.Tensor]:
         """``forward_round`` from its first host read, on what ``begin_round`` left:
         the same statements in the same order. Also returns the new lengths on the
         host, read before the draft is queued: read after it, they wait for it."""
         relay, outcome, rids = pending.relay, pending.outcome, pending.rids
+        trace = self.trace
         try:
             if self.verify_stats is None:
                 self.switch.note_verify(rids, outcome.commit_lens.tolist())
@@ -290,6 +293,8 @@ class DSparkPPLastStage:
                 self.switch.note_verify(rids, commit_lens)
                 self.verify_stats.note(commit_lens, verify_lens)
             new_seq_lens_cpu = outcome.new_seq_lens.to("cpu")
+            if trace is not None:
+                trace.mark("accept_read")
             chain = None
             if self.switch.should_draft(
                 mb_id=pending.mb_id,
@@ -297,11 +302,20 @@ class DSparkPPLastStage:
                 decoding_requests=pending.decoding_requests,
                 return_logprob=pending.return_logprob,
             ):
+                # SGLANG_PP_DSPARK_ACCEPT_FIRST: ``on_accept`` gets the round's
+                # result without its chain, and whether one follows, before the
+                # draft is launched.
+                if on_accept is not None:
+                    on_accept(self._accept_result(outcome), True)
                 chain = self._tail_draft(batch, outcome, rids, pending.sampling_info)
             else:
+                if on_accept is not None:
+                    on_accept(self._accept_result(outcome), False)
                 # This request's chain will not be verified; nor will its logits be read.
                 for rid in rids:
                     self.stash.drop(rid)
+            if trace is not None:
+                trace.mark("draft_pack")
             result = GenerationBatchResult(
                 logits_output=outcome.logits_output,
                 next_token_ids=outcome.next_token_ids,
@@ -321,6 +335,22 @@ class DSparkPPLastStage:
         for rid in held or ():
             self.note_request_finished(rid)
         return result, new_seq_lens_cpu
+
+    def _accept_result(self, outcome: _RoundOutcome) -> GenerationBatchResult:
+        """``finish_round``'s result before the draft: all of it but the chain."""
+        return GenerationBatchResult(
+            logits_output=outcome.logits_output,
+            next_token_ids=outcome.next_token_ids,
+            accept_lens=outcome.commit_lens,
+            can_run_cuda_graph=outcome.can_run_graph,
+            next_draft_input=make_next_draft_input(
+                bonus_tokens=outcome.bonus,
+                new_seq_lens=outcome.new_seq_lens,
+            ),
+            speculative_num_draft_tokens=self.width,
+            speculative_output_stride=outcome.stride,
+            new_seq_lens=outcome.new_seq_lens,
+        )
 
     # ---- this round ------------------------------------------------------------
 
@@ -343,6 +373,9 @@ class DSparkPPLastStage:
         bs = len(batch.seq_lens)
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
+        trace = self.trace
+        if trace is not None:
+            trace.mark("round_enter")
         verify_ids_2d = relay.tokens.to(worker.device, dtype=torch.int64)
         draft_tokens = verify_ids_2d[:, 1:]
         seq_lens_cpu = batch.seq_lens_cpu
@@ -360,6 +393,8 @@ class DSparkPPLastStage:
             if verify.needs_host_tree:
                 host_tree = HostVerifyTree.from_block(verify_ids_2d)
         executor.begin_simulated_step()
+        if trace is not None:
+            trace.mark("verify_window")
         target_verify: TargetVerifyResult = executor.run_non_compact(
             batch=batch,
             draft_input=relay.alloc_state,
@@ -370,6 +405,8 @@ class DSparkPPLastStage:
             # experts on every stage, and the accept below never reads them.
             moe_row_mask=relay_row_mask(relay, bs, self.width, worker.device),
         )
+        if trace is not None:
+            trace.mark("verify_forward")
         logits_output = target_verify.logits_output
         target_logits = logits_output.next_token_logits
         if verify is not None:
@@ -403,6 +440,8 @@ class DSparkPPLastStage:
                 worker, sampling_info
             ),
         )
+        if trace is not None:
+            trace.mark("accept_launch")
         if verify is not None:
             # The penalties' per-request state takes the accepted tokens. A round
             # that returns logprobs runs plain, so none are computed here.
@@ -425,6 +464,8 @@ class DSparkPPLastStage:
                 bs=bs,
                 run_compact=False,
             )
+        if trace is not None:
+            trace.mark("commit_launch")
         logits_output.hidden_states = None
         return _RoundOutcome(
             logits_output=logits_output,
@@ -549,6 +590,9 @@ class DSparkPPLastStage:
         )
         if self.embedding is not None:
             self.embedding.stage_anchors(draft_input.bonus_tokens)
+        trace = self.trace
+        if trace is not None:
+            trace.mark("draft_prepare")
         with worker._draft_context():
             proposal = worker._proposer.propose(
                 batch=batch,
@@ -559,6 +603,8 @@ class DSparkPPLastStage:
                 target_model=worker.target_worker.model_runner.model,
                 sampling_info=sampling_info,
             )
+        if trace is not None:
+            trace.mark("draft_propose")
         block = proposal.draft_block
         all_greedy = sampling_info is None or sampling_info.facts.all_greedy
         self.stash.put(

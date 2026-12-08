@@ -103,6 +103,9 @@ def _forward_verify_on_earlier_stage(
     model_runner = self.tp_worker.model_runner
     width = get_spec().speculative_num_draft_tokens
     bs = len(batch.seq_lens)
+    trace = self._pp_round_trace
+    if trace is not None:
+        trace.mark("round_enter")
     verify_ids_2d = relay.tokens.to(self.device, dtype=torch.int64)
     window = relay_verify_window(
         batch,
@@ -112,6 +115,8 @@ def _forward_verify_on_earlier_stage(
         block_pos_offsets=_block_pos_offsets(self, width),
         model_runner=model_runner,
     )
+    if trace is not None:
+        trace.mark("verify_window")
     verify_input = relay_verify_input(
         batch,
         verify_ids_2d,
@@ -124,12 +129,16 @@ def _forward_verify_on_earlier_stage(
     )
     # prepare_for_verify planned the attention backend for these rows already.
     forward_batch.mark_forward_metadata_ready()
+    if trace is not None:
+        trace.mark("verify_prepare")
     result = self.tp_worker.forward_batch_generation(
         batch=None,
         forward_batch=forward_batch,
         pp_proxy_tensors=pp_proxy_tensors,
         is_verify=True,
     )
+    if trace is not None:
+        trace.mark("verify_forward")
     result.can_run_cuda_graph = can_run_cuda_graph
     # Commit once the accept comes round the ring; the batch forgets these with
     # the isolation's restore.
@@ -191,6 +200,10 @@ class PendingLastStageRound:
     mb_id: int = 0
     launch: Any = None
     launched: Any = None
+    # SGLANG_PP_DSPARK_ACCEPT_FIRST: what sends the accept before the draft, and
+    # the output keys it sent.
+    on_accept: Any = None
+    accept_keys: tuple = ()
 
 
 def pp_dspark_round_splits(batch: ScheduleBatch) -> bool:
@@ -252,7 +265,7 @@ def finish_last_stage_round(
     batch.__dict__.update(pending.batch_state)
     try:
         result, new_seq_lens_cpu = self.model_worker.pp_last_stage.finish_round(
-            batch, pending.round
+            batch, pending.round, on_accept=pending.on_accept
         )
     finally:
         batch.__dict__.update(scheduler_state)

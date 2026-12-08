@@ -13,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from pp_dspark_accept_first_fold import fold_accept_first_off
+from pp_round_trace_fold import fold_trace_off
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_pp_mixin import (
@@ -274,7 +276,9 @@ def _strip_docstring_and_pass(tree):
 
 
 def _folded(source, path):
-    tree = ast.parse(source)
+    # SGLANG_PP_ROUND_TRACE and SGLANG_PP_DSPARK_ACCEPT_FIRST came after the port:
+    # off first (pp_round_trace_fold.py, pp_dspark_accept_first_fold.py).
+    tree = fold_trace_off(fold_accept_first_off(ast.parse(source)))
     tree = _FlagOff(path).visit(tree)
     return _strip_docstring_and_pass(tree)
 

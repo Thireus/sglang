@@ -13,6 +13,9 @@ import os
 import unittest
 from pathlib import Path
 
+from pp_dspark_accept_first_fold import fold_accept_first_off
+from pp_round_trace_fold import fold_trace_off
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -161,7 +164,10 @@ class _SplitOff(ast.NodeTransformer):
 
 
 def _folded(source, path):
-    return _SplitOff(path).visit(ast.parse(source))
+    # SGLANG_PP_ROUND_TRACE and SGLANG_PP_DSPARK_ACCEPT_FIRST came after the split:
+    # off first (pp_round_trace_fold.py, pp_dspark_accept_first_fold.py).
+    tree = fold_trace_off(fold_accept_first_off(ast.parse(source)))
+    return _SplitOff(path).visit(tree)
 
 
 def _first_difference(base, patched):
