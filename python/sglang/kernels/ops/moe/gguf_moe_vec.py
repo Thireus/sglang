@@ -37,9 +37,22 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     156: (2, 102, 2),  # IQ3_KS
     157: (2, 86, 2),  # IQ2_KL
     158: (4, 56, 4),  # IQ1_KT
+    # the scalar types: eight 26-byte blocks of 32 values, and a row of int8 values
+    # behind 8 bytes of header (the kernel wants a row on the header's size)
+    133: (0, 208, 2),  # Q6_0
+    151: (8, 256, 8),  # Q8_KV
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535
+
+
+def gguf_moe_vec_whole_rows(row_bytes: int, type: int) -> bool:
+    """Whether packed rows of ``row_bytes`` bytes of an ik type are a row header and
+    whole steps of 256 values, which is what the vector and MMQ kernels take. Rows of
+    256-value blocks always are; a Q6_0 or Q8_KV row is any multiple of 32 values, and
+    a layer of another width stays on dequantise-and-multiply."""
+    meta, block, _ = GGUF_MOE_VEC_IK_TYPES[int(type)]
+    return row_bytes > meta and (row_bytes - meta) % block == 0
 
 
 def gguf_moe_vec_rows_per_block() -> int:

@@ -106,6 +106,21 @@ class TestManifestRules(CustomTestCase):
             self.assertEqual(m.row_bytes["w1"], cold_row_bytes(w13, HID))
             self.assertEqual(m.row_bytes["w2"], cold_row_bytes(w2, INTER))
 
+    def test_the_scalar_cold_types_parse(self):
+        """Q6_0 and Q8_KV as the cold type of both tensors, and the two side by side."""
+        for w13, w2 in ((133, 133), (151, 151), (151, 133)):
+            raw = copy.deepcopy(self.good)
+            raw["cold_quant"]["ggml_type"].update(w1=w13, w3=w13, w2=w2)
+            raw["cold_quant"]["row_bytes"].update(
+                w1=cold_row_bytes(w13, HID),
+                w3=cold_row_bytes(w13, HID),
+                w2=cold_row_bytes(w2, INTER),
+            )
+            m = parse(raw)
+            self.assertEqual((m.w13_type, m.w2_type), (w13, w2))
+            self.assertEqual(m.row_bytes["w1"], cold_row_bytes(w13, HID))
+            self.assertEqual(m.row_bytes["w2"], cold_row_bytes(w2, INTER))
+
     def test_row_bytes_match_ggml_row_size(self):
         # DeepSeek-V4.1-Flash's widths: hidden 5120, moe_intermediate 2304.
         self.assertEqual(cold_row_bytes(22, 5120), 1640)
@@ -120,6 +135,11 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(152, 2304), 1516)
         self.assertEqual(cold_row_bytes(155, 5120), 2564)
         self.assertEqual(cold_row_bytes(155, 2304), 1156)
+        # Q6_0: 26 bytes a 32 values, no row header; Q8_KV: 8 bytes, then a byte a value
+        self.assertEqual(cold_row_bytes(133, 5120), 4160)
+        self.assertEqual(cold_row_bytes(133, 2304), 1872)
+        self.assertEqual(cold_row_bytes(151, 5120), 5128)
+        self.assertEqual(cold_row_bytes(151, 2304), 2312)
         # IQ3_KS and IQ2_KL: a 2-byte row header; IQ2_K: none
         self.assertEqual(cold_row_bytes(156, 5120), 2042)
         self.assertEqual(cold_row_bytes(156, 2304), 920)

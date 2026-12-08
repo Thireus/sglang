@@ -21,6 +21,9 @@
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq4_kss.cu: load_tiles_iq4_kss (146);
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq5_ks_id.cu: load_tiles_iq5_ks (152);
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq4_kt_id.cu: load_tiles_iq4_kt (155).
+//   ggml/src/ggml-cuda/mmq_id_common.cuh: load_tiles_q6_0 (Q6_0, 133), here on a tile of 256
+//     values (eight blocks of 32 a row); Q8_KV (151) has no CUDA kernel in ik: its loader copies
+//     the row's int8 values into the Q8_0 tile with the row's float scale.
 // Only the NVIDIA int8-MMA branches are kept (sm_80+, built for SM120 here).
 //
 // Changes from ik:
@@ -784,6 +787,64 @@ static __device__ __forceinline__ void load_tiles_iq4_kt(
   }
 }
 
+// Q6_0: eight blocks of 32 values a tile row, each with its own half scale: 8 fp32 scales a row,
+// the codes minus 32 (iqk_q6_0_values, as the vector kernel).
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_q6_0(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x / 4;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+    int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_q6_0* bxi = ((const block_q6_0_x8*)(x + (int64_t)i * stride) + kbx0)->b + kqsx;
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int2 v = iqk_q6_0_values(bxi, j);
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + j + 0] = v.x;
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + j + 4] = v.y;
+    }
+    x_df[i * kTileXK_Q8_0 + kqsx] = __half2float(bxi->d);
+  }
+}
+
+// Q8_KV: the row's int8 values as they are, the row's float scale for each of the 8 runs of 32.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_q8_kv(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x / 4;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+    int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const float* dptr = (const float*)(x + (int64_t)i * stride);
+    const block_q8_kv* bxi = (const block_q8_kv*)((const char*)dptr + Q8_KV_ROW_META) + kbx0;
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + j] = mmq_get_int_b4(bxi->qs, 8 * kqsx + j);
+    }
+    x_df[i * kTileXK_Q8_0 + kqsx] = dptr[0];
+  }
+}
+
 template <int mmq_y, bool need_check>
 static __device__ __forceinline__ void load_tiles_iq2_s(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -1164,6 +1225,29 @@ SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ3_KT_ID, block_iq3_kt, load_tiles_iq3_kt);
 SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ4_KT_ID, block_iq4_kt, load_tiles_iq4_kt);
 
 #undef SGLANG_MMQ_TRAITS_KT
+
+// The scalar types: the Q8_0 tile (8 fp32 scales a row) and its product.
+#define SGLANG_MMQ_TRAITS_SCALAR(type_id, block, meta, alignment, loader)                               \
+  template <>                                                                                           \
+  struct MmqTraits<type_id> {                                                                           \
+    static constexpr int kTileXK = kTileXK_Q8_0;                                                        \
+    static constexpr int kRowMeta = meta;                                                               \
+    static constexpr int kBlockBytes = sizeof(block);                                                   \
+    static constexpr int kAlignment = alignment;                                                        \
+    template <int mmq_y, bool need_check>                                                               \
+    static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
+      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+    }                                                                                                   \
+    template <int mmq_x, int mmq_y>                                                                     \
+    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
+      vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                              \
+    }                                                                                                   \
+  }
+
+SGLANG_MMQ_TRAITS_SCALAR(GGML_TYPE_Q6_0_ID, block_q6_0_x8, Q6_0_ROW_META, Q6_0_ALIGNMENT, load_tiles_q6_0);
+SGLANG_MMQ_TRAITS_SCALAR(GGML_TYPE_Q8_KV_ID, block_q8_kv, Q8_KV_ROW_META, Q8_KV_ALIGNMENT, load_tiles_q8_kv);
+
+#undef SGLANG_MMQ_TRAITS_SCALAR
 
 template <int kType, int mmq_x>
 constexpr __host__ __device__ int mmq_shared_words() {

@@ -27,11 +27,15 @@
 // built as IQ2_K is: no row header, a half scale a block, one table bit ("extra") and one integer
 // scale a 16 values (ggml-common.h block_iq3_k, block_iq4_k, block_iq5_k, block_iq6_k, iq5nl_values
 // and iq6nl_values; ggml-cuda/iqk_mmvq_templates.cuh int_from_table).
+//
+// The scalar types Q6_0 (133) and Q8_KV (151), one scale times an integer code, are here as well
+// (ggml-common.h block_q6_0; ggml.c: a Q8_KV row is 8 bytes of row header and one int8 a value).
 #pragma once
 
 #include "ggml-common.h"
 
 #define GGML_TYPE_IQ2_S_ID 22
+#define GGML_TYPE_Q6_0_ID 133
 #define GGML_TYPE_IQ2_K_ID 137
 #define GGML_TYPE_IQ3_K_ID 138
 #define GGML_TYPE_IQ4_K_ID 139
@@ -40,6 +44,7 @@
 #define GGML_TYPE_IQ4_KS_ID 144
 #define GGML_TYPE_IQ2_KS_ID 145
 #define GGML_TYPE_IQ4_KSS_ID 146
+#define GGML_TYPE_Q8_KV_ID 151
 #define GGML_TYPE_IQ5_KS_ID 152
 #define GGML_TYPE_IQ2_KT_ID 153
 #define GGML_TYPE_IQ3_KT_ID 154
@@ -207,6 +212,31 @@ typedef struct {
 static_assert(sizeof(block_iq4_kt) == QK_K / 2, "wrong iq4_kt block size/padding");
 #define IQK_KT_ROW_META 4
 
+// Q6_0: blocks of 32 values with a half scale each, the code of a value is 4 bits of qs and 2 of
+// qh, minus 32. The kernels step through a row 256 values at a time: eight blocks.
+#define QK6_0 32
+typedef struct {
+  half d;                 // delta
+  uint8_t qh[QK6_0 / 4];  // 5+6-th bit of quants
+  uint8_t qs[QK6_0 / 2];  // nibbles / quants
+} block_q6_0;
+static_assert(sizeof(block_q6_0) == sizeof(half) + QK6_0 / 2 + QK6_0 / 4, "wrong q6_0 block size/padding");
+typedef struct {
+  block_q6_0 b[QK_K / QK6_0];
+} block_q6_0_x8;
+static_assert(sizeof(block_q6_0_x8) == QK_K / QK6_0 * sizeof(block_q6_0), "wrong q6_0 step size/padding");
+#define Q6_0_ROW_META 0
+#define Q6_0_ALIGNMENT 2
+
+// Q8_KV: no blocks. A row is a float scale, 4 bytes that ik's CPU dot products use (the sum of
+// the row's codes; nothing here reads them) and one int8 a value, read as 32-bit words.
+typedef struct {
+  int8_t qs[QK_K];
+} block_q8_kv;
+static_assert(sizeof(block_q8_kv) == QK_K, "wrong q8_kv step size/padding");
+#define Q8_KV_ROW_META 8
+#define Q8_KV_ALIGNMENT 4
+
 // The lookups below read the tables as 32-bit words.
 alignas(16) static const __device__ int8_t iqk_iq2nl_values[8] = {-31, -13, 1, 17, -26, -8, 6, 22};
 
@@ -268,6 +298,19 @@ alignas(16) static const __device__ int8_t iqk_iq6nl_values[128] = {
 static __device__ __forceinline__ int iqk_get_int_from_table_bytes(const uint8_t* idx, const int8_t* values) {
   const uint8_t* v = (const uint8_t*)values;
   return v[idx[0]] | (v[idx[1]] << 8) | (v[idx[2]] << 16) | (v[idx[3]] << 24);
+}
+
+// Q6_0: the eight values that word j (0...3) of a block's qs holds, as int8 (the code minus 32):
+// .x the values 4 j ... 4 j + 3 (low nibbles), .y the values 16 + 4 j ... 19 + 4 j (high nibbles),
+// each with its two bits of qh. One definition for the vector kernel and the MMQ tile loader.
+static __device__ __forceinline__ int2 iqk_q6_0_values(const block_q6_0* bq6, const int j) {
+  const uint16_t* ql = (const uint16_t*)bq6->qs + 2 * j;
+  const uint16_t* qh = (const uint16_t*)bq6->qh + 2 * (j % 2);
+  const uint32_t vl = ql[0] | (uint32_t(ql[1]) << 16);
+  const uint32_t vh = (qh[0] | (uint32_t(qh[1]) << 16)) >> 4 * (j / 2);
+  return make_int2(
+      __vsub4(((vl >> 0) & 0x0F0F0F0F) | ((vh << 4) & 0x30303030), 0x20202020),
+      __vsub4(((vl >> 4) & 0x0F0F0F0F) | ((vh << 2) & 0x30303030), 0x20202020));
 }
 
 // The trellis types have no code table: a group's index (plus 4096) seeds a 32-bit generator
