@@ -17,6 +17,7 @@
 #pragma once
 
 #include "../ggml-common.h"
+#include "../iqk_types.cuh"
 #include "common.cuh"
 
 namespace sglang {
@@ -49,6 +50,9 @@ struct Format<219> {
   }
 };
 
+// The matmul kernels read the same row: the block of iqk_types.cuh.
+static_assert(Format<219>::kBlockBytes == sizeof(block_iq1_s_r4_row) && Format<219>::kRowMeta == IQ1_S_R4_ROW_META);
+
 template <>
 struct Format<229> {
   static constexpr int kBlock = 32;
@@ -67,6 +71,8 @@ struct Format<229> {
     iq1s_group(index, delta, dl, v);
   }
 };
+
+static_assert(Format<229>::kBlockBytes == sizeof(block_iq1_m_r4_row) && Format<229>::kRowMeta == IQ1_M_R4_ROW_META);
 
 }  // namespace dequant
 }  // namespace gguf

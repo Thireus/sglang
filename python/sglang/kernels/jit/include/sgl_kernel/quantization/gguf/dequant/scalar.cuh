@@ -75,6 +75,7 @@ struct Format<399> {
 static_assert(Format<133>::kBlockBytes == sizeof(block_q6_0) && Format<133>::kRowMeta == Q6_0_ROW_META);
 static_assert(Format<133>::kBlock == QK6_0 && Format<151>::kRowMeta == Q8_KV_ROW_META);
 static_assert(Format<151>::kBlockBytes * QK_K == Format<151>::kBlock * sizeof(block_q8_kv));
+static_assert(Format<399>::kBlockBytes == sizeof(block_q8_k_r8_row) && Format<399>::kRowMeta == Q8_K_R8_ROW_META);
 
 }  // namespace dequant
 }  // namespace gguf

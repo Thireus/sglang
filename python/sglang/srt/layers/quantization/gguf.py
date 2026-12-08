@@ -371,8 +371,9 @@ def fused_moe_gguf(
     native_vec = native_mmq = frozenset()
     if qweight_type in JIT_DEQUANT_TYPES or qweight_type2 in JIT_DEQUANT_TYPES:
         native_vec, native_mmq = native_vec_types(), native_mmq_types()
-        # a Q6_0 or Q8_KV row is any multiple of 32 values, the kernels take whole
-        # steps of 256: experts of another width stay on dequantise-and-multiply
+        # a row of a type with blocks of 32 or 64 values is any multiple of that wide,
+        # the kernels take whole steps of 256: experts of another width stay on
+        # dequantise-and-multiply
         part = {
             t
             for t, w in ((qweight_type, w1), (qweight_type2, w2))

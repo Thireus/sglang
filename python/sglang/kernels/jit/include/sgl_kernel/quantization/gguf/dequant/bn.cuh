@@ -13,6 +13,7 @@
 // dequantiser and this one return scale * code.
 #pragma once
 
+#include "../iqk_types.cuh"
 #include "common.cuh"
 
 namespace sglang {
@@ -59,6 +60,11 @@ struct Format<135> {
     }
   }
 };
+
+// The matmul kernels read the same blocks (iqk_types.cuh).
+static_assert(Format<134>::kBlockBytes == sizeof(block_iq1_bn) && Format<134>::kRowMeta == IQ1_BN_ROW_META);
+static_assert(Format<135>::kBlockBytes == sizeof(block_iq2_bn) && Format<135>::kRowMeta == IQ2_BN_ROW_META);
+static_assert(Format<134>::kBlock == QK_IQ1BN && Format<135>::kBlock == QK_IQ1BN);
 
 }  // namespace dequant
 }  // namespace gguf
