@@ -61,6 +61,11 @@ class TestManifestRules(CustomTestCase):
         and two types side by side."""
         for w13, w2 in (
             (137, 137),
+            (138, 138),
+            (139, 139),
+            (140, 140),
+            (141, 141),
+            (138, 137),
             (156, 156),
             (157, 157),
             (156, 157),
@@ -99,6 +104,15 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(157, 2304), 776)
         self.assertEqual(cold_row_bytes(137, 5120), 1520)
         self.assertEqual(cold_row_bytes(137, 2304), 684)
+        # the wider K family: no header either, blocks of 110, 144, 176 and 212 bytes
+        self.assertEqual(cold_row_bytes(138, 5120), 2200)
+        self.assertEqual(cold_row_bytes(138, 2304), 990)
+        self.assertEqual(cold_row_bytes(139, 5120), 2880)
+        self.assertEqual(cold_row_bytes(139, 2304), 1296)
+        self.assertEqual(cold_row_bytes(140, 5120), 3520)
+        self.assertEqual(cold_row_bytes(140, 2304), 1584)
+        self.assertEqual(cold_row_bytes(141, 5120), 4240)
+        self.assertEqual(cold_row_bytes(141, 2304), 1908)
         # the trellis types: a 4-byte float a row
         self.assertEqual(cold_row_bytes(153, 5120), 1364)
         self.assertEqual(cold_row_bytes(153, 2304), 616)

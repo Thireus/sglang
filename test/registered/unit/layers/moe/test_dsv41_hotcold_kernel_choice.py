@@ -136,6 +136,30 @@ class TestColdKernelChoice(CustomTestCase):
         with self.assertRaises(RuntimeError):
             self._sel(4096, 22, built=frozenset(), SGLANG_HOTCOLD_COLD_KERNEL="mmq")
 
+    def test_the_wider_k_family(self):
+        """IQ3_K, IQ4_K, IQ5_K and IQ6_K choose as IQ2_K does: the vector kernel up to the
+        MMQ threshold, MMQ above, the dequantise path when the switch leaves one out."""
+        family = (138, 139, 140, 141)
+        built = BUILT | set(family)
+        none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
+        for qtype in family:
+            self.assertEqual(
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+            )
+            self.assertEqual(self._sel(65, qtype, built), "mmq")
+            self.assertEqual(self._sel(65, qtype), "vec")  # no MMQ build for it
+            with self.assertRaises(RuntimeError):
+                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            for n in (1, 64, 65, 4096):
+                self.assertEqual(self._sel(n, qtype, built, **none), "dequant")
+        keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ3_K")
+        self.assertEqual(self._sel(6, 138, built, **keep), "vec")
+        self.assertEqual(self._sel(65, 138, built, **keep), "mmq")
+        self.assertEqual(self._sel(6, 139, built, **keep), "dequant")
+        with _env(**keep), patch.object(hc, "_mmq_types", lambda: built):
+            self.assertEqual(hc.cold_dequant_types(138, 141), {141})
+            self.assertEqual(hc.cold_dequant_types(138, 22), frozenset())
+
     def test_the_ik_types_with_kernels_of_their_own(self):
         """IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ2_KT, IQ3_KT, IQ1_KT: the
         vector kernel up to the MMQ threshold and MMQ above; a type

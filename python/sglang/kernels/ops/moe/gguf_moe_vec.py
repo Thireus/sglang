@@ -23,6 +23,10 @@ _GGML_VEC_TYPES = frozenset(
 # values, the address a row must start on). ggml_row_size = header + K / 256 * block.
 GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     137: (0, 76, 4),  # IQ2_K
+    138: (0, 110, 2),  # IQ3_K
+    139: (0, 144, 4),  # IQ4_K
+    140: (0, 176, 4),  # IQ5_K
+    141: (0, 212, 4),  # IQ6_K
     144: (4, 136, 4),  # IQ4_KS
     145: (2, 70, 2),  # IQ2_KS
     153: (4, 68, 4),  # IQ2_KT

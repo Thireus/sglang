@@ -29,12 +29,8 @@ namespace sglang {
 namespace gguf {
 namespace dequant {
 
-// ggml-common.h of ik_llama.cpp 7c1deaf3 (iq2nl_values, iq3nl_values, iq4k_values and
-// iq2kl_values are in iqk_types.cuh, shared with the matmul kernels).
-static const __device__ int8_t iq5nl_values[64] = {
-    -126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36,  -30,  -24,  -18, -12, -6,  -1,  5,   11,  17,  23,  29,
-    36,   43,   51,   59,  68,  77,  87,  97,  109, 121, -124, -112, -101, -90, -81, -72, -63, -55, -48, -41, -34, -28,
-    -22,  -16,  -10,  -4,  1,   7,   13,  19,  25,  31,  38,   45,   53,   61,  70,  79,  89,  99,  111, 123};
+// The value tables (iq2nl_values, iq3nl_values, iq4k_values, iq5nl_values and iq2kl_values of
+// ggml-common.h, ik_llama.cpp 7c1deaf3) are in iqk_types.cuh, shared with the matmul kernels.
 
 // ---------------------------------------------------------------------------------------- K
 
@@ -134,7 +130,7 @@ struct Format<140> {
     const int sl = blk[8 + 2 * i64 + hi];
     const int ls = (t ? sl >> 4 : sl & 0x0F) | (((sh << 4) >> (2 * c)) & 0x30);
     const float dl = d * static_cast<float>(ls - 32);
-    const int8_t* values = iq5nl_values + (((extra >> (4 * i64 + c)) & 1) << 5);
+    const int8_t* values = iqk_iq5nl_values + (((extra >> (4 * i64 + c)) & 1) << 5);
     const int j0 = 16 * t + 8 * (u & 1);
     const uint8_t* qs = blk + 16 + 32 * i64 + j0;
     const uint8_t* qh = blk + 144 + j0;
@@ -155,7 +151,9 @@ struct Format<141> {
   static constexpr int kRowMeta = 0;
 
   __device__ static __forceinline__ void unit(const uint8_t*, const uint8_t* blk, int u, float* v) {
-    // A_IQ6K, B_IQ6K, C_IQ6K, D_IQ6K and S_IQ6K of ggml-common.h
+    // A_IQ6K, B_IQ6K, C_IQ6K, D_IQ6K and S_IQ6K of iqk_quantize.cpp: ik's dequantize_row_iq6_k
+    // evaluates the cubic itself; its matmul kernels, and the ones here, multiply by the cubic
+    // rounded to an integer (iqk_iq6nl_values), so the two differ by at most half a step a value.
     constexpr float kA = -127.f;
     constexpr float kB = 6.2568f;
     constexpr float kC = 0.11218f;
@@ -277,7 +275,7 @@ struct Format<152> {
     const int h = (u >> 2) & 1;
     const int s = blk[2 * i64 + h];
     const float dl = d * static_cast<float>((s & 254) - 127);
-    const int8_t* values = iq5nl_values + ((s & 1) << 5);
+    const int8_t* values = iqk_iq5nl_values + ((s & 1) << 5);
     const int l0 = 8 * (u & 3);
     const uint8_t* qs = blk + 8 + 32 * i64 + l0;
     const uint8_t* qh = blk + 136 + l0;
@@ -346,6 +344,10 @@ struct Format<157> {
 
 // The types that also have matmul kernels: one layout, the blocks of iqk_types.cuh.
 static_assert(Format<137>::kBlockBytes == sizeof(block_iq2_k) && Format<137>::kRowMeta == IQ2_K_ROW_META);
+static_assert(Format<138>::kBlockBytes == sizeof(block_iq3_k) && Format<138>::kRowMeta == IQ3_K_ROW_META);
+static_assert(Format<139>::kBlockBytes == sizeof(block_iq4_k) && Format<139>::kRowMeta == IQ4_K_ROW_META);
+static_assert(Format<140>::kBlockBytes == sizeof(block_iq5_k) && Format<140>::kRowMeta == IQ5_K_ROW_META);
+static_assert(Format<141>::kBlockBytes == sizeof(block_iq6_k) && Format<141>::kRowMeta == IQ6_K_ROW_META);
 static_assert(Format<144>::kBlockBytes == sizeof(block_iq4_ks) && Format<144>::kRowMeta == IQ4_KS_ROW_META);
 static_assert(Format<145>::kBlockBytes == sizeof(block_iq2_ks) && Format<145>::kRowMeta == IQ2_KS_ROW_META);
 static_assert(Format<156>::kBlockBytes == sizeof(block_iq3_ks) && Format<156>::kRowMeta == IQ3_KS_ROW_META);

@@ -2345,10 +2345,15 @@ class Envs:
     # shape takes the dequantise path whatever this says. The kernels round the
     # activations to 8 bits a 32 values, as the classic types' kernels do, so the
     # two paths do not give the same bits.
+    # IQ3_K, IQ4_K, IQ5_K and IQ6_K, the wider members of IQ2_K's family, are such
+    # types too. IQ6_K's kernels multiply ik's int8 value table, its dequantise path
+    # the unrounded cubic of ik's dequantiser: the two differ by that rounding as well.
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
     # input and dequantise-and-multiply above: the vector kernel costs a pass over
     # the packed matrix a row, the dequantise path one pass and a dense matmul.
+    # While this is not set, IQ5_K and IQ6_K stop at 8 rows: their longer rows cross
+    # over earlier. Set, it is the one limit of every type.
     SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2

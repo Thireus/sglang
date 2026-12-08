@@ -244,6 +244,23 @@ def native_mmq_types() -> frozenset:
     return native_vec_types() & _MMQ_IK_TYPES
 
 
+# A dense layer's row limit for the types whose packed rows are long enough that one
+# dequantise and a dense matmul win before the common limit: IQ5_K and IQ6_K (176 and
+# 212 bytes a 256 values) cross over near 10 rows of input on a 5120 x 5120 matrix
+# (RTX 5090). Used while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS is not set.
+_NATIVE_VEC_DEFAULT_MAX_ROWS = {140: 8, 141: 8}
+
+
+def native_vec_max_rows(qweight_type: int) -> int:
+    """Rows of input up to which a dense layer of this ik type runs the vector
+    kernel: SGLANG_GGUF_NATIVE_VEC_MAX_ROWS when it is set (one limit for every
+    type), else the type's own default."""
+    limit = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
+    if limit.is_set():
+        return limit.get()
+    return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+
+
 def ggml_moe_get_block_size(qweight_type: int) -> int:
     # MOE_X in the CUDA/MUSA GGUF MMQ kernels is 4. The released wheel's
     # Tensor-free metadata operator has no catch-all dispatch registration.
@@ -291,8 +308,8 @@ def fused_mul_mat_gguf(
         y = x @ weight.T
     elif qweight_type in JIT_DEQUANT_TYPES:
         if (
-            x.shape[0] <= envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
-            and qweight_type in native_vec_types()
+            qweight_type in native_vec_types()
+            and x.shape[0] <= native_vec_max_rows(qweight_type)
             and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
         ):
             # an ik type with a vector kernel, at a decode-size batch: multiplied

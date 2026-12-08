@@ -14,6 +14,8 @@
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq3_ks_id.cu: load_tiles_iq3_ks;
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_kl_id.cu: load_tiles_iq2_kl;
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_k_id.cu: load_tiles_iq2_k;
+//   ggml/src/ggml-cuda/template-instances/mmq-instance-iq{3,4,5,6}_k_id.cu: load_tiles_iq3_k,
+//     load_tiles_iq4_k, load_tiles_iq5_k, load_tiles_iq6_k;
 //   ggml/src/ggml-cuda/template-instances/mmq-instance-iq{1,2,3}_kt_id.cu: load_tiles_iq1_kt,
 //     load_tiles_iq2_kt, load_tiles_iq3_kt (whole blocks of 256 only).
 // Only the NVIDIA int8-MMA branches are kept (sm_80+, built for SM120 here).
@@ -30,6 +32,10 @@
 //   - IQ2_S and IQ2_K always take the dequant-exact block-16 path (load_tiles_iq2_s / load_tiles_iq2_k
 //     + m16n8k16): ik's requant paths (load_tiles_iq2_s_q8 for mmq_x >= 40, load_tiles_iq2_k_q8 for
 //     mmq_x >= 48) re-round the weights and are not ported;
+//   - IQ3_K (138), IQ4_K (139), IQ5_K (140) and IQ6_K (141) take the same exact block-16 path
+//     (16 fp32 scales a row, m16n8k16): ik's requant loaders (load_tiles_iq{3,4,5}_k_q8) are not
+//     ported, and IQ6_K's scales are multiplied into fp32 at load instead of ik's Q6_K tile; its
+//     values are ik's int8 table, where ik's dequantize_row_iq6_k evaluates the unrounded cubic;
 //   - IQ2_KT takes the scale of ik's dequantize_row_iq2_kt (what the dequantise kernel
 //     reproduces): ik's matmul kernels multiply this type's row scale by 1.05 more.
 #pragma once
@@ -299,6 +305,198 @@ static __device__ __forceinline__ void load_tiles_iq2_k(
 
     x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * (((bxi->scales[kqsx] >> 0) & 0xf) - 8);
     x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * (((bxi->scales[kqsx] >> 4) & 0xf) - 8);
+  }
+}
+
+// IQ3_K: the block-16 tile of IQ2_K; block scale x +-(2 x (4-bit magnitude) + 1). Fields of 16
+// bits: a 110-byte block keeps a 2-byte address only.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq3_k(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  constexpr int qstep = 8;
+  const int kqsx = threadIdx.x % qstep;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+    int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq3_k* bxi = (const block_iq3_k*)(x + (int64_t)i * stride) + kbx0;
+
+    const float d = __half2float(bxi->d);
+
+    uint16_t extra = bxi->extra >> (kqsx / 4);
+    uint32_t extra32[2] = {uint32_t(extra & 0xff) * 0x01010101, uint32_t(extra >> 8) * 0x01010101};
+    int qh = mmq_get_int_b2(bxi->qh, kqsx);
+
+#pragma unroll
+    for (int l = 0; l < qstep / 4; ++l) {
+      const int ql = mmq_get_int_b2(bxi->qs, kqsx + qstep * l);
+      uint32_t val1 = ((ql >> 0) & 0x33333333) | ((extra32[l] << 3) & 0x88888888) | ((qh << 2) & 0x04040404) |
+                      ((qh << 4) & 0x40404040);
+      uint32_t val2 = ((ql >> 2) & 0x33333333) | ((extra32[l] << 1) & 0x88888888) | ((qh << 1) & 0x04040404) |
+                      ((qh << 3) & 0x40404040);
+      int2 v1 = iqk_get_int_from_table_16(val1, iqk_iq3nl_values);
+      int2 v2 = iqk_get_int_from_table_16(val2, iqk_iq3nl_values);
+
+      qh >>= 4;
+
+      x_qs[i * kTileXK_Q3_K + kqsx + 32 * l + 0] = v1.x;
+      x_qs[i * kTileXK_Q3_K + kqsx + 32 * l + 8] = v2.x;
+      x_qs[i * kTileXK_Q3_K + kqsx + 32 * l + 16] = v1.y;
+      x_qs[i * kTileXK_Q3_K + kqsx + 32 * l + 24] = v2.y;
+    }
+
+    const uint16_t sh = bxi->scales_h >> 2 * kqsx;
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * ((2 * (bxi->scales_l[kqsx] & 0xf) + 1) * (sh & 1 ? -1 : 1));
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * ((2 * (bxi->scales_l[kqsx] >> 4) + 1) * (sh & 2 ? -1 : 1));
+  }
+}
+
+// IQ4_K: block scale x (6-bit scale - 32); the table bit of a 16 values is a packed byte add
+// (the shifted half of the iq4k table is the first half plus 4).
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq4_k(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  constexpr int qstep = 8;
+  const int kqsx = threadIdx.x % qstep;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+    int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq4_k* bxi = (const block_iq4_k*)(x + (int64_t)i * stride) + kbx0;
+    const uint16_t extra = bxi->extra >> 2 * kqsx;
+
+    const int add_l = 0x04040404 & -(extra & 1);
+    const int add_h = 0x04040404 & -((extra >> 1) & 1);
+
+#pragma unroll
+    for (int l = 0; l < qstep / 2; ++l) {
+      const int q4 = mmq_get_int_b4(bxi->qs, (qstep / 2) * kqsx + l);
+      const int2 v = iqk_get_int_from_table_16(q4, iqk_iq4k_values);
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + l + 0] = v.x + add_l;
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + l + 4] = v.y + add_h;
+    }
+
+    const uint8_t sh = bxi->scales_h[kqsx / 2] >> 4 * (kqsx % 2);
+    const int ls1 = ((bxi->scales_l[kqsx] & 0xf) | ((sh << 4) & 0x30)) - 32;
+    const int ls2 = ((bxi->scales_l[kqsx] >> 4) | ((sh << 2) & 0x30)) - 32;
+
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * ls1;
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * ls2;
+  }
+}
+
+// IQ5_K: block scale x (6-bit scale - 32); the fifth code bit (qh) and the table bit are part of
+// the index into the 64-entry iq5nl table.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq5_k(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  constexpr int qstep = 8;
+  const int kqsx = threadIdx.x % qstep;
+
+  uint32_t aux32[2];
+  const uint8_t* aux8 = (const uint8_t*)aux32;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+    int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq5_k* bxi = (const block_iq5_k*)(x + (int64_t)i * stride) + kbx0;
+
+    int qh = mmq_get_int_b4(bxi->qh, kqsx);
+    uint16_t extra = bxi->extra >> (kqsx / 4);
+
+#pragma unroll
+    for (int l = 0; l < qstep / 2; ++l) {
+      const int ql = mmq_get_int_b4(bxi->qs, kqsx + qstep * l);
+      aux32[0] = ((ql >> 0) & 0x0f0f0f0f) | ((qh & 0x01010101) << 4) | ((extra & 1) * 0x20202020);
+      aux32[1] = ((ql >> 4) & 0x0f0f0f0f) | ((qh & 0x02020202) << 3) | ((extra & 4) * 0x08080808);
+      qh >>= 2;
+      extra >>= 4;
+
+      x_qs[i * kTileXK_Q3_K + kqsx + 16 * l + 0] = iqk_get_int_from_table_bytes(aux8 + 0, iqk_iq5nl_values);
+      x_qs[i * kTileXK_Q3_K + kqsx + 16 * l + 8] = iqk_get_int_from_table_bytes(aux8 + 4, iqk_iq5nl_values);
+    }
+
+    const uint8_t sh = bxi->scales_h[kqsx / 2] >> 4 * (kqsx % 2);
+    const int ls1 = ((bxi->scales_l[kqsx] & 0xf) | ((sh << 4) & 0x30)) - 32;
+    const int ls2 = ((bxi->scales_l[kqsx] >> 4) | ((sh << 2) & 0x30)) - 32;
+
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * ls1;
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * ls2;
+  }
+}
+
+// IQ6_K: block scale x the int8 scale of a 16 values, multiplied into fp32 here (ik keeps the
+// int8 scales for its Q6_K tile product); two high code bits a value (qh), the table bit part of
+// the index into the 128-entry int8 table.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq6_k(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  constexpr int qstep = 8;
+  const int kqsx = threadIdx.x % qstep;
+
+  int qh[2];
+  uint32_t aux32[2];
+  const uint8_t* aux8 = (const uint8_t*)aux32;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+    int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq6_k* bxi = (const block_iq6_k*)(x + (int64_t)i * stride) + kbx0;
+
+    const float d = __half2float(bxi->d);
+    uint16_t extra = bxi->extra >> (kqsx / 4);
+
+    qh[0] = mmq_get_int_b4(bxi->qh, kqsx + 0);
+    qh[1] = mmq_get_int_b4(bxi->qh, kqsx + 8);
+
+#pragma unroll
+    for (int l = 0; l < qstep / 2; ++l) {
+      const int ql = mmq_get_int_b4(bxi->qs, kqsx + qstep * l);
+      aux32[0] = ((ql >> 0) & 0x0f0f0f0f) | ((qh[l / 2] & 0x03030303) << 4) | ((extra & 1) * 0x40404040);
+      aux32[1] = ((ql >> 4) & 0x0f0f0f0f) | ((qh[l / 2] & 0x0c0c0c0c) << 2) | ((extra & 4) * 0x10101010);
+      qh[l / 2] >>= 4;
+      extra >>= 4;
+
+      x_qs[i * kTileXK_Q3_K + kqsx + 16 * l + 0] = iqk_get_int_from_table_bytes(aux8 + 0, iqk_iq6nl_values);
+      x_qs[i * kTileXK_Q3_K + kqsx + 16 * l + 8] = iqk_get_int_from_table_bytes(aux8 + 4, iqk_iq6nl_values);
+    }
+
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * bxi->scales[2 * kqsx + 0];
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * bxi->scales[2 * kqsx + 1];
   }
 }
 
@@ -746,6 +944,31 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
     vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
+
+// The wider K family: the block-16 tile and products of IQ2_K.
+#define SGLANG_MMQ_TRAITS_K16(type_id, block, alignment, loader)                                        \
+  template <>                                                                                           \
+  struct MmqTraits<type_id> {                                                                           \
+    static constexpr int kTileXK = kTileXK_Q3_K;                                                        \
+    static constexpr int kRowMeta = 0;                                                                  \
+    static constexpr int kBlockBytes = sizeof(block);                                                   \
+    static constexpr int kAlignment = alignment;                                                        \
+    template <int mmq_y, bool need_check>                                                               \
+    static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
+      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+    }                                                                                                   \
+    template <int mmq_x, int mmq_y>                                                                     \
+    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
+      vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                           \
+    }                                                                                                   \
+  }
+
+SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ3_K_ID, block_iq3_k, IQ3_K_ALIGNMENT, load_tiles_iq3_k);
+SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ4_K_ID, block_iq4_k, IQ4_K_ALIGNMENT, load_tiles_iq4_k);
+SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ5_K_ID, block_iq5_k, IQ5_K_ALIGNMENT, load_tiles_iq5_k);
+SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ6_K_ID, block_iq6_k, IQ6_K_ALIGNMENT, load_tiles_iq6_k);
+
+#undef SGLANG_MMQ_TRAITS_K16
 
 #define SGLANG_MMQ_TRAITS_KT(type_id, block, loader)                                                    \
   template <>                                                                                           \

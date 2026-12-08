@@ -29,6 +29,14 @@ and the zero-sign offset on a source with many exact zeros, and, when the direct
 has ``ik_154_repaired_E8.pt`` (the IQ3_KT experts after tools/zero-sign-repair), that
 the repaired signs are read by the kernels as by the dequantiser. Without it the
 offset is checked on a random source quantised through ``IK_LIBGGML`` when that is set.
+
+The wider K family, IQ3_K (138), IQ4_K (139), IQ5_K (140) and IQ6_K (141), runs the same
+cases. IQ6_K is the one type whose reference is not the dequantise kernel's output: ik's
+dequantize_row_iq6_k (and that kernel) evaluates a cubic of the 6-bit code in fp32, its
+matmul kernels multiply the cubic rounded to an int8. ``kernel_weights`` decodes IQ6_K
+rows with that table; ``test_iq6_k_values_are_the_rounded_cubic`` holds the same decode
+with the cubic equal to the dequantise kernel bit for bit and the table equal to the
+rounded cubic, so the two paths differ by that rounding and by nothing else.
 """
 
 import math
@@ -70,6 +78,13 @@ register_cuda_ci(est_time=600, stage="nightly", runner_config="1-gpu-large")
 # IQ3_KS, IQ2_KL, IQ2_K, then the trellis types IQ2_KT, IQ3_KT, IQ1_KT
 TYPES = (156, 157, 137, 153, 154, 158)
 HIDDEN, INTER = 5120, 2304
+# and the wider K family IQ3_K, IQ4_K, IQ5_K, IQ6_K: a block carries its own half scale, as
+# IQ2_K's. Their values times their sub-block scales are larger than IQ2_K's: the exact case
+# keeps this share of the 32-value runs of activations (as EXACT_ACTIVE does for IQ2_KT).
+K_FAMILY = (138, 139, 140, 141)
+K_EXACT_ACTIVE = {139: 0.5, 140: 0.5, 141: 0.0625}
+TYPES += K_FAMILY
+IQ6_K = 141
 TOKENS = (1, 6, 18, 54, 2048)
 # (K, N): one block and one row, one block and a height off the 128-row MMQ tile,
 # the two projections of a DeepSeek-V4 cold expert
@@ -113,7 +128,8 @@ def packed_rows(qtype, shape, k, gen, exact=False):
     flat = packed.view(-1, rb)
     n = flat.shape[0]
     blocks = k // 256
-    count = n * blocks if qtype == 137 else n
+    in_block = meta == 0  # the K family: the scale is the first field of every block
+    count = n * blocks if in_block else n
     if exact:
         scale = EXACT_WEIGHT_SCALE
         if qtype == 154:  # the kernels multiply the row scale by 1.01 first
@@ -131,8 +147,8 @@ def packed_rows(qtype, shape, k, gen, exact=False):
         flat[:, 0:4] = d.float().view(torch.uint8).view(n, 4)
         return packed
     half = d.to(torch.float16).view(torch.uint8)
-    if qtype == 137:  # the scale is the first field of every block
-        flat.view(n, blocks, 76)[..., 0:2] = half.view(n, blocks, 2)
+    if in_block:
+        flat.view(n, blocks, rb // blocks)[..., 0:2] = half.view(n, blocks, 2)
     else:  # the row header
         flat[:, 0:2] = half.view(n, 2)
     return packed
@@ -142,6 +158,53 @@ def dequant(w, qtype, dtype=torch.float32):
     """The dequantise kernel's weights for packed rows [..., N, row_bytes]."""
     rows = w.reshape(-1, w.shape[-1]).contiguous()
     return gguf_dequantize(rows, qtype, dtype).view(*w.shape[:-1], -1)
+
+
+def _iq6k_tables():
+    """The 128 values of IQ6_K, fp32: as ik's dequantize_row_iq6_k computes them (the
+    cubic A + q (B + q (-C + q D)) of the code q, each multiply-add rounded once, plus
+    1 in the shifted half) and as its matmul kernels read them (iq6nl_values, int8)."""
+    f = lambda a, b, c: np.float32(a * b + c).astype(np.float64)  # one fp32 fma
+    q = np.arange(64, dtype=np.float64)
+    a, b, c, d = (
+        np.float64(np.float32(v)) for v in (-127.0, 6.2568, 0.11218, 0.0011972)
+    )
+    poly = f(q, f(q, f(q, d, -c), b), a)
+    cubic = np.concatenate([poly, np.float32(poly + 1.0)]).astype(np.float32)
+    table = np.rint(cubic)
+    return torch.from_numpy(cubic).cuda(), torch.from_numpy(table).cuda()
+
+
+def iq6k_decode(w, values):
+    """IQ6_K rows [..., N, row_bytes] -> fp32 [..., N, K] with the 128 ``values``:
+    (half d x int8 scale of the 16 values) x values[6-bit code + 64 x table bit]."""
+    rows = w.reshape(-1, w.shape[-1])
+    n, blocks = rows.shape[0], rows.shape[1] // 212
+    b = rows.view(n, blocks, 212)
+    d = b[..., 0:2].contiguous().view(torch.float16).float()
+    extra = b[..., 2].int() | (b[..., 3].int() << 8)
+    scales = b[..., 4:20].contiguous().view(torch.int8).float()
+    qs = b[..., 20:148].int().view(n, blocks, 4, 2, 16)
+    qh = b[..., 148:212].int().view(n, blocks, 2, 2, 16)
+    quarter = torch.arange(4, device=w.device)
+    out = torch.empty(n, blocks, 4, 4, 16, device=w.device)
+    for i64 in range(4):  # 64 values: 32 bytes of qs, 4 bits a byte of qh
+        hb = qh[:, :, i64 >> 1] >> (4 * (i64 & 1))
+        lo = (qs[:, :, i64] & 0x0F) | ((hb & 3) << 4)
+        hi = (qs[:, :, i64] >> 4) | ((hb & 0x0C) << 2)
+        code = torch.cat([lo, hi], dim=2)  # the four 16-value quarters
+        shifted = (extra[..., None] >> (4 * i64 + quarter)) & 1
+        dl = d * scales[:, :, 4 * i64 : 4 * i64 + 4]
+        out[:, :, i64] = dl[..., None] * values[code + 64 * shifted[..., None]]
+    return out.view(*w.shape[:-1], blocks * 256)
+
+
+def kernel_weights(w, qtype, dtype=torch.float32):
+    """The weights the matmul kernels multiply: the dequantise kernel's, except for
+    IQ6_K, whose kernels read ik's int8 table (the module docstring)."""
+    if qtype != IQ6_K:
+        return dequant(w, qtype, dtype)
+    return iq6k_decode(w, _iq6k_tables()[1]).to(dtype)
 
 
 def q8_1(x):
@@ -263,9 +326,10 @@ class TestGgufMoeIkNative(CustomTestCase):
             checked = exact = 0
             for k, n in SHAPES:
                 w = packed_rows(qtype, (EXPERTS, n), k, gen, exact=True)
-                weights = dequant(w, qtype)
+                weights = kernel_weights(w, qtype)
+                active = EXACT_ACTIVE.get(qtype, K_EXACT_ACTIVE.get(qtype, 1.0))
                 for tokens in TOKENS:
-                    x = exact_activations(tokens, k, gen, EXACT_ACTIVE.get(qtype, 1.0))
+                    x = exact_activations(tokens, k, gen, active)
                     self.assertTrue(torch.equal(q8_1(x), x.double()))
                     ids = routes(tokens, EXPERTS, TOP_K, gen)
                     ref = reference(x, weights, ids, TOP_K)
@@ -292,7 +356,7 @@ class TestGgufMoeIkNative(CustomTestCase):
 
     def _check_real(self, qtype, w, k, tokens_list, gen, label):
         """Real-valued activations through both kernels of packed experts ``w``."""
-        weights = dequant(w, qtype)
+        weights = kernel_weights(w, qtype)
         weights16 = dequant(w, qtype, torch.bfloat16)
         n, top_k = w.shape[1], min(TOP_K, w.shape[0])
         worst = {"float": 0.0, "nmse": 0.0}
@@ -368,7 +432,7 @@ class TestGgufMoeIkNative(CustomTestCase):
         and through the dequantise kernel, and the values both write where the source
         is an exact zero. w uint8 [N, row_bytes], source fp32 [N, K]."""
         n, k = source.shape
-        weights = dequant(w, qtype)
+        weights = kernel_weights(w, qtype)
         src = source.double()
         mean_abs = float(src.abs().mean())
         zero = source == 0
@@ -401,6 +465,9 @@ class TestGgufMoeIkNative(CustomTestCase):
             f"zeros / mean|x| native {zero_native:+.6f} dequantise {zero_same:+.6f} "
             f"(all zeros {zero_dq:+.6f}); rows with a positive summed error {rows_pos:.3f}"
         )
+        if qtype == IQ6_K:  # the dequantise path's own offset: the unrounded cubic
+            served = float((dequant(w, qtype).double() - src).mean()) / mean_abs
+            print(f"{label}: offset of the dequantise kernel's values {served:+.6f}")
         self.assertLessEqual(abs(offset_native - offset_dq), 5e-6, label)
         self.assertLessEqual(abs(zero_native - zero_same), 5e-6, label)
         return offset_dq, zero_dq
@@ -453,6 +520,30 @@ class TestGgufMoeIkNative(CustomTestCase):
             )
 
     @torch.inference_mode()
+    def test_iq6_k_values_are_the_rounded_cubic(self):
+        """IQ6_K: the kernels' int8 table is the dequantiser's cubic rounded to the nearest
+        integer, and the two paths' weights differ by that rounding only."""
+        if IQ6_K not in TYPES:
+            self.skipTest("IQ6_K is not under test")
+        cubic, table = _iq6k_tables()
+        self.assertTrue(torch.equal(table[64:], table[:64] + 1))
+        self.assertLessEqual(float((cubic - table).abs().max()), 0.5)
+        gen = torch.Generator(device="cuda").manual_seed(164)
+        for k, n in ((256, 200), (HIDDEN, 384)):
+            w = packed_rows(IQ6_K, (2, n), k, gen)
+            served = dequant(w, IQ6_K)
+            # this file's decode of the layout, with the cubic: the dequantise kernel's bits
+            self.assertTrue(torch.equal(iq6k_decode(w, cubic), served))
+            rounded = iq6k_decode(w, table)
+            step = (iq6k_decode(w, torch.ones_like(table))).abs()  # |d x scale|
+            self.assertTrue(
+                bool(((rounded - served).abs() <= 0.5 * step * 1.0001).all())
+            )
+            err = nmse(rounded, served)
+            print(f"IQ6_K K={k}: nmse(int8 table, cubic) {err:.2e}")
+            self.assertLessEqual(err, 1e-4)
+
+    @torch.inference_mode()
     def test_dense_vector_matmul(self):
         """One packed matrix as the single expert of every row: the vector kernel's bits."""
         gen = torch.Generator(device="cuda").manual_seed(160)
@@ -492,11 +583,17 @@ class TestGgufMoeIkNative(CustomTestCase):
         from sglang.srt.layers.quantization import gguf as layer
 
         gen = torch.Generator(device="cuda").manual_seed(161)
-        limit = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
+        common = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
         for qtype in TYPES:
             name = T.by_id(qtype).name
             self.assertIn(qtype, layer.native_vec_types())
             self.assertIn(qtype, layer.native_mmq_types())
+            # the type's own row limit while the variable is not set (IQ5_K and IQ6_K
+            # stop at 8 rows); set, the variable is the limit of every type
+            limit = layer.native_vec_max_rows(qtype)
+            self.assertEqual(limit, 8 if qtype in (140, 141) else common)
+            with envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.override(12):
+                self.assertEqual(layer.native_vec_max_rows(qtype), 12)
             w = packed_rows(qtype, (256,), HIDDEN, gen)
             x = torch.randn(limit + 1, HIDDEN, generator=gen, device="cuda").bfloat16()
             at, above = x[:limit].contiguous(), x
