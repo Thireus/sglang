@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Undo ik_llama.cpp's row-interleaved repacks (``_R4`` / ``_R8``) at load.
+"""Undo ik_llama.cpp's row-interleaved repacks (``_R4`` / ``_R8`` / ``_R16``) at load.
 
 ik_llama.cpp makes a type such as IQ4_KS_R4 by quantising with the base type
-(IQ4_KS) and then regrouping each run of 4 (or 8) rows so that a CPU kernel
+(IQ4_KS) and then regrouping each run of 4 (8, 16) rows so that a CPU kernel
 reads the same block of 4 rows at once (iqk_quantize.cpp ``repack_<type>``).
 Nothing is re-quantised: every bit of the base rows lands somewhere in the
-regrouped rows. A GPU engine serves the base type, so the loader moves the
+regrouped rows (Q8_KV_R8 drops the base row's sum of its quants, which is
+summed again). A GPU engine serves the base type, so the loader moves the
 bits back.
 
 How the inverse is obtained. Each ``_fwd_<type>`` below is a line-by-line
@@ -30,6 +31,8 @@ same tensor in a SPECIAL_SPLIT shard collection when one is mounted.
 from __future__ import annotations
 
 import functools
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Tuple
 
@@ -42,6 +45,7 @@ from sglang.srt.model_loader.gguf_ik.types import (
     GGMLType,
     GGMLTypeError,
     by_id,
+    row_size,
 )
 
 QK_K = 256
@@ -920,6 +924,50 @@ def _fwd_iq2_bn(
     return y
 
 
+def _fwd_iq4_ks_r16(x, t, R=16):
+    # repack_iq4_ks_r16 (iqk_quantize.cpp): 16 rows a group. [float d[16]], then
+    # for each block of 32 values (8 a base block of 256) block_iq4_ks_r16
+    # {scales[16]: the 7-bit scale byte of each row, qs[256]: the 16 bytes of
+    # the 32 values of each row as 4 words, word j of row k at word k + 16 j}.
+    y = [_Sym() for _ in range(R * 140)]
+    for k in range(R):
+        _copy(y, 4 * k, x[k], 0, 4)
+        for ib in range(8):
+            blk = 64 + 272 * ib
+            _put(y, blk + k, x[k][4 + ib])
+            for j in range(4):
+                _copy(y, blk + 16 + 4 * (k + 16 * j), x[k], 12 + 16 * ib + 4 * j, 4)
+    return y
+
+
+def _fwd_iq5_ks_r16(x, t, R=16):
+    # repack_iq5_ks_r16: 16 rows a group. [float d[16]], then for each block of
+    # 32 values block_iq5_ks_r16 {scales[16], qs[256], qh[64]}. The base keeps
+    # the low 4 bits of two blocks of 32 in one byte (block 2i low nibble, 2i+1
+    # high nibble) and one high bit of each of 8 blocks in a qh byte (bit ib);
+    # the repack gives each block of 32 its own 16 bytes of nibbles (values i
+    # and i + 16 in one byte, words as in IQ4_KS_R16) and 4 qh bytes a row.
+    y = [_Sym() for _ in range(R * 172)]
+    for k in range(R):
+        _copy(y, 4 * k, x[k], 0, 4)
+        for ib in range(8):
+            blk = 64 + 336 * ib
+            QS, QH = blk + 16, blk + 16 + 256
+            _put(y, blk + k, x[k][4 + ib])
+            w = [_u(x[k], 12 + 32 * (ib // 2) + 4 * m, 4) for m in range(8)]
+            for m in range(4):
+                if ib % 2 == 0:
+                    v = (w[m] & 0x0F0F0F0F) | ((w[m + 4] & 0x0F0F0F0F) << 4)
+                else:
+                    v = (w[m].shr(4) & 0x0F0F0F0F) | (w[m + 4] & 0xF0F0F0F0)
+                _put(y, QS + 4 * (k + 16 * m), v, 4)
+            h = _Sym()
+            for j in range(8):
+                h = h | ((_u(x[k], 140 + 4 * j, 4).shr(ib) & 0x01010101) << j)
+            _put(y, QH + 4 * k, h, 4)
+    return y
+
+
 _FORWARD: Dict[str, Callable] = {
     "Q4_0_R8": _fwd_q4_0,
     "Q5_0_R4": _fwd_q5_0,
@@ -944,6 +992,62 @@ _FORWARD: Dict[str, Callable] = {
     "IQ4_KS_R4": _fwd_iq4_ks,
     "IQ5_KS_R4": _fwd_iq5_ks,
     "IQ2_BN_R4": _fwd_iq2_bn,
+    "IQ4_KS_R16": _fwd_iq4_ks_r16,
+    "IQ5_KS_R16": _fwd_iq5_ks_r16,
+}
+
+
+# ------------------------------------------- repacks that are plain reshapes
+# Two repacks move whole aligned words and are written directly as reshapes.
+
+
+def _undo_bf16_r16(rows: np.ndarray) -> np.ndarray:
+    # repack_bf16 (BF16_R16): 16 rows a group; for each pair of values ib of a
+    # row, the 16 rows' pairs one after the other: y[32 ib + 2 k + {0, 1}] =
+    # row k [2 ib + {0, 1}]. [G, 16, n] uint32 pairs <- [G, n, 16].
+    G, R, nb = rows.shape
+    w = rows.view(np.uint32).reshape(G, nb // 4, R)
+    return np.ascontiguousarray(w.transpose(0, 2, 1)).view(np.uint8).reshape(G, R, -1)
+
+
+def _do_bf16_r16(rows: np.ndarray) -> np.ndarray:
+    G, R, nb = rows.shape
+    w = rows.view(np.uint32).reshape(G, R, nb // 4)
+    return np.ascontiguousarray(w.transpose(0, 2, 1)).view(np.uint8).reshape(G, R, -1)
+
+
+def _undo_q8_kv_r8(rows: np.ndarray) -> np.ndarray:
+    # repack_q8_KV (Q8_KV_R8): 8 rows a group. [float d[8]] then, for each 16
+    # values ib of a row, 4 runs of 32 bytes: run j holds word j (values 4 j to
+    # 4 j + 3) of rows 0-7. The base row is [float d, int32 sum of its int8
+    # quants, int8 q[n]]: the repack drops the sum, so it is summed again
+    # (iqk_quantize_row_q8_KV writes exactly that sum; 0 for an all-zero row).
+    G, R, nb = rows.shape
+    flat = rows.reshape(G, R * nb)
+    n = nb - 4
+    d = flat[:, : 4 * R].reshape(G, R, 4)
+    q = flat[:, 4 * R :].view(np.uint32).reshape(G, n // 16, 4, R)
+    q = np.ascontiguousarray(q.transpose(0, 3, 1, 2)).view(np.int8).reshape(G, R, n)
+    out = np.empty((G, R, 8 + n), np.uint8)
+    out[:, :, :4] = d
+    out[:, :, 4:8] = q.sum(-1, dtype=np.int32)[..., None].view(np.uint8)
+    out[:, :, 8:] = q.view(np.uint8)
+    return out
+
+
+def _do_q8_kv_r8(rows: np.ndarray) -> np.ndarray:
+    G, R, nb = rows.shape
+    n = nb - 8
+    d = rows[:, :, :4].reshape(G, 4 * R)
+    q = np.ascontiguousarray(rows[:, :, 8:]).view(np.uint32).reshape(G, R, n // 16, 4)
+    q = np.ascontiguousarray(q.transpose(0, 2, 3, 1)).view(np.uint8).reshape(G, -1)
+    return np.concatenate([d, q], axis=-1).reshape(G, R, 4 + n)
+
+
+# name -> (undo, redo); each works on [groups, rows, row bytes] uint8.
+_RESHAPES: Dict[str, Tuple[Callable, Callable]] = {
+    "BF16_R16": (_undo_bf16_r16, _do_bf16_r16),
+    "Q8_KV_R8": (_undo_q8_kv_r8, _do_q8_kv_r8),
 }
 
 
@@ -1014,6 +1118,8 @@ def plan(name: str) -> RepackPlan:
     """The inverse of ik's repack for type ``name``, derived from its transcription."""
     if name in NOT_REPACKS:
         raise GGMLTypeError(f"{name} {NOT_REPACKS[name]}")
+    if name in _RESHAPES:
+        raise GGMLTypeError(f"{name} is restored by a reshape, not a bit plan")
     if name not in REPACKS or name not in _FORWARD:
         raise GGMLTypeError(f"{name} is not a row-interleaved repack SGLang can undo")
     base_name, R = REPACKS[name]
@@ -1062,8 +1168,10 @@ def plan(name: str) -> RepackPlan:
     return RepackPlan(name, base, R, hdr, blk, hdr_map, blk_map, fields)
 
 
-# Groups are restored a few MB at a time, so the temporaries stay small.
+# Groups are restored a few MB at a time, so the temporaries stay small, by up to
+# _THREADS threads (numpy's gathers and copies run without the GIL).
 _CHUNK_BYTES = 1 << 22
+_THREADS = min(8, os.cpu_count() or 1)
 
 _INV_SCRAMBLED = np.zeros(128, np.uint8)
 _INV_SCRAMBLED[np.asarray(_SCRAMBLED_SIGN)] = np.arange(128, dtype=np.uint8)
@@ -1112,20 +1220,24 @@ def _groups(t, data: np.ndarray):
 
 
 def undo_repack(tensor_type, data: np.ndarray) -> Tuple[GGMLType, np.ndarray]:
-    """Rows of a ``_R4`` / ``_R8`` type -> the same rows in the base type's layout.
+    """Rows of a ``_R4`` / ``_R8`` / ``_R16`` type -> the same rows in the base type's layout.
 
     ``data`` is uint8 ``[..., rows, row_bytes]`` (any leading dims, e.g. experts);
-    the rows of each run of 4 (or 8) are restored together. Returns the base
-    type and a new uint8 array of the same shape.
+    the rows of each run of 4 (8, 16) are restored together. Returns the base
+    type and a new uint8 array of the same shape, but for Q8_KV_R8, whose base
+    rows are 4 bytes longer (the sum).
     """
     t = tensor_type if isinstance(tensor_type, GGMLType) else by_id(int(tensor_type))
+    if t.name in _RESHAPES:
+        return _reshape(t, data, undo=True)
     p, data, shape, G, nb, row_bytes = _groups(t, data)
     R = p.rows
     gh, gb = p.undo
     d = data.reshape(G, R * row_bytes)
     out = np.empty((G, R, row_bytes), np.uint8)
     step = max(1, _CHUNK_BYTES // (R * row_bytes))
-    for g0 in range(0, G, step):
+
+    def restore(g0: int) -> None:
         c = d[g0 : g0 + step]
         n = c.shape[0]
         blk = _apply(c[:, R * p.hdr :].reshape(n, nb, R * p.blk), gb)
@@ -1137,12 +1249,23 @@ def undo_repack(tensor_type, data: np.ndarray) -> Tuple[GGMLType, np.ndarray]:
             out[g0 : g0 + n, :, : p.hdr] = _apply(c[:, : R * p.hdr], gh).reshape(
                 n, R, p.hdr
             )
+
+    starts = range(0, G, step)
+    if _THREADS > 1 and len(starts) > 1:
+        # chunks write disjoint groups of ``out``
+        with ThreadPoolExecutor(min(_THREADS, len(starts))) as ex:
+            list(ex.map(restore, starts))
+    else:
+        for g0 in starts:
+            restore(g0)
     return p.base, out.reshape(shape)
 
 
 def do_repack(tensor_type, data: np.ndarray) -> np.ndarray:
     """The forward direction (base rows -> ``_R4`` / ``_R8`` rows), as ik writes them."""
     t = tensor_type if isinstance(tensor_type, GGMLType) else by_id(int(tensor_type))
+    if t.name in _RESHAPES:
+        return _reshape(t, data, undo=False)[1]
     p, data, shape, G, nb, row_bytes = _groups(t, data)
     R = p.rows
     gh, gb = p.redo
@@ -1161,5 +1284,32 @@ def do_repack(tensor_type, data: np.ndarray) -> np.ndarray:
     return blk.reshape(shape)
 
 
+def _reshape(t: GGMLType, data: np.ndarray, undo: bool):
+    """undo_repack / do_repack for the types of ``_RESHAPES``."""
+    base_name, R = REPACKS[t.name]
+    base = BY_NAME[base_name]
+    src = t if undo else base
+    data = np.ascontiguousarray(data, dtype=np.uint8)
+    shape = data.shape
+    if len(shape) < 2:
+        raise GGMLTypeError(f"{t.name}: expected [rows, row_bytes], got {shape}")
+    nrows, row_bytes = int(np.prod(shape[:-1])), shape[-1]
+    n = (row_bytes - src.row_meta) * src.blck_size // src.type_size
+    try:
+        # ik asserts n_per_row % 16 (repack_q8_KV) and % 2 (repack_bf16)
+        unit = 16 if base.name == "Q8_KV" else 2
+        whole = n > 0 and n % unit == 0 and row_size(src, n) == row_bytes
+    except GGMLTypeError:
+        whole = False
+    if nrows % R or not whole:
+        raise GGMLTypeError(
+            f"{t.name}: {nrows} rows of {row_bytes} bytes do not form whole groups "
+            f"of {R} rows of {base.name} values"
+        )
+    f = _RESHAPES[t.name][0 if undo else 1]
+    out = f(data.reshape(nrows // R, R, row_bytes))
+    return base, out.reshape(shape[:-1] + (out.shape[-1],))
+
+
 def repack_types() -> List[str]:
-    return sorted(_FORWARD)
+    return sorted(set(_FORWARD) | set(_RESHAPES))

@@ -33,6 +33,7 @@ def parse_ik_source(src):
         "ggml_half": 2,
         "ggml_bf16_t": 2,
         "ggml_fp16_t": 2,
+        "ggml_fp8_e4m3_t": 1,
         "uint8_t": 1,
         "int8_t": 1,
         "uint16_t": 2,
@@ -111,20 +112,44 @@ def parse_ik_source(src):
     return rows
 
 
+def parse_ik_enum(src):
+    """(members, retired) of enum ggml_type in ``ggml.h``: name -> id each.
+
+    A retired member is one ik keeps as a comment (``// GGML_TYPE_X = 31,``).
+    """
+    H = open(os.path.join(src, "ggml/include/ggml.h")).read()
+    enum = H[H.index("enum ggml_type {") :]
+    enum = enum[: enum.index("GGML_TYPE_COUNT")]
+    live = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(r"^\s*GGML_TYPE_(\w+)\s*=\s*(\d+)\s*,", enum, re.M)
+    }
+    retired = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(
+            r"^\s*//\s*GGML_TYPE_(\w+)\s*=\s*(\d+)\s*,.*retired", enum, re.M
+        )
+    }
+    return live, retired
+
+
 class TestTypeTable(CustomTestCase):
     def test_ids_and_names_unique(self):
         self.assertEqual(len(T.BY_ID), len(T._ROWS))
         self.assertEqual(len(T.BY_NAME), len(T._ROWS))
+        # every member of ik's enum ggml_type at IK_SOURCE, none retired
+        self.assertEqual(len(T._ROWS), 111)
+        self.assertFalse(set(T.RETIRED_IDS) & set(T.BY_ID))
 
     def test_repacks_share_the_base_layout(self):
         for name, (base, rows) in T.REPACKS.items():
             r, b = T.BY_NAME[name], T.BY_NAME[base]
-            self.assertIn(rows, (4, 8), name)
-            self.assertEqual(
-                (r.blck_size, r.type_size, r.row_meta),
-                (b.blck_size, b.type_size, b.row_meta),
-                name,
-            )
+            self.assertIn(rows, (4, 8, 16), name)
+            # the same bytes a value; the R16 types count blocks of 32
+            self.assertEqual(r.type_size * b.blck_size, b.type_size * r.blck_size, name)
+            # Q8_KV_R8 keeps the scale of each row and drops its sum
+            want_meta = b.row_meta - 4 if name == "Q8_KV_R8" else b.row_meta
+            self.assertEqual(r.row_meta, want_meta, name)
             self.assertEqual(r.repack_of, (b, rows))
         for name in T.NOT_REPACKS:
             self.assertIn(name, T.BY_NAME)
@@ -169,8 +194,29 @@ class TestTypeTable(CustomTestCase):
             T.by_id(142)
         with self.assertRaisesRegex(T.GGMLTypeError, "ggml type id 4000 is unknown"):
             T.by_id(4000)
+        # retired ids are refused by name
+        with self.assertRaisesRegex(T.GGMLTypeError, "id 31 is Q4_0_4_4.*retired"):
+            T.by_id(31)
+        # the fp4 / fp8 types of ik 77183881 are read and refused by name
+        for tid, name in (
+            (40, "NVFP4"),
+            (43, "F8_E4M3"),
+            (168, "NVFP4_KS"),
+            (169, "F8_E4M3_KS"),
+            (170, "F8_E4M3_B128"),
+        ):
+            self.assertEqual(T.by_id(tid).name, name)
+            self.assertFalse(T.served_today(T.by_id(tid)), name)
+            msg = T.why_not_served(tid)
+            self.assertIn(name, msg)
+            self.assertIn("no dequantise or matmul kernel", msg)
+        self.assertEqual(T.row_size(T.BY_NAME["NVFP4_KS"], 5120), 4 + 80 * 36)
+        self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_KS"], 5120), 16 + 5120)
+        self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_B128"], 5120), 40 * 132)
         # types SGLang can read and has no kernel for at all
-        msg = T.why_not_served(T.BY_NAME["Q8_KV_R8"])
+        msg = T.why_not_served(T.BY_NAME["Q2_0_R8"])
+        self.assertIn("no dequantise or matmul kernel", msg)
+        msg = T.why_not_served(T.BY_NAME["IQ3_KS_R16"])
         self.assertIn("no dequantise or matmul kernel", msg)
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(136))
         # a type served by dequantising is refused only when the switch leaves it out
@@ -205,6 +251,11 @@ class TestAgainstIkSource(CustomTestCase):
         rows = parse_ik_source(os.environ["SGLANG_IK_LLAMA_SRC"])
         self.assertGreater(len(rows), 100)
         self.assertEqual(sorted(rows), sorted(T._ROWS))
+
+    def test_covers_the_enum(self):
+        live, retired = parse_ik_enum(os.environ["SGLANG_IK_LLAMA_SRC"])
+        self.assertEqual(live, {t.name: int(t) for t in T.BY_ID.values()})
+        self.assertEqual(retired, {n: i for i, n in T.RETIRED_IDS.items()})
 
 
 @unittest.skipUnless(os.environ.get("IK_LIBGGML"), "IK_LIBGGML not set")
