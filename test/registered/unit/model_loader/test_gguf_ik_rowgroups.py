@@ -188,7 +188,8 @@ class TestNativeSwitch(CustomTestCase):
         self.assertEqual(
             {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS},
             {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
-            | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"},
+            | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
+            | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"},
         )
 
     def test_cold_table_matches(self):
@@ -238,9 +239,13 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {138, 141})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KT"):
             self.assertEqual(T.native_served_ids(), {154})
-        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ4_KS"):
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ4_KS, iq2_ks"):
+            self.assertEqual(T.native_served_ids(), {144, 145})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ4_KT,IQ5_KS,IQ4_KSS"):
+            self.assertEqual(T.native_served_ids(), {155, 152, 146})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,IQ1_BN"):
             with self.assertRaisesRegex(
-                T.GGMLTypeError, "'IQ4_KS' is not a type with matmul kernels"
+                T.GGMLTypeError, "'IQ1_BN' is not a type with matmul kernels"
             ):
                 T.native_served_ids()
 

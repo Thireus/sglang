@@ -129,6 +129,7 @@ struct Format<155> {
 // The types that also have matmul kernels: one layout, the blocks of iqk_types.cuh.
 static_assert(Format<153>::kBlockBytes == sizeof(block_iq2_kt) && Format<153>::kRowMeta == IQK_KT_ROW_META);
 static_assert(Format<154>::kBlockBytes == sizeof(block_iq3_kt) && Format<154>::kRowMeta == IQK_KT_ROW_META);
+static_assert(Format<155>::kBlockBytes == sizeof(block_iq4_kt) && Format<155>::kRowMeta == IQK_KT_ROW_META);
 static_assert(Format<158>::kBlockBytes == sizeof(block_iq1_kt) && Format<158>::kRowMeta == IQK_KT_ROW_META);
 
 }  // namespace dequant

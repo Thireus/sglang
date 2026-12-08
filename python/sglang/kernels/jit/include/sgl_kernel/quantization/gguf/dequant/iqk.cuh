@@ -350,6 +350,8 @@ static_assert(Format<140>::kBlockBytes == sizeof(block_iq5_k) && Format<140>::kR
 static_assert(Format<141>::kBlockBytes == sizeof(block_iq6_k) && Format<141>::kRowMeta == IQ6_K_ROW_META);
 static_assert(Format<144>::kBlockBytes == sizeof(block_iq4_ks) && Format<144>::kRowMeta == IQ4_KS_ROW_META);
 static_assert(Format<145>::kBlockBytes == sizeof(block_iq2_ks) && Format<145>::kRowMeta == IQ2_KS_ROW_META);
+static_assert(Format<146>::kBlockBytes == sizeof(block_iq4_kss) && Format<146>::kRowMeta == IQ4_KSS_ROW_META);
+static_assert(Format<152>::kBlockBytes == sizeof(block_iq5_ks) && Format<152>::kRowMeta == IQ5_KS_ROW_META);
 static_assert(Format<156>::kBlockBytes == sizeof(block_iq3_ks) && Format<156>::kRowMeta == IQ3_KS_ROW_META);
 static_assert(Format<157>::kBlockBytes == sizeof(block_iq2_kl) && Format<157>::kRowMeta == IQ2_KL_ROW_META);
 

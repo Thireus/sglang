@@ -1,6 +1,8 @@
 """Matmul kernels of ik_llama.cpp's IQ3_KS (156), IQ2_KL (157), IQ2_K (137) and its trellis
 types IQ2_KT (153), IQ3_KT (154) and IQ1_KT (158): the GGUF MoE vector kernel and the GGUF
-MoE MMQ kernel against dequantise-then-multiply.
+MoE MMQ kernel against dequantise-then-multiply. Also IQ4_KS (144) and IQ2_KS (145), whose
+kernels first served a hot/cold cold tier only, the fourth trellis type IQ4_KT (155), IQ5_KS
+(152) and IQ4_KSS (146).
 
 The reference weights are what the GPU dequantise kernel writes for the same packed
 rows (``gguf_dequantize``, fp32 bit-identical to ik_llama.cpp's CPU dequantisation,
@@ -77,6 +79,8 @@ register_cuda_ci(est_time=600, stage="nightly", runner_config="1-gpu-large")
 
 # IQ3_KS, IQ2_KL, IQ2_K, then the trellis types IQ2_KT, IQ3_KT, IQ1_KT
 TYPES = (156, 157, 137, 153, 154, 158)
+# IQ4_KS and IQ2_KS, then IQ4_KT, IQ5_KS and IQ4_KSS
+TYPES += (144, 145, 155, 152, 146)
 HIDDEN, INTER = 5120, 2304
 # and the wider K family IQ3_K, IQ4_K, IQ5_K, IQ6_K: a block carries its own half scale, as
 # IQ2_K's. Their values times their sub-block scales are larger than IQ2_K's: the exact case
@@ -98,6 +102,9 @@ EXACT_WEIGHT_SCALE, EXACT_ACT_SCALE = 2.0**-10, 2.0**-6
 # IQ1_KT and IQ2_KT multiply their values (up to 126) by a scale of up to 127: the exact case
 # keeps a quarter of the 32-value runs of activations, so that the sums stay below 2**24 units.
 EXACT_ACTIVE = {153: 0.25, 158: 0.25}
+# IQ4_KS, IQ5_KS and IQ4_KSS multiply values of up to 127 by a scale of up to 127 (a sixteenth
+# of the runs), IQ4_KT values of up to 126 by a scale of up to 64.
+EXACT_ACTIVE.update({144: 0.0625, 152: 0.0625, 146: 0.0625, 155: 0.25})
 
 
 def _row_scale_for(product: float, factor: float) -> float:
@@ -136,14 +143,14 @@ def packed_rows(qtype, shape, k, gen, exact=False):
             scale = _row_scale_for(EXACT_WEIGHT_SCALE, 1.01)
         d = torch.full((count,), scale, device="cuda")
     else:
-        # a trellis value times its scale reaches 16,000: smaller row scales there
+        # a value of these rows times its scale reaches 16,000: smaller row scales there
         lo, hi = (1e-5, 1e-4) if meta == 4 else (1e-4, 1e-3)
         u = torch.rand(count, generator=gen, device="cuda")
         d = torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
         d = d * (
             1 - 2 * (torch.rand(count, generator=gen, device="cuda") < 0.5).float()
         )
-    if meta == 4:  # a trellis row: one float
+    if meta == 4:  # a trellis, IQ4_KS, IQ5_KS or IQ4_KSS row: one float
         flat[:, 0:4] = d.float().view(torch.uint8).view(n, 4)
         return packed
     half = d.to(torch.float16).view(torch.uint8)
@@ -588,10 +595,10 @@ class TestGgufMoeIkNative(CustomTestCase):
             name = T.by_id(qtype).name
             self.assertIn(qtype, layer.native_vec_types())
             self.assertIn(qtype, layer.native_mmq_types())
-            # the type's own row limit while the variable is not set (IQ5_K and IQ6_K
-            # stop at 8 rows); set, the variable is the limit of every type
+            # the type's own row limit while the variable is not set (IQ5_K, IQ6_K and
+            # IQ5_KS stop at 8 rows); set, the variable is the limit of every type
             limit = layer.native_vec_max_rows(qtype)
-            self.assertEqual(limit, 8 if qtype in (140, 141) else common)
+            self.assertEqual(limit, 8 if qtype in (140, 141, 152) else common)
             with envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.override(12):
                 self.assertEqual(layer.native_vec_max_rows(qtype), 12)
             w = packed_rows(qtype, (256,), HIDDEN, gen)
