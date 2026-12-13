@@ -1,0 +1,249 @@
+"""The dense GGUF vector kernel: several rows of input in one pass over the packed
+weights of one matrix (ops/moe/gguf_moe_vec.py ``gguf_vec_rows_matmul``), for the
+ik_llama.cpp types and for ggml's own (Q4_0 to IQ1_M).
+
+* With one warp a weight row each row of the result is what the GGUF MoE vector
+  kernel writes for it (the matrix as the only expert, one pass over the weights a
+  row), bit for bit, in bf16 and fp32, whatever the rows a pass, the weight rows a
+  CTA and the height of the matrix (one row, a height off the CTA, 1 to 33 rows of
+  input: one row, a full pass, a pass and a remainder, the largest pass).
+* With several warps a weight row the same products are added in another order: on
+  inputs whose sums are exact in fp32 the result is the exact product bit for bit
+  (fp32 and bf16), on real-valued inputs it is the float64 product of the
+  dequantised weights and the Q8_1 activations up to float rounding.
+* The dense entry of the GGUF layer with its setting, and a replayed CUDA graph
+  against the eager call.
+
+The helpers and the type tables are those of test_gguf_moe_ik_native.py, which holds
+the MoE vector kernel itself to the exact products.
+"""
+
+import unittest
+
+import numpy as np
+import torch
+from test_gguf_moe_ik_native import (
+    EXACT_ACT_SCALE,
+    EXACT_ACTIVE,
+    EXACT_WEIGHT_SCALE,
+    FLOAT_BOUND,
+    HIDDEN,
+    INTER,
+    K_EXACT_ACTIVE,
+    NMSE_BOUND,
+    TYPES,
+    exact_activations,
+    kernel_weights,
+    nmse,
+    packed_rows,
+    q8_1,
+)
+
+from sglang.kernels.jit.utils import parallel_compile
+from sglang.kernels.ops.moe.gguf_moe_vec import (
+    _GGML_VEC_TYPES,
+    GGUF_VEC_ROWS_MAX,
+    _jit_gguf_moe_vec_module,
+    _jit_gguf_vec_rows_module,
+    gguf_a8_vec_matmul,
+    gguf_moe_a8_vec,
+    gguf_vec_rows_matmul,
+)
+from sglang.kernels.ops.quantization.gguf_dequantize import (
+    _jit_gguf_dequantize_module,
+)
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels import ggml_quant_reference as ref
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=600, stage="nightly", runner_config="1-gpu-large")
+
+CLASSIC = tuple(sorted(_GGML_VEC_TYPES))
+# (rows of input, rows a pass, weight rows a CTA)
+CASES = (
+    (1, 1, 8),
+    (1, 16, 1),
+    (2, 2, 8),
+    (3, 8, 8),
+    (7, 4, 6),
+    (8, 8, 8),
+    (9, 8, 5),
+    (16, 16, 8),
+    (17, 16, 2),
+    (33, 8, 8),
+    (33, 5, 3),
+)
+# (warps a weight row, weight rows a CTA); 0 = a thread a run of values
+GEOMETRIES = ((0, 1), (2, 1), (4, 2), (5, 1), (8, 1), (2, 4))
+ORDER_BOUND = 1e-5  # x sum of |terms|: fp32 sums in another order
+
+
+class TestGgufVecRows(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        builders = []
+        for qtype in TYPES + CLASSIC:
+            for dtype in (torch.float32, torch.bfloat16):
+                builders.append(lambda t=qtype, d=dtype: _jit_gguf_moe_vec_module(d, t))
+                builders.append(
+                    lambda t=qtype, d=dtype: _jit_gguf_vec_rows_module(d, t)
+                )
+        for qtype in TYPES:
+            builders.append(
+                lambda t=qtype: _jit_gguf_dequantize_module(torch.float32, t)
+            )
+        parallel_compile(builders, max_workers=8)
+
+    @staticmethod
+    def _classic_rows(qtype, n, k, seed):
+        rows = ref.random_rows(qtype, n, k, np.random.default_rng(seed))
+        return torch.from_numpy(rows).cuda()
+
+    def _check_one_warp(self, qtype, w, k, gen):
+        n = w.shape[0]
+        ids = torch.zeros(33, 1, dtype=torch.int32, device="cuda")
+        for dtype in (torch.bfloat16, torch.float32):
+            x = torch.randn(33, k, generator=gen, device="cuda").to(dtype)
+            moe = gguf_moe_a8_vec(x, w[None], ids, 1, qtype, n, 33)
+            for tokens, per_pass, per_block in CASES:
+                y = gguf_vec_rows_matmul(x[:tokens], w, qtype, per_pass, per_block, 1)
+                self.assertTrue(
+                    torch.equal(y, moe[:tokens]),
+                    f"type={qtype} {dtype} K={k} N={n} T={tokens} "
+                    f"pass={per_pass} block={per_block}",
+                )
+
+    def test_rows_share_a_pass(self):
+        """One warp a weight row: the MoE vector kernel's result bit for bit."""
+        gen = torch.Generator(device="cuda").manual_seed(161)
+        for qtype in TYPES:
+            for k, n in ((256, 1), (HIDDEN, 37)):
+                self._check_one_warp(qtype, packed_rows(qtype, (n,), k, gen), k, gen)
+        for qtype in CLASSIC:
+            for k, n in ((256, 1), (1280, 37)):
+                w = self._classic_rows(qtype, n, k, 1000 * qtype + k)
+                self._check_one_warp(qtype, w, k, gen)
+
+    def test_several_warps_a_row_exact(self):
+        """Any launch shape gives the exact product on exact inputs, bit for bit."""
+        gen = torch.Generator(device="cuda").manual_seed(162)
+        unit = EXACT_WEIGHT_SCALE * EXACT_ACT_SCALE
+        for qtype in TYPES:
+            checked = exact = 0
+            for k, n in ((256, 3), (HIDDEN, 37), (INTER, 64)):
+                w = packed_rows(qtype, (n,), k, gen, exact=True)
+                weights = kernel_weights(w, qtype)
+                active = EXACT_ACTIVE.get(qtype, K_EXACT_ACTIVE.get(qtype, 1.0))
+                for tokens in (1, 4, 9):
+                    x = exact_activations(tokens, k, gen, active)
+                    self.assertTrue(torch.equal(q8_1(x), x.double()))
+                    expect = x.double() @ weights.double().T
+                    # every partial sum of every order is a whole number of units
+                    # below 2**24: exact in fp32
+                    bound = (x.abs().double() @ weights.abs().double().T) / unit
+                    ok = bound < 2**24
+                    self.assertGreater(float(ok.double().mean()), 0.99)
+                    for dtype in (torch.float32, torch.bfloat16):
+                        for warps, per_block in GEOMETRIES:
+                            y = gguf_vec_rows_matmul(
+                                x.to(dtype), w, qtype, 8, per_block, warps
+                            )
+                            same = y == expect.to(dtype)
+                            self.assertTrue(
+                                bool((same | ~ok).all()),
+                                f"type={qtype} {dtype} K={k} N={n} T={tokens} "
+                                f"warps={warps} block={per_block}",
+                            )
+                            checked += int(ok.sum())
+                            exact += int((same & ok).sum())
+            print(f"warps exact type={qtype}: {exact} of {checked} bit-identical")
+            self.assertEqual(exact, checked)
+
+    def test_several_warps_a_row_real(self):
+        """Real-valued inputs: the float64 product up to float rounding (ik types), the
+        one-warp result up to the order of the fp32 sums (ggml types)."""
+        gen = torch.Generator(device="cuda").manual_seed(163)
+        for qtype in TYPES:
+            worst = 0.0
+            for k, n in ((256, 3), (HIDDEN, 37), (INTER, 64)):
+                w = packed_rows(qtype, (n,), k, gen)
+                weights = kernel_weights(w, qtype).double()
+                x = torch.randn(9, k, generator=gen, device="cuda").bfloat16()
+                xq = q8_1(x)
+                expect = xq @ weights.T
+                terms = (xq.abs() @ weights.abs().T).clamp_min(1e-30)
+                for warps, per_block in GEOMETRIES:
+                    y = gguf_vec_rows_matmul(x.float(), w, qtype, 8, per_block, warps)
+                    ratio = float(((y.double() - expect).abs() / terms).max())
+                    self.assertLessEqual(
+                        ratio, FLOAT_BOUND, f"type={qtype} K={k} warps={warps}"
+                    )
+                    worst = max(worst, ratio)
+            print(f"warps real type={qtype}: max |y - ref| / sum|terms| {worst:.2e}")
+        for qtype in CLASSIC:
+            k, n = 2560, 37
+            w = self._classic_rows(qtype, n, k, 2000 * qtype)
+            dense = torch.from_numpy(
+                ref.dequantize(qtype, w.cpu().numpy(), k).astype(np.float64)
+            ).cuda()
+            x = torch.randn(9, k, generator=gen, device="cuda")
+            one = gguf_vec_rows_matmul(x, w, qtype, 8, 8, 1).double()
+            terms = (x.double().abs() @ dense.abs().T).clamp_min(1e-30)
+            # the product itself, up to the activation rounding
+            self.assertLessEqual(nmse(one, x.double() @ dense.T), NMSE_BOUND, qtype)
+            for warps, per_block in GEOMETRIES:
+                y = gguf_vec_rows_matmul(x, w, qtype, 8, per_block, warps).double()
+                ratio = float(((y - one).abs() / terms).max())
+                self.assertLessEqual(
+                    ratio, ORDER_BOUND, f"type={qtype} warps={warps} block={per_block}"
+                )
+
+    def test_setting(self):
+        """The dense entry of the GGUF layer: the MoE vector kernel's bits at every
+        setting, the setting at 0 being that kernel itself."""
+        with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(GGUF_VEC_ROWS_MAX + 1):
+            with self.assertRaises(ValueError):
+                gguf_a8_vec_matmul(
+                    torch.zeros(1, 256, device="cuda"),
+                    torch.zeros(1, 140, dtype=torch.uint8, device="cuda"),
+                    144,
+                )
+        gen = torch.Generator(device="cuda").manual_seed(164)
+        w = packed_rows(144, (384,), HIDDEN, gen)
+        ids = torch.zeros(20, 1, dtype=torch.int32, device="cuda")
+        x = torch.randn(20, HIDDEN, generator=gen, device="cuda").bfloat16()
+        moe = gguf_moe_a8_vec(x, w[None], ids, 1, 144, 384, 20)
+        for per_pass in (0, 1, 8, 16):
+            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(per_pass):
+                self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, 144), moe))
+        self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, 144), moe))
+        self.assertEqual(tuple(gguf_vec_rows_matmul(x[:0], w, 144).shape), (0, 384))
+
+    def test_graph_replay_matches_eager(self):
+        gen = torch.Generator(device="cuda").manual_seed(165)
+        for qtype in (144, 155, 139, 12):
+            if qtype in CLASSIC:
+                w = self._classic_rows(qtype, 200, HIDDEN, 7)
+            else:
+                w = packed_rows(qtype, (200,), HIDDEN, gen)
+            for tokens in (1, 5, 16, 20):
+                x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
+                eager = gguf_vec_rows_matmul(x, w, qtype)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out = gguf_vec_rows_matmul(x, w, qtype)
+                x2 = torch.randn(
+                    tokens, HIDDEN, generator=gen, device="cuda"
+                ).bfloat16()
+                expect = gguf_vec_rows_matmul(x2, w, qtype)
+                x.copy_(x2)
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out, expect), f"type={qtype} T={tokens}")
+                self.assertFalse(torch.equal(out, eager))
+
+
+if __name__ == "__main__":
+    unittest.main()
