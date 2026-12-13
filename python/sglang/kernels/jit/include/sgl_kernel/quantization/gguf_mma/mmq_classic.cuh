@@ -5,7 +5,8 @@
 //
 // int8 tensor-core matmul (MMQ) for ggml's classic types, on the kernel of mmq_id.cuh: tile
 // loaders and MmqTraits for Q4_0 (2), Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_0 (8), Q2_K (10),
-// Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20) and IQ4_XS (23).
+// Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
+// IQ4_NL (20), IQ3_S (21), IQ4_XS (23) and IQ1_M (29).
 // Ported from ik_llama.cpp 77183881 ggml/src/ggml-cuda/mmq.cuh (the int8-MMA branches of
 // load_tiles_q4_0 ... load_tiles_iq4_xs, vec_dot_q8_1_q8_1_mma, vec_dot_q2_K_q8_1_mma) and
 // quantize.cu (quantize_mmq_q8_1_row, the block sums of the DS4 layout).
@@ -14,7 +15,7 @@
 //   - a tile is one step of 256 values a row, as in mmq_id.cuh: a type with blocks of 32 values
 //     reads eight of them a step;
 //   - the scales are fp32 in the tile. ik multiplies a K-quant's block scale by its sub-block
-//     scale (and min) in fp16 (Q2_K, Q4_K, Q5_K), which rounds a 17-bit product to 11
+//     scale (and min) in fp16 (Q2_K, Q4_K, Q5_K, IQ1_S), which rounds a 17-bit product to 11
 //     bits; here the product is the fp32 one the dequantiser computes;
 //   - Q6_K takes the block-16 tile and product of IQ2_S (16 fp32 scales a row, the block scale
 //     times the int8 sub-block scale) instead of ik's Q6_K tile with integer scales;
@@ -25,7 +26,14 @@
 //     offset is then applied to the values the products see, never to the unrounded input;
 //   - Q2_K (a scale and a min a 16 values) takes the D4 layout and sums the 8-bit activations
 //     of each 16 values with a product against a tile of ones (ik does so for a quarter of them
-//     and reads the others from its D2S6 layout).
+//     and reads the others from its D2S6 layout);
+//   - IQ1_S and IQ1_M hold their values in eighths (8 g + 1 or 8 g - 1, g in -1, 0, 1), as the
+//     row-group formats do in mmq_id.cuh: no offset is left, and IQ1_M (no MMQ in ik) takes
+//     the block-16 tile with a scale a 16 values;
+//   - IQ3_S reads its grid values (1, 3, ... 15, ggml's iq3s_grid) from the table of
+//     ggml-common.h, which holds four times the value;
+//   - IQ2_XS takes the dequant-exact block-16 path only (ik's requant loader
+//     load_tiles_iq2_xs_q8 re-rounds the weights and is not ported), as Q3_K does.
 #pragma once
 
 #include <sgl_kernel/quantization/gguf_mma/mmq_id.cuh>
@@ -43,8 +51,14 @@
 #define GGML_TYPE_Q4_K_ID 12
 #define GGML_TYPE_Q5_K_ID 13
 #define GGML_TYPE_Q6_K_ID 14
+#define GGML_TYPE_IQ2_XXS_ID 16
+#define GGML_TYPE_IQ2_XS_ID 17
+#define GGML_TYPE_IQ3_XXS_ID 18
+#define GGML_TYPE_IQ1_S_ID 19
 #define GGML_TYPE_IQ4_NL_ID 20
+#define GGML_TYPE_IQ3_S_ID 21
 #define GGML_TYPE_IQ4_XS_ID 23
+#define GGML_TYPE_IQ1_M_ID 29
 
 namespace sglang {
 namespace gguf_mma {
@@ -684,6 +698,265 @@ static __device__ __forceinline__ void load_tiles_iq4_xs(
   }
 }
 
+// IQ2_XXS: 8 values a grid entry with 7 sign bits, a 4-bit scale a 32 values.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq2_xxs(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq2_xxs* bxi = (const block_iq2_xxs*)(x + (int64_t)i * stride) + kbx0;
+
+    const int q2 = mmq_get_int_b2(bxi->qs, 2 * kqsx + 0);
+    const uint8_t* aux8 = (const uint8_t*)&q2;
+    const uint32_t aux32 = mmq_get_int_b2(bxi->qs, 2 * kqsx + 1);
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int* grid_pos = (const int*)(iq2xxs_grid + aux8[l]);
+      const int signs_packed = ksigns_iq2xs[(aux32 >> (7 * l)) & 0x7F];
+
+      const int signs0 = __vcmpne4(((signs_packed & 0x03) << 7) | ((signs_packed & 0x0C) << 21), 0x00000000);
+      const int grid0 = __vsub4(grid_pos[0] ^ signs0, signs0);
+
+      const int signs1 = __vcmpne4(((signs_packed & 0x30) << 3) | ((signs_packed & 0xC0) << 17), 0x00000000);
+      const int grid1 = __vsub4(grid_pos[1] ^ signs1, signs1);
+
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 0)] = grid0;
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 1)] = grid1;
+    }
+
+    const int ls = aux32 >> 28;
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q8_0 + kqsx] = (ls * d + d / 2) / 4;
+  }
+}
+
+// IQ2_XS: 8 values a grid entry with 7 sign bits, a 4-bit scale a 16 values (the block-16 tile).
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq2_xs(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq2_xs* bxi = (const block_iq2_xs*)(x + (int64_t)i * stride) + kbx0;
+
+    const int2 q2_packed = make_int2(mmq_get_int_b2(bxi->qs, 2 * kqsx + 0), mmq_get_int_b2(bxi->qs, 2 * kqsx + 1));
+    const uint16_t* q2 = (const uint16_t*)&q2_packed;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const uint32_t* grid_pos = (const uint32_t*)(iq2xs_grid + (q2[l] & 0x000001FF));
+      const uint32_t* signs = (const uint32_t*)(ksigns64 + (q2[l] >> 9));
+
+      const int grid_l = __vsub4(grid_pos[0] ^ signs[0], signs[0]);
+      const int grid_h = __vsub4(grid_pos[1] ^ signs[1], signs[1]);
+
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + (2 * l + 0)] = grid_l;
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + (2 * l + 1)] = grid_h;
+    }
+
+    const int ls = bxi->scales[kqsx];
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = ((ls & 0x0F) * d + d / 2) / 4;
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = ((ls >> 4) * d + d / 2) / 4;
+  }
+}
+
+// IQ3_XXS: 4 values a grid entry, 7 sign bits an 8 values, a 4-bit scale a 32 values.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq3_xxs(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq3_xxs* bxi = (const block_iq3_xxs*)(x + (int64_t)i * stride) + kbx0;
+
+    const int2 q3_packed = make_int2(mmq_get_int_b2(bxi->qs, 2 * kqsx + 0), mmq_get_int_b2(bxi->qs, 2 * kqsx + 1));
+    const uint8_t* q3 = (const uint8_t*)&q3_packed;
+    const uint32_t aux32 = mmq_get_int_b2(bxi->qs, QK_K / 16 + kqsx);
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int2 grid_pos = make_int2(iq3xxs_grid[q3[2 * l + 0]], iq3xxs_grid[q3[2 * l + 1]]);
+
+      const int* signs = (const int*)(ksigns64 + ((aux32 >> (7 * l)) & 0x7F));
+
+      const int grid_l = __vsub4(grid_pos.x ^ signs[0], signs[0]);
+      const int grid_h = __vsub4(grid_pos.y ^ signs[1], signs[1]);
+
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 0)] = grid_l;
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 1)] = grid_h;
+    }
+
+    const int ls = aux32 >> 28;
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q8_0 + kqsx] = (ls * d + d / 2) / 2;
+  }
+}
+
+// Four values of ggml's iq3s_grid (1, 3, ... 15). The table of ggml-common.h holds an earlier
+// form of the grid, four times the value with 62 for the top one: a shift by two bits gives the
+// values of today's quantiser for both.
+static __device__ __forceinline__ int iq3s_grid_values(const int index) {
+  return (iq3xs_grid[index] >> 2) & 0x0F0F0F0F;
+}
+
+// IQ3_S: 4 values a 9-bit grid entry, a sign bit a value, a 4-bit scale a 32 values.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq3_s(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq3_s* bxi = (const block_iq3_s*)(x + (int64_t)i * stride) + kbx0;
+
+    const int2 qs_packed = make_int2(mmq_get_int_b2(bxi->qs, 2 * kqsx + 0), mmq_get_int_b2(bxi->qs, 2 * kqsx + 1));
+    const uint8_t* qs = (const uint8_t*)&qs_packed;
+
+    const int qh = bxi->qh[kqsx];
+
+    const int signs_packed_32 = mmq_get_int_b2(bxi->signs, kqsx);
+    const uint8_t* signs_packed_8 = (const uint8_t*)&signs_packed_32;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int2 grid_pos = make_int2(
+          iq3s_grid_values(qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 0x100)),
+          iq3s_grid_values(qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 0x100)));
+
+      const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+      const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+
+      const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+      const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 0)] = grid_l;
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 1)] = grid_h;
+    }
+
+    const int ls = 1 + 2 * ((bxi->scales[kqsx / 2] >> (((2 * kqsx) << 1) & 0x04)) & 0x0F);
+    const float d = __half2float(bxi->d);
+    x_df[i * kTileXK_Q8_0 + kqsx] = ls * d;
+  }
+}
+
+// IQ1_S: 8 values a grid entry, in eighths (8 g + 1 or 8 g - 1): the block scale x (2 x (3 bits) + 1)
+// / 8 a 32 values.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq1_s(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq1_s* bxi = (const block_iq1_s*)(x + (int64_t)i * stride) + kbx0;
+    const uint32_t qh = bxi->qh[kqsx];
+    const bool minus = qh & 0x8000;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int2 v = iqk_iq1_r4_values(bxi->qs[4 * kqsx + l] | (((qh >> (3 * l)) & 7) << 8), minus);
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 0)] = v.x;
+      x_qs[i * kTileXK_Q8_0 + 8 * kqsx + (2 * l + 1)] = v.y;
+    }
+
+    x_df[i * kTileXK_Q8_0 + kqsx] = iqk_iq1_s_r4_scale(__half2float(bxi->d), qh);
+  }
+}
+
+// IQ1_M: the values of IQ1_S with a sign of the eighth an 8 values, the block scale (a half in
+// the top nibbles of the four scale words) x (2 x (3 bits) + 1) / 8 a 16 values (the block-16
+// tile).
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq1_m(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kqsx = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq1_m* bxi = (const block_iq1_m*)(x + (int64_t)i * stride) + kbx0;
+    const uint16_t* sc = (const uint16_t*)bxi->scales;
+
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+    const float d = 0.125f * __half2float(scale.f16);
+
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int qh = bxi->qh[2 * kqsx + r];
+      const int2 v1 = iqk_iq1_r4_values(bxi->qs[4 * kqsx + 2 * r + 0] | ((qh & 0x07) << 8), qh & 0x08);
+      const int2 v2 = iqk_iq1_r4_values(bxi->qs[4 * kqsx + 2 * r + 1] | ((qh & 0x70) << 4), qh & 0x80);
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + 4 * r + 0] = v1.x;
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + 4 * r + 1] = v1.y;
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + 4 * r + 2] = v2.x;
+      x_qs[i * kTileXK_Q3_K + 8 * kqsx + 4 * r + 3] = v2.y;
+    }
+
+    const int s = sc[kqsx / 2] >> (6 * (kqsx % 2));
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 0] = d * (2 * ((s >> 0) & 7) + 1);
+    x_df[i * kTileXK_Q3_K + 2 * kqsx + 1] = d * (2 * ((s >> 3) & 7) + 1);
+  }
+}
+
 // ----------------------------------------------------------------------------------------------
 // Tile products of the types with a min.
 
@@ -899,9 +1172,21 @@ SGLANG_MMQ_TRAITS_CLASSIC(
     GGML_TYPE_Q6_K_ID, block_q6_K, 1, 2, kTileXK_Q3_K, load_tiles_q6_K, vec_dot_q8_0_16_q8_1_mma, false);
 // the i-quants
 SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ2_XXS_ID, block_iq2_xxs, 1, 2, kTileXK_Q8_0, load_tiles_iq2_xxs, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ2_XS_ID, block_iq2_xs, 1, 2, kTileXK_Q3_K, load_tiles_iq2_xs, vec_dot_q8_0_16_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ3_XXS_ID, block_iq3_xxs, 1, 2, kTileXK_Q8_0, load_tiles_iq3_xxs, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ1_S_ID, block_iq1_s, 1, 2, kTileXK_Q8_0, load_tiles_iq1_s, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
     GGML_TYPE_IQ4_NL_ID, block_iq4_nl, 8, 2, kTileXK_Q8_0, load_tiles_iq4_nl, vec_dot_q8_0_q8_1_mma, false);
 SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ3_S_ID, block_iq3_s, 1, 2, kTileXK_Q8_0, load_tiles_iq3_s, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
     GGML_TYPE_IQ4_XS_ID, block_iq4_xs, 1, 4, kTileXK_Q8_0, load_tiles_iq4_xs, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ1_M_ID, block_iq1_m, 1, 2, kTileXK_Q3_K, load_tiles_iq1_m, vec_dot_q8_0_16_q8_1_mma, false);
 
 #undef SGLANG_MMQ_TRAITS_CLASSIC
 
