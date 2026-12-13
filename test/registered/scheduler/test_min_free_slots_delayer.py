@@ -69,16 +69,23 @@ class TestResolveMinFreeSlotsRule(unittest.TestCase):
             )
             self.assertEqual(
                 threshold,
-                resolve_min_free_slots(user_value, mrr, is_dflash_family=dflash),
+                resolve_min_free_slots(
+                    user_value,
+                    mrr,
+                    is_dflash_family=dflash,
+                    admission_cap=max(mrr // pp, 1),
+                ),
             )
             self.assertNotIn("SGLANG_PP_DSPARK_MIN_FREE_SLOTS", why)
 
-    def test_unset_dspark_pipeline_holds_for_four(self):
+    def test_unset_dspark_pipeline_holds_for_two(self):
+        # The default is sized to the micro-batch of 9, not to the 27 running.
         threshold, why = resolve_min_free_slots_rule(
             None, 27, is_dflash_family=True, **self.PP
         )
-        self.assertEqual(threshold, 4)
+        self.assertEqual(threshold, 2)
         self.assertIn("DFlash-family default", why)
+        self.assertIn("min(27, 9)", why)
 
     def test_one_or_less_turns_the_hold_off(self):
         for value in (1, 0, -1):
@@ -87,7 +94,7 @@ class TestResolveMinFreeSlotsRule(unittest.TestCase):
             )
             self.assertIsNone(threshold)
             self.assertIn(f"SGLANG_PP_DSPARK_MIN_FREE_SLOTS={value}", why)
-            self.assertIn("stock: 4", why)
+            self.assertIn("stock: 2", why)
 
     def test_value_counts_against_the_micro_batch(self):
         for value, expected in ((2, 2), (3, 3), (9, 9), (12, 9)):
@@ -104,7 +111,12 @@ class TestResolveMinFreeSlotsRule(unittest.TestCase):
             threshold, why = resolve_min_free_slots_rule(None, 27, pp_value=1, **kwargs)
             self.assertEqual(
                 threshold,
-                resolve_min_free_slots(None, 27, kwargs["is_dflash_family"]),
+                resolve_min_free_slots(
+                    None,
+                    27,
+                    kwargs["is_dflash_family"],
+                    admission_cap=kwargs["pp_micro_batch_cap"],
+                ),
             )
             self.assertIn("ignored", why)
 
