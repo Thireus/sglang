@@ -326,13 +326,13 @@ class TestWeightMap(CustomTestCase):
         self.params[name] = p
 
     def _names(self):
-        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from sglang.srt.model_loader.deepseek_v4_names import (
+            remap_weight_name_to_dpsk_hf_format,
+        )
 
         for raw, tensor in self.ckpt.weights():
             yield (
-                DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format(
-                    raw, num_hidden_layers=2
-                ),
+                remap_weight_name_to_dpsk_hf_format(raw, num_hidden_layers=2),
                 tensor,
             )
 

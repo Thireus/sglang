@@ -402,8 +402,12 @@ def cpu_moe_context():
         is_sm90=False, is_sm100=False, is_sm120=True, is_hip=False
     )
     stack.enter_context(patch.object(fp8_module, "get_platform", return_value=platform))
+    # The MXFP8 activation layout follows the worker's own GPU (upstream #55712).
     stack.enter_context(
-        patch.object(cutlass_mxfp4, "get_platform", return_value=platform)
+        patch(
+            "sglang.srt.layers.quantization.modelopt_quant._worker_device_capability",
+            return_value=(12, 0),
+        )
     )
     stack.enter_context(
         patch.object(cutlass_mxfp4, "is_flashinfer_available", return_value=True)
@@ -447,19 +451,19 @@ def toy_hf_config(ckpt_path: Optional[str] = None, **overrides):
 def load_toy_layer(mlp, ckpt: ToyCheckpoint, layer_id: int) -> None:
     """Load one layer's experts through the production name path: the model's
     renames, then HotColdWeightMap.take (what DeepseekV4ForCausalLM.load_weights runs)."""
+    from sglang.srt.model_loader.deepseek_v4_names import (
+        remap_weight_name_to_dpsk_hf_format,
+    )
     from sglang.srt.model_loader.hotcold_manifest import (
         HotColdWeightMap,
         manifest_of_config,
     )
-    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 
     prefix = f"model.layers.{layer_id}.mlp."
     params = {prefix + n: p for n, p in mlp.named_parameters()}
     wm = HotColdWeightMap(manifest_of_config(mlp.config), (layer_id, layer_id + 1))
     with torch.no_grad():
         for raw, tensor in ckpt.weights():
-            name = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format(
-                raw, num_hidden_layers=2
-            )
+            name = remap_weight_name_to_dpsk_hf_format(raw, num_hidden_layers=2)
             wm.take(name, tensor, params)
     wm.check_complete()

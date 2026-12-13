@@ -73,8 +73,11 @@ class TestDecodePostCombineBound(unittest.TestCase):
                 mhc, "is_batch_invariant_mode_enabled", lambda: True
             ):
                 self.assertFalse(self._gate(1))
+            # Neither Blackwell nor SM80 (upstream #54279 runs the kernel on SM80).
             with mock.patch.object(
-                mhc, "get_platform", lambda: SimpleNamespace(is_blackwell=False)
+                mhc,
+                "get_platform",
+                lambda: SimpleNamespace(is_blackwell=False, device_sm=90),
             ):
                 self.assertFalse(self._gate(1))
 

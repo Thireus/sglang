@@ -53,6 +53,9 @@ class _Req:
     extend_len = Req.extend_len
     # The request list that holds it (upstream #49623): none until one adopts it.
     owner_list = None
+    # No bidirectional (prefix-LM) prefix (upstream #45776), no input embeddings.
+    bidir_prefix_len = -1
+    input_embeds = None
 
     def __init__(self, rid, prompt_len=1028, prefix_len=0, holds_row=True):
         self.rid = rid
@@ -173,6 +176,8 @@ class _AdmitAdder(PrefillAdder):
     micro-batch cap are the scheduler's, not the adder's."""
 
     def __init__(self, *args, **kwargs):
+        # No state-aware admission (no copy-on-write state slots) here.
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
@@ -221,14 +226,15 @@ class TestScheduler(CustomTestCase):
         s.min_free_slots_delayer = None
         s.request_retirer = Mock()
         s.invariant_checker = Mock()
-        s.policy = Mock()
-        s.policy.shortest_prefill_chunk_limit.return_value = None
-        # The tail-aware policy may cap the pass's prefill tokens and bound the
-        # active requests (upstream's UniBoost): neither here.
-        s.policy.prefill_token_budget.return_value = None
-        s.policy._bounded_active = False
-        # The waiting list takes calc_priority's order since upstream #43910.
-        s.policy.calc_priority.side_effect = lambda queue, *a, **k: list(queue)
+        # The schedule planner (upstream #51667) orders the waiting list by
+        # calc_priority and offers every waiting request; no chunk limit, no
+        # bounded active set.
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
+            calc_priority=lambda queue, *a, **k: list(queue),
+            admission_candidates=lambda queue: iter(queue),
+        )
+        s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
         s.dynamic_chunk_sizer = None
@@ -369,10 +375,9 @@ class TestScheduler(CustomTestCase):
         )
         members = list(running.reqs)
 
-        with (
-            patch.object(ScheduleBatch, "release_req"),
-            patch.object(ScheduleBatch, "filter_batch", _filter_reqs),
-        ):
+        # A preempted request is released through the request retirer (a Mock
+        # here) since upstream #49855.
+        with patch.object(ScheduleBatch, "filter_batch", _filter_reqs):
             built = self._pass(s, running)
 
         self.assertIsNone(built, "the last chunk joined a micro-batch at the cap")
