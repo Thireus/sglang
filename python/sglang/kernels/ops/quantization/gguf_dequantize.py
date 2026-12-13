@@ -1,6 +1,7 @@
 """Dequantise packed ggml / ik_llama.cpp rows on the GPU, and multiply with the result.
 
-For the quant types that have no matmul kernel of their own in SGLang. The packed
+For the quant types that have no matmul kernel of their own in SGLang, and for ggml's
+classic types where a dense layer dequantises past its batched kernel's rows. The packed
 rows stay resident; ``gguf_dequantize`` turns them into dense weights (fp32, fp16
 or bf16) whose fp32 value is bit-identical to ik_llama.cpp's CPU dequantisation,
 rounded once to a 16-bit dtype. ``gguf_dequantize_matmul`` is ``x @ W.T`` through
@@ -59,17 +60,44 @@ GGUF_DEQUANTIZE_TYPES: Dict[int, Tuple[str, int, int, int]] = {
     399: ("Q8_K_R8", 256, 258, 0),
 }
 
+# ggml's classic types, which have matmul kernels of their own: a dense layer of one of them
+# past its rows on the batched MMQ kernel dequantises its matrix into the shared scratch below
+# (sglang.srt.layers.quantization.gguf). Their formats (dequant/classic.cuh) give the bits of
+# the prebuilt dequantiser (sgl_kernel ggml_dequantize). Not in GGUF_DEQUANTIZE_TYPES: the
+# loader's dequantise-only types.
+GGUF_DEQUANTIZE_CLASSIC_TYPES: Dict[int, Tuple[str, int, int, int]] = {
+    2: ("Q4_0", 32, 18, 0),
+    3: ("Q4_1", 32, 20, 0),
+    6: ("Q5_0", 32, 22, 0),
+    7: ("Q5_1", 32, 24, 0),
+    8: ("Q8_0", 32, 34, 0),
+    10: ("Q2_K", 256, 84, 0),
+    11: ("Q3_K", 256, 110, 0),
+    12: ("Q4_K", 256, 144, 0),
+    13: ("Q5_K", 256, 176, 0),
+    14: ("Q6_K", 256, 210, 0),
+    16: ("IQ2_XXS", 256, 66, 0),
+    17: ("IQ2_XS", 256, 74, 0),
+    18: ("IQ3_XXS", 256, 98, 0),
+    19: ("IQ1_S", 256, 50, 0),
+    20: ("IQ4_NL", 32, 18, 0),
+    21: ("IQ3_S", 256, 110, 0),
+    22: ("IQ2_S", 256, 82, 0),
+    23: ("IQ4_XS", 256, 136, 0),
+    29: ("IQ1_M", 256, 56, 0),
+}
+
 _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
     """Values in a row of ``row_bytes`` packed bytes of ``quant_type``."""
-    try:
-        name, block, block_bytes, meta = GGUF_DEQUANTIZE_TYPES[int(quant_type)]
-    except KeyError:
-        raise ValueError(
-            f"No GPU dequantise kernel for ggml type id {int(quant_type)}"
-        ) from None
+    fmt = GGUF_DEQUANTIZE_TYPES.get(
+        int(quant_type)
+    ) or GGUF_DEQUANTIZE_CLASSIC_TYPES.get(int(quant_type))
+    if fmt is None:
+        raise ValueError(f"No GPU dequantise kernel for ggml type id {int(quant_type)}")
+    name, block, block_bytes, meta = fmt
     blocks, rest = divmod(row_bytes - meta, block_bytes)
     if blocks <= 0 or rest:
         raise ValueError(
@@ -83,14 +111,18 @@ def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
 def _jit_gguf_dequantize_module(dtype: torch.dtype, quant_type: int) -> Module:
     if dtype not in _DTYPES:
         raise ValueError(f"Unsupported GGUF dequantise output dtype: {dtype}")
-    if quant_type not in GGUF_DEQUANTIZE_TYPES:
-        raise ValueError(f"No GPU dequantise kernel for ggml type id {quant_type}")
     args = make_cpp_args(dtype, quant_type)
+    if quant_type in GGUF_DEQUANTIZE_TYPES:
+        name = "gguf_dequantize"
+    elif quant_type in GGUF_DEQUANTIZE_CLASSIC_TYPES:
+        name = "gguf_dequantize_classic"
+    else:
+        raise ValueError(f"No GPU dequantise kernel for ggml type id {quant_type}")
     return load_jit(
-        "gguf_dequantize",
+        name,
         *args,
-        cuda_files=["gemm/gguf_dequantize.cuh"],
-        cuda_wrappers=[("run", f"gguf_dequantize<{args}>")],
+        cuda_files=[f"gemm/{name}.cuh"],
+        cuda_wrappers=[("run", f"{name}<{args}>")],
     )
 
 
@@ -136,10 +168,13 @@ def gguf_dequantize(
 
 
 # One scratch buffer a (device, dtype), shared by every dequantise-and-multiply
-# call of the process. A buffer that is outgrown is kept, never freed: a CUDA
-# graph captured while it was current still writes into it at replay.
+# call of the process. A buffer that is outgrown after a call has written into it
+# is kept, never freed: a CUDA graph captured while it was current still writes
+# into it at replay. One outgrown before any call (a loader sizing it layer by
+# layer) is freed.
 _SCRATCH: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _RETIRED: List[torch.Tensor] = []
+_USED: set = set()
 
 
 def gguf_dequantize_scratch_values(rows: int, columns: int, dtype: torch.dtype) -> int:
@@ -165,11 +200,22 @@ def gguf_dequantize_reserve(
     key = (device, dtype)
     buf = _SCRATCH.get(key)
     if buf is None or buf.numel() < need:
-        if buf is not None:
+        if buf is not None and key in _USED:
             _RETIRED.append(buf)
+        _USED.discard(key)
         buf = torch.empty(need, dtype=dtype, device=device)
         _SCRATCH[key] = buf
     return buf.numel() * dtype.itemsize
+
+
+def gguf_dequantize_scratch_holds(
+    device: torch.device, dtype: torch.dtype, values: int
+) -> bool:
+    """Whether the scratch buffer of (device, dtype) already holds ``values`` values: a
+    caller that must not allocate (a dense layer of a classic type, whose batched kernel
+    takes any batch) dequantises into it only then."""
+    buf = _SCRATCH.get((torch.device(device), dtype))
+    return buf is not None and buf.numel() >= values
 
 
 def gguf_dequantize_scratch_bytes() -> int:
@@ -196,6 +242,7 @@ def gguf_dequantize_matmul(
         return x.new_empty((*x.shape[:-1], 0))
     gguf_dequantize_reserve(qweight.device, dtype, rows, k)
     buf = _SCRATCH[(qweight.device, dtype)]
+    _USED.add((qweight.device, dtype))
     step = gguf_dequantize_scratch_values(rows, k, dtype) // k
     if step >= rows:
         w = gguf_dequantize(

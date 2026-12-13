@@ -24,13 +24,20 @@ The reference weights are gguf-py's numpy dequantisation of the same packed rows
   ``fused_mul_mat_gguf`` sends a classic type to it from two rows of input and keeps the vector
   kernel at one, with the same switches, and a width off the 256-value step keeps the earlier
   kernels. A merged layer whose shards share a classic type is one call.
+* Past a type's rows on the batched kernel a dense layer dequantises into the shared scratch
+  reserved at load (the prebuilt dequantiser's bits from the JIT formats): no allocation in the
+  call or in a captured graph, nothing reserved when the route is not used. IQ3_S's format is
+  compared with the prebuilt dequantiser only with ``SGLANG_TEST_GGUF_AOT_IQ3_S=1``: it reads the
+  grid table that library shares, whose values are this tree's only when it is built from it.
 
 ``SGLANG_TEST_GGUF_CLASSIC_FIXTURES`` may name a directory of real rows written by ggml's
 quantiser (``<TYPE NAME>.npy``, uint8 [N, row_bytes]): they run the real-valued case too.
 """
 
+import itertools
 import os
 import unittest
+from unittest import mock
 
 import gguf
 import numpy as np
@@ -45,6 +52,7 @@ from sglang.kernels.ops.moe.gguf_moe_mmq import (
     gguf_moe_mmq_block_size,
     gguf_moe_mmq_row_bytes,
 )
+from sglang.kernels.ops.quantization import gguf_dequantize
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
     moe_align_block_size,
@@ -595,6 +603,80 @@ class TestGgufMoeClassicMmq(CustomTestCase):
             self.assertEqual(route, "mmq" if served else None, f"offset={offset}")
 
     @torch.inference_mode()
+    @mock.patch.object(gguf_dequantize, "_USED", set())
+    @mock.patch.object(gguf_dequantize, "_RETIRED", [])
+    @mock.patch.dict(gguf_dequantize._SCRATCH, clear=True)
+    def test_dense_row_limit(self):
+        """Past a classic type's rows on the batched kernel a dense layer dequantises the
+        matrix and multiplies in the activations' dtype: the same bits as that product, at
+        the type's default and at SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS, when the shared
+        scratch holds the matrix; the batched kernel's bits when it does not."""
+        from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_mmq_matmul
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(21)
+        k, n = 512, 200
+        table = layer._CLASSIC_DENSE_MMQ_DEFAULT_MAX_ROWS
+        self.assertTrue(set(table) <= set(TYPES + (22,)))
+        for qtype in TYPES + (22,):
+            w = packed_rows(qtype, (n,), k, gen)
+            x = torch.randn(24, k, generator=gen, device="cuda").bfloat16()
+            whole = x @ gguf_dequantize.gguf_dequantize(w, qtype, x.dtype).T
+            default = table.get(qtype)
+            self.assertEqual(
+                layer.classic_dense_mmq_max_rows(qtype),
+                (
+                    envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.default
+                    if default is None
+                    else default
+                ),
+            )
+            if default is not None:
+                self.assertGreaterEqual(default, 128, f"type={qtype}")
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(16):
+                self.assertEqual(layer.classic_dense_mmq_max_rows(qtype), 16)
+                self.assertEqual(layer.native_dense_route(x[:16], w, qtype), "mmq")
+                gguf_dequantize._SCRATCH.clear()
+                # no scratch that holds the matrix: the batched kernel past the limit
+                self.assertEqual(layer.native_dense_route(x[:17], w, qtype), "mmq")
+                self.assertTrue(
+                    torch.equal(
+                        layer.fused_mul_mat_gguf(x, w, qtype),
+                        gguf_mmq_matmul(x, w, qtype),
+                    ),
+                    f"type={qtype}",
+                )
+                gguf_dequantize.gguf_dequantize_reserve(w.device, x.dtype, n, k)
+                self.assertEqual(layer.native_dense_route(x[:17], w, qtype), "dequant")
+                self.assertTrue(
+                    torch.equal(
+                        layer.fused_mul_mat_gguf(x[:16], w, qtype),
+                        gguf_mmq_matmul(x[:16], w, qtype),
+                    ),
+                    f"type={qtype}",
+                )
+                self.assertTrue(
+                    torch.equal(layer.fused_mul_mat_gguf(x, w, qtype), whole),
+                    f"type={qtype}",
+                )
+                # the rows below the batched kernel's first keep the vector kernel
+                self.assertIsNone(layer.native_dense_route(x[:1], w, qtype))
+                with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                    self.assertIsNone(layer.native_dense_route(x, w, qtype))
+            # 0: the batched kernel off, the earlier kernels at every row count (not
+            # a dequantise of the whole matrix)
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(0):
+                with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                    earlier = layer.fused_mul_mat_gguf(x, w, qtype)
+                for rows in (1, 3, 24):
+                    self.assertIsNone(layer.native_dense_route(x[:rows], w, qtype))
+                self.assertTrue(
+                    torch.equal(layer.fused_mul_mat_gguf(x, w, qtype), earlier),
+                    f"type={qtype}",
+                )
+            self.assertEqual(layer.native_dense_route(x, w, qtype), "mmq")
+
+    @torch.inference_mode()
     def test_merged_layer_one_call(self):
         """A merged GGUF layer (QKV, gate and up) whose shards share a classic type runs one
         call over the padded matrix: the per-shard calls' bits at one row of input and, with
@@ -661,6 +743,182 @@ class TestGgufMoeClassicMmq(CustomTestCase):
             [layer.fused_mul_mat_gguf(x, w, t) for w, t in zip(shards, (12, 14))], dim=1
         )
         self.assertTrue(torch.equal(lin.quant_method.apply(lin, x), per))
+
+    def test_dequantise_formats_match_the_prebuilt_kernel(self):
+        """The JIT dequantiser's formats of the classic types write the prebuilt kernel's
+        (ggml_dequantize) bits into the buffer they are given, in fp32, fp16 and bf16, on a
+        16-byte address (its vector stores) and off it: valid rows and rows of random bytes
+        (NaN where a random half scale is one). IQ3_S's format reads the grid table the
+        prebuilt library shares, so it is compared only when that library is built from
+        this tree (SGLANG_TEST_GGUF_AOT_IQ3_S=1)."""
+        from sgl_kernel.quantization import ggml_dequantize
+
+        gen = torch.Generator(device="cuda").manual_seed(22)
+        types = sorted(gguf_dequantize.GGUF_DEQUANTIZE_CLASSIC_TYPES)
+        self.assertEqual(set(types), set(TYPES) | {22})
+        if not os.environ.get("SGLANG_TEST_GGUF_AOT_IQ3_S"):
+            types.remove(int(gguf.GGMLQuantizationType.IQ3_S))
+        n, k = 37, 1024
+        for qtype in types:
+            _, block, block_bytes, _ = gguf_dequantize.GGUF_DEQUANTIZE_CLASSIC_TYPES[
+                qtype
+            ]
+            self.assertEqual(gguf.GGML_QUANT_SIZES[qtype], (block, block_bytes))
+            valid = packed_rows(qtype, (n,), k, gen)
+            raw = torch.randint(
+                0, 256, valid.shape, dtype=torch.uint8, device="cuda", generator=gen
+            )
+            for w, label in ((valid, "valid"), (raw, "random")):
+                for dtype, at in itertools.product(
+                    (torch.float32, torch.float16, torch.bfloat16), (32, 1)
+                ):
+                    want = ggml_dequantize(w, qtype, n, k, dtype)
+                    buf = torch.full((n * k + 64,), 7.0, dtype=dtype, device="cuda")
+                    out = buf[at : at + n * k].view(n, k)
+                    got = gguf_dequantize.gguf_dequantize(w, qtype, dtype, out=out)
+                    self.assertEqual(got.data_ptr(), out.data_ptr())
+                    tag = f"type={qtype} {label} {dtype} at {at}"
+                    nan = want.isnan()
+                    self.assertTrue(torch.equal(nan, got.isnan()), tag)
+                    bits = torch.int32 if dtype == torch.float32 else torch.int16
+                    self.assertTrue(
+                        torch.equal(want.view(bits)[~nan], got.view(bits)[~nan]), tag
+                    )
+                    self.assertTrue(
+                        bool((buf[:at] == 7).all() and (buf[at + n * k :] == 7).all())
+                    )
+
+    @torch.inference_mode()
+    @mock.patch.object(gguf_dequantize, "_USED", set())
+    @mock.patch.object(gguf_dequantize, "_RETIRED", [])
+    @mock.patch.dict(gguf_dequantize._SCRATCH, clear=True)
+    def test_dense_dequant_scratch_reserved_at_load(self):
+        """A linear layer of a classic type with a limit on the batched kernel sizes the
+        shared scratch for its whole matrix at load; a smaller layer's buffer, outgrown
+        before any call, is freed. Past the limit a call dequantises into it: the bits of
+        dequantise-then-multiply, the scratch unchanged, and captured in a CUDA graph it
+        allocates the output only, not the dense matrix; a buffer a call has used is kept
+        when outgrown, and the graph still replays into it. Nothing is reserved when the
+        route is not used: the earlier kernels, no limit (at the defaults every type
+        but Q2_K), a limit of 0, an embedding table, a matrix larger than
+        SGLANG_GGUF_DEQUANT_SCRATCH_MB (which keeps the batched kernel past the limit)."""
+        from torch import nn
+
+        from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_mmq_matmul
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(23)
+        k, sizes = 4096, (3072, 1024)
+        rows = sum(sizes)
+        dense = rows * k * 2  # bf16
+
+        def build(shards, qtype, method=layer.GGUFLinearMethod):
+            lin = nn.Module()
+            lin.quant_method = method(layer.GGUFConfig())
+            lin.quant_method.params_dtype = torch.bfloat16
+            q = nn.Parameter(
+                torch.empty(0, dtype=torch.uint8, device="cuda"), requires_grad=False
+            )
+            q.data_container = list(shards)
+            q.shard_id = list(range(len(shards)))
+            q.shard_id_map = {i: i for i in range(len(shards))}
+            lin.qweight = q
+            qt = nn.Parameter(
+                torch.zeros(len(shards), dtype=torch.uint8), requires_grad=False
+            )
+            qt.weight_type = qtype
+            qt.shard_weight_type = {i: qtype for i in range(len(shards))}
+            lin.qweight_type = qt
+            lin.quant_method.process_weights_after_loading(lin)
+            return lin
+
+        def reserved():
+            return gguf_dequantize.gguf_dequantize_scratch_bytes()
+
+        def forget():
+            gguf_dequantize._SCRATCH.clear()
+            gguf_dequantize._RETIRED.clear()
+            gguf_dequantize._USED.clear()
+
+        for qtype in (2, 12, 14, 20):  # Q4_0, Q4_K, Q6_K, IQ4_NL
+            shards = [packed_rows(qtype, (r,), k, gen) for r in sizes]
+            x = torch.randn(40, k, generator=gen, device="cuda").bfloat16()
+            tag = f"type={qtype}"
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(16):
+                forget()
+                build([shards[1]] * 2, qtype)
+                self.assertEqual(reserved(), 2 * sizes[1] * k * 2, tag)
+                lin = build(shards, qtype)
+                self.assertEqual(lin.gguf_merged_type, qtype)
+                self.assertEqual(reserved(), dense, tag)
+                w = lin.qweight
+                self.assertEqual(layer.native_dense_route(x, w, qtype), "dequant", tag)
+                want = x @ layer.dequantize_gguf_weight(w, qtype, x.dtype).T
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    y = lin.quant_method.apply(lin, x)
+                torch.cuda.current_stream().wait_stream(s)
+                self.assertTrue(torch.equal(y, want), tag)
+                self.assertEqual(reserved(), dense, tag)
+                g = torch.cuda.CUDAGraph()
+                torch.cuda.synchronize()
+                base = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                with torch.cuda.graph(g, stream=s):
+                    yg = lin.quant_method.apply(lin, x)
+                torch.cuda.synchronize()
+                grown = torch.cuda.max_memory_allocated() - base
+                self.assertLess(
+                    grown, dense // 4, f"{tag}: {grown} bytes in the capture"
+                )
+                yg.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(yg, want), tag)
+                self.assertEqual(reserved(), dense, tag)
+                # used by a call: kept when outgrown, the graph replays into it
+                gguf_dequantize.gguf_dequantize_reserve(
+                    w.device, torch.bfloat16, 2 * rows, k
+                )
+                self.assertEqual(reserved(), 3 * dense, tag)
+                yg.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(yg, want), tag)
+                del g
+                # the routes that reserve nothing
+                forget()
+                with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                    build(shards, qtype)
+                self.assertEqual(reserved(), 0, f"{tag} legacy")
+                build(shards, qtype, layer.GGUFEmbeddingMethod)
+                self.assertEqual(reserved(), 0, f"{tag} embedding")
+                with envs.SGLANG_GGUF_DEQUANT_SCRATCH_MB.override(dense // 2**21):
+                    lin = build(shards, qtype)
+                    self.assertEqual(reserved(), 0, f"{tag} larger than the cap")
+                    self.assertEqual(
+                        layer.native_dense_route(x, lin.qweight, qtype), "mmq"
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            lin.quant_method.apply(lin, x),
+                            gguf_mmq_matmul(x, lin.qweight, qtype),
+                        ),
+                        tag,
+                    )
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(0):
+                build(shards, qtype)
+                self.assertEqual(reserved(), 0, f"{tag} limit 0")
+        # at the defaults only a type with a limit of its own reserves: Q2_K; Q4_0,
+        # Q4_K, Q6_K, IQ4_NL and IQ4_XS keep the batched kernel at every batch
+        for qtype in (2, 12, 14, 20, 23):
+            forget()
+            build([packed_rows(qtype, (r,), k, gen) for r in sizes], qtype)
+            self.assertEqual(reserved(), 0, f"type={qtype} at its default")
+        forget()
+        build([packed_rows(10, (r,), k, gen) for r in sizes], 10)
+        self.assertEqual(reserved(), dense, "Q2_K at its default")
 
 
 if __name__ == "__main__":
