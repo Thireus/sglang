@@ -582,6 +582,39 @@ def apply_gguf_embedding(
         raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
 
 
+def _merged_ik_type(layer: torch.nn.Module) -> Optional[int]:
+    """The ik type of a merged layer (QKV, gate and up, ...) whose shards can be
+    multiplied as one matrix, else None.
+
+    That holds when every shard has the same ik type and its packed rows fill the
+    padded width (no padding bytes), and the shards lie in their output order
+    without a gap: the padded matrix is then a valid packed matrix of that type,
+    and each of its output rows is the same dot product as in the shard's own
+    call. Mixed types and classic types keep one call a shard.
+    """
+    qweight = layer.qweight
+    offsets = getattr(qweight, "shard_offset_map", None)
+    shard_types = getattr(layer.qweight_type, "shard_weight_type", {})
+    shard_id = getattr(qweight, "shard_id", None)
+    if not offsets or not shard_id or isinstance(qweight, UninitializedParameter):
+        return None
+    types = {shard_types.get(idx) for idx in shard_id}
+    if len(types) != 1:
+        return None
+    qweight_type = next(iter(types))
+    if qweight_type not in JIT_DEQUANT_TYPES:
+        return None
+    cursor = 0
+    for idx in _ordered_gguf_shard_ids(shard_id):
+        start, end, size = offsets[idx]
+        if start != cursor or size != qweight.shape[1]:
+            return None
+        cursor = end
+    if cursor != qweight.shape[0]:
+        return None
+    return int(qweight_type)
+
+
 class GGUFLinearMethod(LinearMethodBase):
     """Linear method for GGUF.
 
@@ -652,6 +685,7 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        layer.gguf_merged_type = _merged_ik_type(layer)
         self._prepare_jit_dequant(layer)
 
     def _prepare_jit_dequant(self, layer: torch.nn.Module):
@@ -671,6 +705,10 @@ class GGUFLinearMethod(LinearMethodBase):
             tensors = [
                 (layer.qweight_type.weight_type, qweight.shape[0], qweight.shape[-1])
             ]
+        merged = getattr(layer, "gguf_merged_type", None)
+        if merged is not None:
+            # multiplied in one call (apply): the scratch holds the whole matrix
+            tensors.append((merged, qweight.shape[0], qweight.shape[-1]))
         tensors = [t for t in tensors if t[0] in JIT_DEQUANT_TYPES]
         if not tensors:
             return
@@ -740,7 +778,12 @@ class GGUFLinearMethod(LinearMethodBase):
             x = x.index_select(-1, input_index)
         shard_id = layer.qweight.shard_id
 
-        if shard_id:
+        merged_type = getattr(layer, "gguf_merged_type", None)
+        if merged_type is not None:
+            # shards of one ik type, each the padded width: the packed matrix is
+            # one matrix of that type, and one call gives the concatenated output
+            out = fused_mul_mat_gguf(x, layer.qweight, merged_type)
+        elif shard_id:
             # dequantize shard weights respectively
             shard_id = _ordered_gguf_shard_ids(shard_id)
             qweight = layer.qweight
