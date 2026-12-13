@@ -12,7 +12,8 @@ ik_llama.cpp types and for ggml's own (Q4_0 to IQ1_M).
   (fp32 and bf16), on real-valued inputs it is the float64 product of the
   dequantised weights and the Q8_1 activations up to float rounding.
 * The launch shape the call picks by itself (``gguf_vec_rows_shape``) and its
-  setting, and a replayed CUDA graph against the eager call.
+  setting, a replayed CUDA graph against the eager call, and a dense layer of a
+  ggml type (the AOT vector kernel's bits with one warp a weight row).
 
 The helpers and the type tables are those of test_gguf_moe_ik_native.py, which holds
 the MoE vector kernel itself to the exact products.
@@ -49,12 +50,14 @@ from sglang.kernels.ops.moe.gguf_moe_vec import (
     gguf_a8_vec_matmul,
     gguf_moe_a8_vec,
     gguf_vec_rows_matmul,
+    gguf_vec_rows_serves,
     gguf_vec_rows_shape,
 )
 from sglang.kernels.ops.quantization.gguf_dequantize import (
     _jit_gguf_dequantize_module,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization import gguf as gguf_layer
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels import ggml_quant_reference as ref
 from sglang.test.test_utils import CustomTestCase
@@ -243,6 +246,37 @@ class TestGgufVecRows(CustomTestCase):
         self.assertLessEqual(nmse(gguf_a8_vec_matmul(x, w, 144), moe), 1e-6)
         self.assertEqual(tuple(gguf_vec_rows_matmul(x[:0], w, 144).shape), (0, 384))
 
+    def test_ggml_types_in_the_layer(self):
+        """A dense layer of a ggml type at a vector-size batch runs the dense vector
+        kernel: with one warp a weight row the AOT vector kernel's bits."""
+        gen = torch.Generator(device="cuda").manual_seed(166)
+        for qtype in CLASSIC:
+            k, n = 2560, 200
+            w = self._classic_rows(qtype, n, k, 4000 * qtype)
+            for tokens in (1, 2):
+                x = torch.randn(tokens, k, generator=gen, device="cuda").bfloat16()
+                self.assertTrue(gguf_vec_rows_serves(x, w, qtype))
+                y = gguf_layer.fused_mul_mat_gguf(x, w, qtype)
+                self.assertTrue(torch.equal(y, gguf_vec_rows_matmul(x, w, qtype)))
+                aot = gguf_layer.ggml_mul_mat_vec_a8(w, x, qtype, n)
+                with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1):
+                    self.assertTrue(
+                        torch.equal(gguf_layer.fused_mul_mat_gguf(x, w, qtype), aot),
+                        f"type={qtype} T={tokens}",
+                    )
+                self.assertLessEqual(nmse(y, aot), 1e-6, f"type={qtype} T={tokens}")
+        # the calls that keep the AOT kernel
+        w = self._classic_rows(12, 8, 512, 1)
+        x = torch.randn(2, 512, generator=gen, device="cuda").bfloat16()
+        self.assertTrue(gguf_vec_rows_serves(x, w, 12))
+        self.assertFalse(gguf_vec_rows_serves(x.double(), w, 12))
+        self.assertFalse(gguf_vec_rows_serves(x[:, :256], w, 12))
+        self.assertFalse(gguf_vec_rows_serves(x.t().contiguous().t(), w, 12))
+        self.assertFalse(gguf_vec_rows_serves(x, w, 144))
+        buf = torch.zeros(8 * w.shape[1] + 2, dtype=torch.uint8, device="cuda")
+        odd = buf[1 : 1 + 8 * w.shape[1]].view(8, -1)
+        self.assertFalse(gguf_vec_rows_serves(x, odd, 12))
+
     def test_graph_replay_matches_eager(self):
         gen = torch.Generator(device="cuda").manual_seed(165)
         for qtype in (144, 155, 139, 12):
@@ -266,6 +300,32 @@ class TestGgufVecRows(CustomTestCase):
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(out, expect), f"type={qtype} T={tokens}")
                 self.assertFalse(torch.equal(out, eager))
+
+    def test_ggml_types_off_the_kernel(self):
+        """A ggml type keeps the AOT vector kernel where the dense one does not take the
+        call: with SGLANG_GGUF_VEC_ROWS_PER_PASS=0 (the kernel off: the AOT kernel's
+        bits, no exception), and for packed rows 2 bytes off a 4-byte address of a type
+        whose blocks hold a half2 (d, m) pair (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K)."""
+        gen = torch.Generator(device="cuda").manual_seed(167)
+        k, n = 512, 8
+        for qtype in CLASSIC:
+            w = self._classic_rows(qtype, n, k, 5000 + qtype)
+            x = torch.randn(2, k, generator=gen, device="cuda").bfloat16()
+            aot = gguf_layer.ggml_mul_mat_vec_a8(w, x, qtype, n)
+            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+                self.assertFalse(gguf_vec_rows_serves(x, w, qtype))
+                y = gguf_layer.fused_mul_mat_gguf(x, w, qtype)
+            self.assertTrue(torch.equal(y, aot), f"type={qtype}")
+            rb = w.shape[1]
+            buf = torch.zeros(n * rb + 8, dtype=torch.uint8, device="cuda")
+            for offset in (2, 4):
+                view = buf[offset : offset + n * rb].view(n, rb)
+                served = offset == 4 or qtype not in (3, 7, 10, 12, 13)
+                self.assertEqual(
+                    gguf_vec_rows_serves(x, view, qtype),
+                    served,
+                    f"type={qtype} offset={offset}",
+                )
 
 
 if __name__ == "__main__":
