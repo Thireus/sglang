@@ -23,6 +23,9 @@ test_gguf_dequantize.py), so a kernel that decodes a block differently fails her
 * The dense form of the vector kernel, the GGUF layer's dispatch with its switch,
   the cold tier's kernels against its dequantise path, CUDA-graph replay and the
   host checks.
+* The batched MMQ kernel of a dense layer (one packed matrix, consecutive rows) runs
+  every case above as a third kernel, on the rows routed to each expert, and its own
+  case: the bits of the MoE MMQ kernel at every build, on row counts on and off them.
 
 ``SGLANG_TEST_GGUF_IK_FIXTURES`` may name a directory of experts written by ik's
 quantiser (``ik_<type>_E8.pt``, as test_gguf_moe_mmq.py) and their source values
@@ -62,8 +65,13 @@ import torch
 
 from sglang.kernels.jit.utils import parallel_compile
 from sglang.kernels.ops.moe.gguf_moe_mmq import (
+    GGUF_MMQ_DENSE_TILES,
     GGUF_MOE_MMQ_TYPES,
+    _jit_gguf_mmq_dense_module,
     _jit_gguf_moe_mmq_module,
+    gguf_mmq_matmul,
+    gguf_mmq_matmul_serves,
+    gguf_mmq_matmul_tile,
     gguf_moe_mmq,
     gguf_moe_mmq_block_size,
 )
@@ -316,7 +324,18 @@ def mmq(x, w, ids, qtype, top_k):
     )
 
 
-KERNELS = (("vec", vec), ("mmq", mmq))
+def dense(x, w, ids, qtype, top_k):
+    """The batched kernel of a dense layer on the routes of each expert: its packed
+    matrix times the rows routed to it, the other routes zero."""
+    flat = ids.reshape(-1)
+    out = torch.zeros(flat.numel(), w.shape[1], dtype=x.dtype, device=x.device)
+    for e in flat[flat >= 0].unique().tolist():
+        r = (flat == e).nonzero().squeeze(1)
+        out[r] = gguf_mmq_matmul(x[r // top_k], w[e], qtype)
+    return out
+
+
+KERNELS = (("vec", vec), ("mmq", mmq), ("dense", dense))
 
 
 def nmse(y, ref):
@@ -339,6 +358,12 @@ class TestGgufMoeIkNative(CustomTestCase):
                 builders.append(
                     lambda t=qtype, d=dtype: _jit_gguf_dequantize_module(d, t)
                 )
+                for tile in GGUF_MMQ_DENSE_TILES:
+                    builders.append(
+                        lambda t=qtype, d=dtype, m=tile: _jit_gguf_mmq_dense_module(
+                            d, t, m
+                        )
+                    )
         parallel_compile(builders, max_workers=8)
 
     def test_tables_agree(self):
@@ -624,10 +649,79 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertEqual(tuple(gguf_a8_vec_matmul(x[:0], w, qtype).shape), (0, 384))
 
     @torch.inference_mode()
+    def test_dense_mmq_matmul(self):
+        """The batched kernel: the bits of the MoE MMQ kernel with the matrix as the one
+        expert of every row, at every build, on row counts on and off the builds, one
+        row, heights on and off the 128-row tile and one output row; every element is
+        written; the build a shape takes; the calls a caller sends elsewhere."""
+        gen = torch.Generator(device="cuda").manual_seed(167)
+        counts = (1, 15, 16, 17, 33, 64, 127, 128, 129, 300)
+        for qtype in TYPES:
+            _, _, alignment = GGUF_MOE_VEC_IK_TYPES[qtype]
+            for n in (384, 200, 1):
+                w = packed_rows(qtype, (n,), HIDDEN, gen)
+                x = torch.randn(counts[-1], HIDDEN, generator=gen, device="cuda")
+                x = x.bfloat16()
+                for tokens in counts:
+                    xt = x[:tokens].contiguous()
+                    self.assertTrue(gguf_mmq_matmul_serves(xt, w, qtype))
+                    ids = torch.zeros(tokens, 1, dtype=torch.int32, device="cuda")
+                    want = mmq(xt, w[None], ids, qtype, 1)
+                    for tile in GGUF_MMQ_DENSE_TILES + (None,):
+                        y = gguf_mmq_matmul(xt, w, qtype, tile)
+                        self.assertTrue(
+                            torch.equal(y, want),
+                            f"{T.by_id(qtype).name} N={n} T={tokens} tile={tile}",
+                        )
+                # a row's result does not depend on the rows beside it
+                self.assertTrue(
+                    torch.equal(
+                        gguf_mmq_matmul(x[128:300].contiguous(), w, qtype),
+                        gguf_mmq_matmul(x, w, qtype)[128:300],
+                    )
+                )
+                if n >= 128:
+                    self.assertLessEqual(
+                        nmse(
+                            gguf_mmq_matmul(x, w, qtype),
+                            gguf_dequantize_matmul(x, w, qtype),
+                        ),
+                        NMSE_BOUND,
+                    )
+            w = packed_rows(qtype, (200,), HIDDEN, gen)
+            x = torch.randn(2, HIDDEN, generator=gen, device="cuda").bfloat16()
+            rb = w.shape[1]
+            buf = torch.zeros(200 * rb + 4, dtype=torch.uint8, device="cuda")
+            off1 = buf[1 : 1 + 200 * rb].view(200, rb)
+            off2 = buf[2 : 2 + 200 * rb].view(200, rb)
+            self.assertFalse(gguf_mmq_matmul_serves(x, off1, qtype))
+            self.assertEqual(gguf_mmq_matmul_serves(x, off2, qtype), alignment == 2)
+            self.assertFalse(gguf_mmq_matmul_serves(x[None], w, qtype))
+            self.assertFalse(gguf_mmq_matmul_serves(x.double(), w, qtype))
+            self.assertFalse(gguf_mmq_matmul_serves(x[:, :384], w, qtype))
+            self.assertFalse(gguf_mmq_matmul_serves(x, w[:, :-2], qtype))
+            self.assertFalse(gguf_mmq_matmul_serves(x, w, 2))
+            self.assertEqual(tuple(gguf_mmq_matmul(x[:0], w, qtype).shape), (0, 200))
+        # the build of a shape: the smallest that holds a small batch of a tall matrix,
+        # smaller ones where the matrix is too low to fill the device, the largest for
+        # a prefill
+        for tokens, rows, sms, tile in (
+            (9, 34816, 188, 16),
+            (32, 34816, 188, 32),
+            (64, 34816, 188, 64),
+            (2048, 34816, 188, 128),
+            (64, 5120, 188, 16),
+            (128, 5120, 188, 32),
+            (512, 5120, 188, 128),
+            (1, 1, 1, 16),
+        ):
+            self.assertEqual(gguf_mmq_matmul_tile(tokens, rows, sms), tile)
+
+    @torch.inference_mode()
     def test_layer_dispatch(self):
         """The GGUF layer: a dense matrix on the vector kernel up to the row limit and
-        an all-GGUF MoE layer on its kernels; dequantise-and-multiply above the limit
-        and with the switch at none."""
+        on the batched MMQ kernel above it, an all-GGUF MoE layer on its kernels;
+        dequantise-and-multiply past the MMQ limit and with the switch at none."""
         from sglang.srt.layers.quantization import gguf as layer
 
         gen = torch.Generator(device="cuda").manual_seed(161)
@@ -651,12 +745,27 @@ class TestGgufMoeIkNative(CustomTestCase):
                     gguf_a8_vec_matmul(at, w, qtype),
                 )
             )
+            # above it: the batched MMQ kernel up to its own limit, then
+            # dequantise-and-multiply (a limit of 0: never MMQ)
+            self.assertIn(qtype, layer.native_dense_mmq_types())
+            self.assertEqual(layer.native_dense_route(at, w, qtype), "vec")
+            self.assertEqual(layer.native_dense_route(above, w, qtype), "mmq")
             self.assertTrue(
                 torch.equal(
                     layer.fused_mul_mat_gguf(above, w, qtype),
-                    gguf_dequantize_matmul(above, w, qtype),
+                    gguf_mmq_matmul(above, w, qtype),
                 )
             )
+            for cap in (limit + 1, limit, 0):
+                with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(cap):
+                    self.assertEqual(layer.native_dense_mmq_max_rows(qtype), cap)
+                    served = gguf_mmq_matmul if cap > limit else gguf_dequantize_matmul
+                    self.assertTrue(
+                        torch.equal(
+                            layer.fused_mul_mat_gguf(above, w, qtype),
+                            served(above, w, qtype),
+                        )
+                    )
             # a GGUF linear layer of the type: the load hook builds the kernel, a decode
             # batch runs it
             from sglang.srt.layers.linear import ReplicatedLinear
@@ -674,18 +783,19 @@ class TestGgufMoeIkNative(CustomTestCase):
             y, _ = lin(at)
             self.assertTrue(torch.equal(y, gguf_a8_vec_matmul(at, lin.qweight, qtype)))
             y, _ = lin(above)
-            self.assertTrue(
-                torch.equal(y, gguf_dequantize_matmul(above, lin.qweight, qtype))
-            )
+            self.assertTrue(torch.equal(y, gguf_mmq_matmul(above, lin.qweight, qtype)))
             others = ",".join(T.by_id(t).name for t in TYPES if t != qtype)
             with envs.SGLANG_GGUF_NATIVE_TYPES.override(others):
                 self.assertNotIn(qtype, layer.native_vec_types())
-                self.assertTrue(
-                    torch.equal(
-                        layer.fused_mul_mat_gguf(at, w, qtype),
-                        gguf_dequantize_matmul(at, w, qtype),
+                self.assertNotIn(qtype, layer.native_dense_mmq_types())
+                for rows in (at, above):
+                    self.assertIsNone(layer.native_dense_route(rows, w, qtype))
+                    self.assertTrue(
+                        torch.equal(
+                            layer.fused_mul_mat_gguf(rows, w, qtype),
+                            gguf_dequantize_matmul(rows, w, qtype),
+                        )
                     )
-                )
             # an all-GGUF MoE layer: hidden 512, intermediate 256, 8 experts, top-2
             hidden, inter, experts, top_k = 512, 256, 8, 2
             w13 = packed_rows(qtype, (experts, 2 * inter), hidden, gen)
@@ -719,9 +829,9 @@ class TestGgufMoeIkNative(CustomTestCase):
     @torch.inference_mode()
     def test_merged_layer_one_call(self):
         """A merged GGUF layer (QKV, gate and up) whose shards share an ik type runs one
-        call over the padded matrix: the per-shard calls' bits on the vector kernel, their
-        values on dequantise-and-multiply. A shard of another type, or of another row
-        size, keeps one call a shard."""
+        call over the padded matrix: the per-shard calls' bits on the vector kernel and
+        on the batched MMQ kernel, their values on dequantise-and-multiply. A shard of
+        another type, or of another row size, keeps one call a shard."""
         from torch import nn
 
         from sglang.srt.layers.quantization import gguf as layer
@@ -762,11 +872,17 @@ class TestGgufMoeIkNative(CustomTestCase):
                     per = torch.cat(
                         [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards], dim=1
                     )
-                    if tokens <= limit:
-                        self.assertTrue(torch.equal(y, per), f"T={tokens}")
-                    else:
-                        # the dense bf16 matmul's last bits depend on its shape (up
-                        # to 1.4e-5 between two splits of the same rows)
+                    self.assertTrue(torch.equal(y, per), f"T={tokens}")
+                    if tokens > limit:
+                        # past the MMQ limit: dequantise-and-multiply, where the
+                        # dense bf16 matmul's last bits depend on its shape (up to
+                        # 1.4e-5 between two splits of the same rows)
+                        with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(0):
+                            y = lin.quant_method.apply(lin, x)
+                            per = torch.cat(
+                                [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards],
+                                dim=1,
+                            )
                         self.assertLessEqual(nmse(y, per), 5e-5, f"T={tokens}")
         # mixed: one shard of another type (another row size too), and the same type
         # behind a shard of another width
@@ -957,6 +1073,17 @@ class TestGgufMoeIkNative(CustomTestCase):
             )
             graph.replay()
             self.assertTrue(torch.equal(out11, eager), f"{qtype} dense, captured first")
+            # the batched MMQ kernel, first met inside a capture
+            x40 = torch.randn(40, HIDDEN, generator=gen, device="cuda").bfloat16()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out40 = gguf_mmq_matmul(x40, dense, qtype)
+            x40.copy_(torch.randn(40, HIDDEN, generator=gen, device="cuda").bfloat16())
+            graph.replay()
+            self.assertTrue(
+                torch.equal(out40, gguf_mmq_matmul(x40, dense, qtype)),
+                f"{qtype} dense MMQ",
+            )
 
     def test_row_size_is_checked(self):
         """A weight that is not row header + whole blocks is refused by both kernels."""
@@ -972,6 +1099,92 @@ class TestGgufMoeIkNative(CustomTestCase):
                     gguf_moe_a8_vec(x, w, ids, 1, qtype, 8, 1)
                 with self.assertRaises(Exception):
                     mmq(x, w, ids, qtype, 1)
+
+    @torch.inference_mode()
+    def test_dense_mmq_needs_sm80(self):
+        """Below compute capability 8.0 the batched kernel's tensor-core code traps or
+        does not build: no type is on its route, a layer builds none of its modules at
+        load, and the rows above the vector kernel's limit take the paths they took
+        before it."""
+        from unittest import mock
+
+        from sglang.srt.layers.linear import ReplicatedLinear
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(171)
+        self.addCleanup(layer._mma_capable.cache_clear)
+        layer._mma_capable.cache_clear()
+        self.assertTrue(layer._mma_capable())
+        self.assertTrue(layer.native_dense_mmq_types())
+        layer._mma_capable.cache_clear()
+        with (
+            mock.patch.object(layer, "get_device_capability", return_value=(7, 5)),
+            mock.patch.object(layer, "gguf_mmq_matmul_prepare") as prepare,
+        ):
+            self.assertFalse(layer._mma_capable())
+            self.assertEqual(layer.native_dense_mmq_types(), frozenset())
+            for qtype in TYPES:
+                w = packed_rows(qtype, (256,), HIDDEN, gen)
+                x = torch.randn(100, HIDDEN, generator=gen, device="cuda").bfloat16()
+                for tokens in (1, 3, 17, 100):
+                    route = layer.native_dense_route(x[:tokens], w, qtype)
+                    self.assertNotEqual(route, "mmq", f"{qtype} T={tokens}")
+                lin = ReplicatedLinear(
+                    HIDDEN,
+                    256,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=layer.GGUFConfig(),
+                ).cuda()
+                lin.weight_loader(lin.qweight_type, torch.tensor(qtype))
+                lin.weight_loader(lin.qweight, w.cpu())
+                lin.quant_method.process_weights_after_loading(lin)
+            prepare.assert_not_called()
+
+    @torch.inference_mode()
+    def test_dense_mmq_matmul_in_chunks(self):
+        """A batch whose output passes the kernel's int32 offsets runs in chunks of
+        (2**31 - 1) // rows rows of input. On a vocabulary head (248320 x 5120,
+        IQ4_KS; about 14 GB of GPU memory) at 8649 and 17297 rows each chunk gives a
+        single call's bits for its rows. A 3-D input of a layer is multiplied as its
+        rows. A matrix taller than the kernel's grid holds is refused."""
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(172)
+        qtype, n = 144, 248320
+        w = packed_rows(qtype, (n,), HIDDEN, gen)
+        chunk = (2**31 - 1) // n
+        self.assertEqual(chunk, 8648)
+        x = torch.randn(2 * chunk + 1, HIDDEN, generator=gen, device="cuda")
+        x = x.bfloat16()
+        for tokens in (chunk + 1, 2 * chunk + 1):
+            xt = x[:tokens]
+            self.assertTrue(gguf_mmq_matmul_serves(xt, w, qtype))
+            y = gguf_mmq_matmul(xt, w, qtype)
+            for start in range(0, tokens, chunk):
+                one = gguf_mmq_matmul(xt[start : start + chunk], w, qtype)
+                self.assertTrue(
+                    torch.equal(y[start : start + chunk], one), f"T={tokens} {start}"
+                )
+                del one
+            del y
+        del w, x
+        w = packed_rows(qtype, (256,), HIDDEN, gen)
+        x = torch.randn(4, 25, HIDDEN, generator=gen, device="cuda").bfloat16()
+        self.assertEqual(layer.native_dense_route(x.view(100, -1), w, qtype), "mmq")
+        y = layer.fused_mul_mat_gguf(x, w, qtype)
+        self.assertEqual(tuple(y.shape), (4, 25, 256))
+        self.assertTrue(
+            torch.equal(y.view(100, -1), gguf_mmq_matmul(x.view(100, -1), w, qtype))
+        )
+        # 65535 tiles of 128 rows a grid column
+        qtype = 158
+        x = torch.zeros(2, 256, dtype=torch.bfloat16, device="cuda")
+        tall = torch.empty(
+            (65535 * 128 + 1, row_bytes(qtype, 256)), dtype=torch.uint8, device="cuda"
+        )
+        self.assertFalse(gguf_mmq_matmul_serves(x, tall, qtype))
+        self.assertTrue(gguf_mmq_matmul_serves(x, tall[: 65535 * 128], qtype))
 
 
 if __name__ == "__main__":

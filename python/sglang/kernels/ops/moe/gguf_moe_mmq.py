@@ -9,12 +9,18 @@ The device code is ported from ik_llama.cpp's MoE MMQ (``mmq_id``) path, see
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    load_jit,
+    make_cpp_args,
+    parallel_compile,
+)
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -120,4 +126,154 @@ def gguf_moe_mmq(
         row,
         tokens,
     )
+    return output
+
+
+# The dense form of the kernel: one packed matrix, a batch of consecutive activation
+# rows (sgl_kernel/quantization/gguf_mma/mmq_dense.cuh). It serves every type of
+# GGUF_MOE_MMQ_TYPES through that type's tile loader and products, with the MoE
+# kernel's bits for the matrix as the one expert of every row.
+#
+# Its builds: the activation rows a CTA multiplies (the kernel's mmq_x). A CTA
+# unpacks its 128-row weight tile once whatever its fill and multiplies every column
+# of its tile, so a call takes the build that costs least for its shape.
+GGUF_MMQ_DENSE_TILES = (16, 32, 64, 128)
+# What a CTA spends on a block of 256 values besides its columns, in columns:
+# unpacking the weight tile (measured on IQ4_KS, RTX PRO 6000 Blackwell: 0.94 us
+# and 0.024 us a column).
+_DENSE_TILE_FIXED_COLUMNS = 38
+# The address a packed row must start on (MmqTraits kAlignment) where it is not the
+# vector kernel's for the type; 4 for a type in neither table.
+GGUF_MMQ_DENSE_ALIGNMENT: Dict[int, int] = {22: 2}
+
+
+@cache_once
+def _jit_gguf_mmq_dense_module(
+    dtype: torch.dtype, quant_type: int, tile: int
+) -> Module:
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
+    if quant_type not in GGUF_MOE_MMQ_TYPES:
+        raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
+    if tile not in GGUF_MMQ_DENSE_TILES:
+        raise ValueError(f"Unsupported GGUF dense MMQ tile: {tile}")
+    args = make_cpp_args(dtype, quant_type, tile)
+    return load_jit(
+        "gguf_mmq_dense",
+        *args,
+        cuda_files=["gemm/gguf_mmq_dense.cuh"],
+        cuda_wrappers=[("run", f"gguf_mmq_dense<{args}>")],
+    )
+
+
+@cache_once
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def gguf_mmq_matmul_tile(tokens: int, rows: int, sm_count: int) -> int:
+    """The build (mmq_x) a dense call of ``tokens`` activation rows on a matrix of
+    ``rows`` rows takes on a device of ``sm_count`` multiprocessors.
+
+    The call is ceil(tokens / tile) * ceil(rows / 128) CTAs of equal work, one a
+    multiprocessor at a time, so it lasts as many rounds as that count fills the
+    device, each of a CTA's time: the fixed part plus its columns. The cheapest
+    build wins, the larger of two equal ones. The output bits do not depend on it.
+    """
+    best, best_cost = GGUF_MMQ_DENSE_TILES[0], None
+    row_tiles = -(-rows // 128)
+    for tile in GGUF_MMQ_DENSE_TILES:
+        rounds = -(-(-(-tokens // tile) * row_tiles) // max(1, sm_count))
+        cost = rounds * (_DENSE_TILE_FIXED_COLUMNS + tile)
+        if best_cost is None or cost <= best_cost:
+            best, best_cost = tile, cost
+    return best
+
+
+def gguf_mmq_matmul_prepare(dtype: torch.dtype, type: int) -> None:
+    """Build (or load from the JIT cache) every build of the dense kernel for
+    ``type``, before any forward or graph capture."""
+    parallel_compile(
+        [
+            (lambda t=tile: _jit_gguf_mmq_dense_module(dtype, int(type), t))
+            for tile in GGUF_MMQ_DENSE_TILES
+        ]
+    )
+
+
+def gguf_mmq_matmul_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) -> bool:
+    """Whether ``gguf_mmq_matmul`` takes this call: a type of the MMQ kernel, a 2-D
+    input in a dtype the kernel is built for, whole packed rows (row header + K / 256
+    blocks), contiguous, on the address the type's rows need, a matrix the kernel's
+    int32 offsets and its grid hold. Any number of rows of input: a batch larger
+    than the kernel's offsets of a call hold runs in chunks. A caller takes another
+    path when it does not."""
+    layout = GGUF_MOE_MMQ_TYPES.get(int(type))
+    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+        return False
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    meta, block = layout
+    alignment = GGUF_MMQ_DENSE_ALIGNMENT.get(
+        int(type), GGUF_MOE_VEC_IK_TYPES.get(int(type), (0, 0, 4))[2]
+    )
+    k = x.shape[1]
+    rows, row_bytes = qweight.shape
+    limit = 2**31 - 1
+    return (
+        qweight.dtype == torch.uint8
+        and x.is_cuda
+        and qweight.device == x.device
+        and qweight.is_contiguous()
+        and k > 0
+        and k % 256 == 0
+        and row_bytes == meta + k // 256 * block
+        and row_bytes % alignment == 0
+        and qweight.data_ptr() % alignment == 0
+        and rows > 0
+        and rows <= 65535 * 128
+        and rows * row_bytes <= limit
+    )
+
+
+@debug_kernel_api
+def gguf_mmq_matmul(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    type: int,
+    tile: int | None = None,
+) -> torch.Tensor:
+    """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of a
+    type of the MMQ kernel, multiplied from the packed bytes on int8 tensor cores:
+    the weights are unpacked once a tile of activation rows and never dequantised
+    whole. [tokens, rows] in ``x``'s dtype; the activations are rounded to Q8_1 as
+    in ``gguf_moe_mmq``, whose bits this gives for the matrix as the one expert of
+    every row. ``tile`` names the build (default: ``gguf_mmq_matmul_tile``). The
+    caller checks ``gguf_mmq_matmul_serves`` first.
+
+    The kernel indexes a call's output with int32 offsets: a batch of more than
+    (2**31 - 1) // rows rows runs in chunks of that many, each a call of its own
+    with the bits it gives alone, into the one output."""
+    tokens, rows = x.shape[0], qweight.shape[0]
+    if tokens == 0 or rows == 0:
+        return x.new_empty((tokens, rows))
+    if not x.is_contiguous():
+        x = x.contiguous()
+    # every element of the output is written
+    output = torch.empty((tokens, rows), dtype=x.dtype, device=x.device)
+    chunk = (2**31 - 1) // rows
+    for start in range(0, tokens, chunk):
+        part = x[start : start + chunk]
+        build = tile
+        if build is None:
+            index = x.device.index
+            if index is None:
+                index = torch.cuda.current_device()
+            build = gguf_mmq_matmul_tile(part.shape[0], rows, _sm_count(index))
+        quantized_input = torch.empty(
+            (x.shape[1] // 128, part.shape[0], 36), dtype=torch.int32, device=x.device
+        )
+        _jit_gguf_mmq_dense_module(x.dtype, int(type), int(build)).run(
+            part, qweight, output[start : start + chunk], quantized_input
+        )
     return output

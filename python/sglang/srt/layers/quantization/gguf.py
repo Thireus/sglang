@@ -3,6 +3,7 @@
 # Adapted from: https://github.com/vllm-project/vllm/blob/ab3e80042eac24dd362408e6d63ad98768046359/vllm/model_executor/layers/quantization/gguf.py
 from __future__ import annotations
 
+import functools
 import logging
 import warnings
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -31,7 +32,14 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_device_capability,
+    is_cuda,
+    is_hip,
+    is_musa,
+    is_npu,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -59,6 +67,9 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_mmq import (
         GGUF_MOE_MMQ_TYPES,
         _jit_gguf_moe_mmq_module,
+        gguf_mmq_matmul,
+        gguf_mmq_matmul_prepare,
+        gguf_mmq_matmul_serves,
         gguf_moe_mmq,
         gguf_moe_mmq_block_size,
     )
@@ -265,6 +276,75 @@ def native_vec_max_rows(qweight_type: int) -> int:
     return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
 
 
+@functools.lru_cache(maxsize=None)
+def _mma_capable() -> bool:
+    """Whether the GPU runs the int8 tensor-core kernels: compute capability 8.0 or
+    newer. Below it their int8 mma.sync traps (gguf_mma/mma.cuh), and a type keeps
+    the kernels it had. Asked at the first call, not at import: a host without a
+    GPU imports this module too."""
+    if not _is_cuda:
+        return False
+    major, minor = get_device_capability()
+    return major is not None and (major, minor) >= (8, 0)
+
+
+# The types a dense layer may run on the batched MMQ kernel: the kernel's own table
+# says which (a type gains the route with its entry there), the switch which are in use.
+_MMQ_DENSE_TYPES = frozenset(GGUF_MOE_MMQ_TYPES) if _is_cuda else frozenset()
+# The first row count of that route for a type with no vector kernel of the kind
+# above (such a type keeps its other paths below it), and the last one per type
+# where it is not SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS. A type with a vector kernel
+# takes MMQ from the row after the vector kernel's limit.
+_NATIVE_DENSE_MMQ_MIN_ROWS: dict = {}
+_NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {}
+
+
+def native_dense_mmq_types() -> frozenset:
+    """The types the batched MMQ kernel serves in a dense layer now
+    (SGLANG_GGUF_NATIVE_TYPES), none on a GPU older than sm_80."""
+    if not _MMQ_DENSE_TYPES or not _mma_capable():
+        return frozenset()
+    # imported here: the loader package imports this one
+    from sglang.srt.model_loader.gguf_ik.types import native_served_ids
+
+    return native_served_ids() & _MMQ_DENSE_TYPES
+
+
+def native_dense_mmq_max_rows(qweight_type: int) -> int:
+    """Rows of input up to which a dense layer of this type runs the batched MMQ
+    kernel: SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS when it is set (one limit for every
+    type, 0 keeps every type off it), else the type's own default."""
+    limit = envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS
+    if limit.is_set():
+        return limit.get()
+    return _NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+
+
+def native_dense_route(
+    x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
+) -> Optional[str]:
+    """The kernel a dense layer multiplies this call with straight from the packed
+    rows: "vec" (the vector kernel, up to the type's row limit), "mmq" (the batched
+    MMQ kernel, from there to its own limit), or None: the type's other paths. A
+    type is on a route when the route's kernel has it in its table, the switch
+    keeps it and the kernel takes the shapes."""
+    rows = x.shape[0]
+    if (
+        qweight_type in native_vec_types()
+        and rows <= native_vec_max_rows(qweight_type)
+        and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
+    ):
+        return "vec"
+    if (
+        qweight_type in native_dense_mmq_types()
+        and _NATIVE_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 1) <= rows
+        and rows <= native_dense_mmq_max_rows(qweight_type)
+        and gguf_mmq_matmul_serves(x, qweight, qweight_type)
+    ):
+        return "mmq"
+    return None
+
+
 def ggml_moe_get_block_size(qweight_type: int) -> int:
     # MOE_X in the CUDA/MUSA GGUF MMQ kernels is 4. The released wheel's
     # Tensor-free metadata operator has no catch-all dispatch registration.
@@ -300,8 +380,21 @@ def fused_mul_mat_gguf(
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
         return x @ qweight.T
+    if x.dim() != 2:
+        # the kernels take a batch of rows: a 3-D input is multiplied as its rows
+        y = fused_mul_mat_gguf(x.reshape(-1, x.shape[-1]), qweight, qweight_type)
+        return y.view(*x.shape[:-1], y.shape[-1])
+    route = native_dense_route(x, qweight, qweight_type) if _is_cuda else None
+    if route == "vec":
+        # a type with a vector kernel, at a decode-size batch: multiplied straight
+        # from the packed rows
+        y = gguf_a8_vec_matmul(x, qweight, qweight_type)
+    elif route == "mmq":
+        # past the vector kernel's rows: the batched MMQ kernel, the weights
+        # unpacked once a tile of input rows and never dequantised whole
+        y = gguf_mmq_matmul(x, qweight, qweight_type)
     # enable MMVQ in contiguous batching with batch_size=1
-    if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
+    elif x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants)
     elif qweight_type in MMQ_QUANT_TYPES:
@@ -311,18 +404,9 @@ def fused_mul_mat_gguf(
         weight = dequantize_gguf_weight(qweight, qweight_type, x.dtype)
         y = x @ weight.T
     elif qweight_type in JIT_DEQUANT_TYPES:
-        if (
-            qweight_type in native_vec_types()
-            and x.shape[0] <= native_vec_max_rows(qweight_type)
-            and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
-        ):
-            # an ik type with a vector kernel, at a decode-size batch: multiplied
-            # straight from the packed rows
-            y = gguf_a8_vec_matmul(x, qweight, qweight_type)
-        else:
-            # ik types without a matmul kernel, and the batches and shapes theirs
-            # does not take: dequantize into the shared scratch
-            y = gguf_dequantize_matmul(x, qweight, qweight_type)
+        # ik types without a matmul kernel, and the batches and shapes theirs
+        # does not take: dequantize into the shared scratch
+        y = gguf_dequantize_matmul(x, qweight, qweight_type)
     else:
         # Raise an error if the quantization type is not supported.
         # Might be useful if llama.cpp adds a new quantization type.
@@ -717,6 +801,10 @@ class GGUFLinearMethod(LinearMethodBase):
         # the vector kernel of the types that have one: a decode batch compiles nothing
         for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):
             _jit_gguf_moe_vec_module(dtype, int(qweight_type))
+        # and the batched MMQ kernel of the types a larger batch runs on
+        for qweight_type in sorted({t[0] for t in tensors} & native_dense_mmq_types()):
+            if native_dense_mmq_max_rows(qweight_type) > 0:
+                gguf_mmq_matmul_prepare(dtype, int(qweight_type))
         # An embedding table is sized too: a tied output head multiplies with it.
         for qweight_type, rows, row_bytes in tensors:
             gguf_dequantize_reserve(
