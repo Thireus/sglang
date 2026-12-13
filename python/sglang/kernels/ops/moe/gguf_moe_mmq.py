@@ -52,14 +52,33 @@ GGUF_MOE_MMQ_TYPES = {
     134: (2, 52),  # IQ1_BN (four blocks of 64 values)
     135: (4, 64),  # IQ2_BN (the same)
 }
+# ggml's classic types on the same kernel (sgl_kernel/quantization/gguf_mma/mmq_classic.cuh):
+# a table of their own, the one above is also the set of types a hot/cold cold tier takes.
+GGUF_MOE_MMQ_CLASSIC_TYPES = {
+    2: (0, 144),  # Q4_0 (eight blocks of 32 values)
+    3: (0, 160),  # Q4_1 (the same)
+    6: (0, 176),  # Q5_0 (the same)
+    7: (0, 192),  # Q5_1 (the same)
+    8: (0, 272),  # Q8_0 (the same)
+}
 GGUF_MOE_MMQ_BLOCKS = (16, 32)
 # BLOCK 16 beat 32 on SM120 at every measured shape (RTX 5090, 3 types x 2 projections x 7 loads).
 GGUF_MOE_MMQ_DEFAULT_BLOCK = 16
 
 
+def _mmq_row_layout(quant_type: int) -> tuple:
+    """Row header bytes and block bytes per 256 values of a type the kernel serves."""
+    quant_type = int(quant_type)
+    if quant_type in GGUF_MOE_MMQ_TYPES:
+        return GGUF_MOE_MMQ_TYPES[quant_type]
+    if quant_type in GGUF_MOE_MMQ_CLASSIC_TYPES:
+        return GGUF_MOE_MMQ_CLASSIC_TYPES[quant_type]
+    raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
+
+
 def gguf_moe_mmq_row_bytes(quant_type: int, k: int) -> int:
     """Bytes of one packed row of ``k`` values, row header included."""
-    meta, block = GGUF_MOE_MMQ_TYPES[int(quant_type)]
+    meta, block = _mmq_row_layout(quant_type)
     if k % 256:
         raise ValueError(f"GGUF MMQ needs K % 256 == 0, got {k}")
     return meta + k // 256 * block
@@ -67,8 +86,7 @@ def gguf_moe_mmq_row_bytes(quant_type: int, k: int) -> int:
 
 def gguf_moe_mmq_block_size(quant_type: int) -> int:
     """Rows per expert block for ``moe_align_block_size`` (the kernel's mmq_x)."""
-    if int(quant_type) not in GGUF_MOE_MMQ_TYPES:
-        raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
+    _mmq_row_layout(quant_type)
     return GGUF_MOE_MMQ_DEFAULT_BLOCK
 
 
@@ -76,8 +94,7 @@ def gguf_moe_mmq_block_size(quant_type: int) -> int:
 def _jit_gguf_moe_mmq_module(dtype: torch.dtype, quant_type: int, block: int) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in GGUF_MOE_MMQ_TYPES:
-        raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
+    _mmq_row_layout(quant_type)
     if block not in GGUF_MOE_MMQ_BLOCKS:
         raise ValueError(f"Unsupported GGUF MMQ block size: {block}")
     args = make_cpp_args(dtype, quant_type, block)
