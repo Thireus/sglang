@@ -2385,7 +2385,7 @@ class Envs:
     # form of that kernel (int8 tensor cores, straight from the packed rows) up to
     # this many rows of input, and dequantises and multiplies above; 0: never. While
     # this is not set, a type may have a limit of its own: the K family (blocks of 16
-    # values with their own scale) stops at 384 to 512 rows.
+    # values with their own scale) stops at 512 to 1024 rows.
     SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS = EnvInt(1 << 30)
     # That kernel spreads a call over the device with stream-k (equal ranges of the
     # work, one a multiprocessor) where plain tiling (a CTA a tile) would leave

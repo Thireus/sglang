@@ -24,6 +24,10 @@
 // dense call's rows are consecutive, so the tile is one contiguous run of the quantised
 // activations and is copied 16 bytes at a time. On a 17408 x 5120 IQ4_KS matrix and 2048 rows
 // (RTX PRO 6000 Blackwell) the gather is half of the MoE kernel's time at mmq_x = 128.
+//
+// The copies are asynchronous (cp.async) into two y tiles: a plain load stalls its warp until the
+// bytes arrive, so the next half's tile travels while the CTA unpacks the weights or multiplies
+// the half before it. The values in shared memory are the same: so are the output bits.
 #pragma once
 
 #include <sgl_kernel/quantization/gguf_mma/mmq_id.cuh>
@@ -41,10 +45,54 @@ struct alignas(16) MmqDenseVec16 {
 constexpr int kDenseYVecs = kTileYK / 4;  // 16-byte vectors of one block_q8_1_mmq
 static_assert(kTileYK % 4 == 0, "a block_q8_1_mmq is whole 16-byte vectors");
 
+template <int mmq_x>
+constexpr __host__ __device__ int mmq_dense_y_words() {
+  return pad_to(mmq_x * kTileYK, kNWarps * kWarpSize);  // a y tile padded to the thread count
+}
+
 template <int kType, int mmq_x>
 constexpr __host__ __device__ int mmq_dense_shared_words() {
-  // the y tile padded to the thread count, the x tile
-  return pad_to(mmq_x * kTileYK, kNWarps * kWarpSize) + kMmqY * MmqTraits<kType>::kTileXK;
+  // two y tiles (the half being multiplied and the next one on its way), the x tile
+  return 2 * mmq_dense_y_words<mmq_x>() + kMmqY * MmqTraits<kType>::kTileXK;
+}
+
+// cp.async (sm_80+): 16 bytes from global to shared memory without stalling the warp. The copies a
+// thread issues before a commit form a group; wait_group N returns when at most N of the thread's
+// most recent groups are still in flight.
+static __device__ __forceinline__ void
+mmq_dense_cp_async_16(void* __restrict__ shared, const void* __restrict__ global) {
+  const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(global) : "memory");
+}
+
+static __device__ __forceinline__ void mmq_dense_cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" : : : "memory");
+}
+
+template <int kPending>
+static __device__ __forceinline__ void mmq_dense_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(kPending) : "memory");
+}
+
+// Issue the copies of one y tile: the first `columns` activation rows from col0 on of half-block
+// `half` (2 * QK_K block + half) into `tile`. The caller closes the group.
+template <int mmq_x>
+static __device__ __forceinline__ void mmq_dense_copy_y(
+    const int* __restrict__ y,
+    int* __restrict__ tile,
+    const int64_t half,
+    const int nrows_y,
+    const int col0,
+    const int columns) {
+  const MmqDenseVec16* by0 = (const MmqDenseVec16*)(y + (half * nrows_y + col0) * kTileYK);
+  const int tid = threadIdx.y * kWarpSize + threadIdx.x;
+#pragma unroll
+  for (int v0 = 0; v0 < mmq_x * kDenseYVecs; v0 += kNWarps * kWarpSize) {
+    const int v = v0 + tid;
+    if (v < columns * kDenseYVecs) {
+      mmq_dense_cp_async_16(tile + 4 * v, by0 + v);
+    }
+  }
 }
 
 // mmq_write_back_mma: column j of the tile is activation row j, written where j <= j_max.
@@ -123,8 +171,9 @@ static __device__ __forceinline__ void mmq_dense_process_tile(
   using Traits = MmqTraits<kType>;
 
   extern __shared__ int data_mul_mat_q[];
-  int* tile_y = data_mul_mat_q;
-  int* tile_x = tile_y + pad_to(mmq_x * kTileYK, kNWarps * kWarpSize);
+  int* tile_y0 = data_mul_mat_q;
+  int* tile_y1 = tile_y0 + mmq_dense_y_words<mmq_x>();
+  int* tile_x = tile_y1 + mmq_dense_y_words<mmq_x>();
 
   const int col0 = jt * mmq_x;
   const int tid = threadIdx.y * kWarpSize + threadIdx.x;
@@ -132,44 +181,53 @@ static __device__ __forceinline__ void mmq_dense_process_tile(
   const char* xt = x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
   const int tile_y_max_j = nrows_y - col0 - 1;
-  // the last tile of a call may hold fewer rows than mmq_x: its other columns repeat the last
-  // row (never written back), so no word past the activations is read
-  const bool whole = tile_y_max_j >= mmq_x - 1;
+  // the last tile of a call may hold fewer rows than mmq_x: its other columns are zero (never
+  // written back), so no word past the activations is read
+  const int columns = min(tile_y_max_j + 1, mmq_x);
+  if (columns < mmq_x) {
+#pragma unroll
+    for (int l0 = 0; l0 < mmq_x * kTileYK; l0 += kNWarps * kWarpSize) {
+      const int l = l0 + tid;
+      if (l >= columns * kTileYK && l < mmq_x * kTileYK) {
+        tile_y0[l] = 0;
+        tile_y1[l] = 0;
+      }
+    }
+  }
 
   float sum[mmq_x * kMmqY / (kNWarps * kWarpSize)] = {0.0f};
 
+  // the first half of the first block
+  mmq_dense_copy_y<mmq_x>(y, tile_y0, 2 * (int64_t)kb0_start, nrows_y, col0, columns);
+  mmq_dense_cp_async_commit();
+
   for (int kb0 = kb0_start; kb0 < kb0_stop; ++kb0) {
+    // the second half travels while the block's weights are unpacked
+    mmq_dense_copy_y<mmq_x>(y, tile_y1, 2 * (int64_t)kb0 + 1, nrows_y, col0, columns);
+    mmq_dense_cp_async_commit();
+
     Traits::template load<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);
 
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-      const MmqDenseVec16* by0 = (const MmqDenseVec16*)(y + ((int64_t)(2 * kb0 + k) * nrows_y + col0) * kTileYK);
-      if (whole) {
-#pragma unroll
-        for (int v0 = 0; v0 < mmq_x * kDenseYVecs; v0 += kNWarps * kWarpSize) {
-          const int v = v0 + tid;
-          if (v < mmq_x * kDenseYVecs) {
-            ((MmqDenseVec16*)tile_y)[v] = by0[v];
-          }
-        }
-      } else {
-#pragma unroll
-        for (int v0 = 0; v0 < mmq_x * kDenseYVecs; v0 += kNWarps * kWarpSize) {
-          const int v = v0 + tid;
-          if (v < mmq_x * kDenseYVecs) {
-            const int col = v / kDenseYVecs;
-            ((MmqDenseVec16*)tile_y)[v] = by0[v - (col - min(col, tile_y_max_j)) * kDenseYVecs];
-          }
-        }
-      }
+    mmq_dense_cp_async_wait<1>();  // the first half is in
+    __syncthreads();
 
-      __syncthreads();
+    Traits::template dot<mmq_x, kMmqY>(tile_x, tile_y0, sum, 0);
 
-      Traits::template dot<mmq_x, kMmqY>(tile_x, tile_y, sum, k * kTileNeK);
+    __syncthreads();
 
-      __syncthreads();
+    // the first half of the next block travels while the second half is multiplied
+    if (kb0 + 1 < kb0_stop) {
+      mmq_dense_copy_y<mmq_x>(y, tile_y0, 2 * (int64_t)kb0 + 2, nrows_y, col0, columns);
     }
+    mmq_dense_cp_async_commit();
+    mmq_dense_cp_async_wait<1>();  // the second half is in
+    __syncthreads();
+
+    Traits::template dot<mmq_x, kMmqY>(tile_x, tile_y1, sum, kTileNeK);
+
+    __syncthreads();
   }
+  mmq_dense_cp_async_wait<0>();
 
   if (part == nullptr) {
     mmq_dense_write_back<scalar_t, mmq_x, kMmqY, need_check>(
