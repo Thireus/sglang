@@ -1118,15 +1118,16 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
-# FlashInfer's b12x GEMM (0.7.2) refills a pipeline slot by TMA, an async-proxy write, as
-# soon as the MMA warps have released it, but they read the slot with ldmatrix through the
-# generic proxy and no fence.proxy.async orders those reads before the refill. With other
-# work on the GPU the refill can land before the slot's last k-block is read: a whole tile
-# comes out wrong, at random (greedy drift on DeepSeek-V4.1). A copy of the kernel module with
-# that one fence, after the TMA producer's empty-slot wait, sits beside this file; it replaces
-# FlashInfer's module only when that module is the exact file the copy was made from.
+# FlashInfer's b12x GEMM (0.7.2 to 0.7.6.post1) refills a pipeline slot by TMA, an async-
+# proxy write, as soon as the MMA warps have released it, but they read the slot with
+# ldmatrix through the generic proxy and no fence.proxy.async orders those reads before the
+# refill. With other work on the GPU the refill can land before the slot's last k-block is
+# read: a whole tile comes out wrong, at random (greedy drift on DeepSeek-V4.1). A copy of
+# the 0.7.6.post1 kernel module with that fence after the TMA producer's empty-slot wait, and
+# after the SVDQuant correction loop's, sits beside this file; it replaces FlashInfer's
+# module only when that module is the exact file the copy was made from.
 _B12X_KERNEL_MODULE = "flashinfer.gemm.kernels.dense_blockscaled_gemm_sm120_b12x"
-_B12X_KERNEL_SHA256 = "6739702e27afad21767b71024678b35c6892e3f9c74aaff375fb3f6734399f86"
+_B12X_KERNEL_SHA256 = "73d5851e5a7e85301cd5867e6ddf0111c2690a2ab2530db0058c0c7125a4f73c"
 _B12X_FENCED_COPY = "flashinfer_b12x_sm120_fenced.py"
 _B12X_PRODUCER_ACQUIRE = "mainloop_pipeline.producer_acquire(mainloop_producer_state)"
 _B12X_REFILL_FENCE = 'cute.arch.fence_proxy("async.shared", space="cta")'
@@ -1217,8 +1218,8 @@ def _flashinfer_b12x_mxfp8_usable() -> bool:
         if not fence:
             logger.warning(
                 "FlashInfer b12x MXFP8 GEMM unavailable on SM%d: its kernel module is "
-                "neither fenced nor the FlashInfer 0.7.2 file the fenced copy was made "
-                "from, and unfenced it can refill a pipeline slot before reading it; "
+                "neither fenced nor the FlashInfer 0.7.6.post1 file the fenced copy was "
+                "made from, and unfenced it can refill a pipeline slot before reading it; "
                 "block-fp8-as-MXFP8 linears stay on CUTLASS.",
                 sm,
             )

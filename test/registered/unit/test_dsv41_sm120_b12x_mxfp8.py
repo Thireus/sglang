@@ -1,8 +1,8 @@
 """Block-fp8 linears served as MXFP8 on SM12x (DeepSeek-V4.1's 32-wide ue8m0
 blocks): FlashInfer b12x for K % 128 == 0 when FlashInfer can run it (SM120/121,
 CUDA 13+, nvidia-cutlass-dsl >= 4.6.0) and its kernel fences the pipeline slot
-refill (FlashInfer's own module, or the fenced copy of the 0.7.2 module put in its
-place), its CUTLASS MXFP8 GEMM otherwise, after sgl-project/sglang#45262. Every
+refill (FlashInfer's own module, or the fenced copy of the 0.7.6.post1 module put in
+its place), its CUTLASS MXFP8 GEMM otherwise, after sgl-project/sglang#45262. Every
 other backend and checkpoint is unchanged."""
 
 import hashlib
@@ -42,6 +42,15 @@ ACQUIRE = (
     "                    mainloop_pipeline.producer_acquire(mainloop_producer_state)\n"
 )
 FENCE = '                    cute.arch.fence_proxy("async.shared", space="cta")\n'
+SVDQUANT_WAIT = (
+    "                        mainloop_pipeline.sync_object_empty.wait(\n"
+    "                            mainloop_producer_state.index,\n"
+    "                            mainloop_producer_state.phase,\n"
+    "                        )\n"
+)
+SVDQUANT_FENCE = (
+    '                        cute.arch.fence_proxy("async.shared", space="cta")\n'
+)
 
 
 class _FakeMmMxfp8:
@@ -175,8 +184,8 @@ class TestDsv41Sm120B12xMxfp8(CustomTestCase):
             self.assertFalse(fp8_utils.can_serve_block_fp8_as_mxfp8(None, "ue8m0"))
 
     def test_unfenced_kernel_keeps_cutlass(self):
-        # FlashInfer's kernel neither fences the refill nor is the 0.7.2 file the copy
-        # was made from: b12x would race under concurrent work, so CUTLASS stays.
+        # FlashInfer's kernel neither fences the refill nor is the 0.7.6.post1 file the
+        # copy was made from: b12x would race under concurrent work, so CUTLASS stays.
         self.fence = ""
         with self.assertLogs(fp8_utils.logger, level="WARNING") as logs:
             fn, _ = self._dispatch()
@@ -206,7 +215,7 @@ class TestDsv41Sm120B12xMxfp8(CustomTestCase):
         )
         self.assertFalse(fp8_utils._b12x_refill_is_fenced(FENCE))
 
-    def test_fenced_copy_is_flashinfer_072_plus_the_fence(self):
+    def test_fenced_copy_is_flashinfer_076_plus_the_fences(self):
         here = os.path.dirname(os.path.abspath(fp8_utils.__file__))
         with open(
             os.path.join(here, fp8_utils._B12X_FENCED_COPY), encoding="utf-8"
@@ -227,17 +236,23 @@ class TestDsv41Sm120B12xMxfp8(CustomTestCase):
         with open(stock_path, "rb") as f:
             data = f.read()
         if hashlib.sha256(data).hexdigest() != fp8_utils._B12X_KERNEL_SHA256:
-            self.skipTest("installed FlashInfer is not 0.7.2's b12x kernel")
+            self.skipTest("installed FlashInfer is not 0.7.6.post1's b12x kernel")
         stock = data.decode("utf-8")
         self.assertEqual(stock.count(ACQUIRE), 1)
+        self.assertEqual(stock.count(SVDQUANT_WAIT), 1)
         # The copy is a comment header, then FlashInfer's file with the fence after the
-        # producer's empty-slot wait; one comment line of it is reworded, nothing else.
+        # producer's empty-slot wait and after the SVDQuant correction loop's; one comment
+        # line of it is reworded, nothing else.
         start = copy.index(stock.split("\n", 1)[0] + "\n")
         self.assertTrue(
             all(line.startswith("# ") for line in copy[:start].splitlines())
         )
         got = copy[start:].split("\n")
-        want = stock.replace(ACQUIRE, ACQUIRE + FENCE).split("\n")
+        want = (
+            stock.replace(ACQUIRE, ACQUIRE + FENCE)
+            .replace(SVDQUANT_WAIT, SVDQUANT_WAIT + SVDQUANT_FENCE)
+            .split("\n")
+        )
         self.assertEqual(len(got), len(want))
         changed = [(a, b) for a, b in zip(got, want) if a != b]
         self.assertEqual(len(changed), 1, changed)
