@@ -65,6 +65,7 @@ if _is_cuda:
 
     from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
     from sglang.kernels.ops.moe.gguf_moe_mmq import (
+        GGUF_MOE_MMQ_CLASSIC_TYPES,
         GGUF_MOE_MMQ_TYPES,
         _jit_gguf_moe_mmq_module,
         gguf_mmq_matmul,
@@ -404,6 +405,56 @@ def native_kernels_cover(qweight: torch.Tensor, qweight_type: int) -> bool:
     return gguf_mmq_matmul_serves_weight(qweight, qweight_type)
 
 
+# ggml's classic types on the int8 tensor-core MoE kernel: an all-GGUF MoE layer above
+# 64 tokens runs the GGUF MoE MMQ kernel where the earlier build ran the dp4a kernel
+# (tiles of 4 tokens) for the standard and K types and the vector kernel for the
+# i-quants. Experts of whole 256-value steps only. IQ2_S, whose tiles that kernel had
+# already, is one of them.
+_CLASSIC_MMQ_TYPES = (
+    (frozenset(GGUF_MOE_MMQ_CLASSIC_TYPES) | {int(WeightType.IQ2_S)}) & MMVQ_QUANT_TYPES
+    if _is_cuda
+    else frozenset()
+)
+_CLASSIC_MMQ_MODES = ("mma", "legacy")
+
+
+def classic_mmq_types() -> frozenset:
+    """The classic types the int8 tensor-core kernels serve now: every one of them,
+    or none with SGLANG_GGUF_CLASSIC_MMQ=legacy or SGLANG_GGUF_NATIVE_TYPES=none, and
+    none on a GPU older than sm_80."""
+    if not _CLASSIC_MMQ_TYPES or not _mma_capable():
+        return frozenset()
+    mode = (envs.SGLANG_GGUF_CLASSIC_MMQ.get() or "mma").strip().lower()
+    if mode not in _CLASSIC_MMQ_MODES:
+        raise ValueError(
+            f"SGLANG_GGUF_CLASSIC_MMQ={mode!r}: one of {', '.join(_CLASSIC_MMQ_MODES)}"
+        )
+    native = (envs.SGLANG_GGUF_NATIVE_TYPES.get() or "").strip().lower()
+    if mode == "legacy" or native == "none":
+        return frozenset()
+    return _CLASSIC_MMQ_TYPES
+
+
+def _classic_whole_steps(qweight: torch.Tensor, qweight_type: int) -> bool:
+    """Whether packed rows of a classic type are whole steps of 256 values."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    return (qweight.shape[-1] // type_size * block_size) % 256 == 0
+
+
+def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -> bool:
+    """Whether the MoE MMQ kernel takes experts [E, rows, row_bytes] of a classic type
+    for ``routes`` (tokens x top_k) routes: rows of whole 256-value steps, and the
+    sizes its launcher's int32 offsets hold (gguf_moe_mmq.cuh: an expert's rows x row
+    bytes, routes x rows)."""
+    rows, row_bytes = qweight.shape[-2], qweight.shape[-1]
+    limit = 2**31 - 1
+    return (
+        _classic_whole_steps(qweight, qweight_type)
+        and rows * row_bytes <= limit
+        and routes <= limit // rows
+    )
+
+
 def ggml_moe_get_block_size(qweight_type: int) -> int:
     # MOE_X in the CUDA/MUSA GGUF MMQ kernels is 4. The released wheel's
     # Tensor-free metadata operator has no catch-all dispatch registration.
@@ -525,12 +576,28 @@ def fused_moe_gguf(
         if part:
             native_vec, native_mmq = native_vec - part, native_mmq - part
     moe_vec = MMVQ_QUANT_TYPES | native_vec if native_vec else MMVQ_QUANT_TYPES
+    # the classic types on the same MoE MMQ kernel (experts of whole 256-value steps
+    # within the launcher's int32 bounds); both projections run on one kernel, so a
+    # type serves only when every projection of that type does: an expert width of
+    # 1408 keeps the earlier kernels
+    classic_mmq = classic_mmq_types()
+    if classic_mmq and x.shape[0] > MOE_MMQ_MIN_TOKENS:
+        pairs = ((qweight_type, w1), (qweight_type2, w2))
+        routes = x.shape[0] * topk_ids.shape[1]
+        part = {
+            t
+            for t, w in pairs
+            if t in classic_mmq and not _classic_mmq_serves(w, t, routes)
+        }
+        classic_mmq = frozenset(t for t, _ in pairs if t in classic_mmq) - part
+        native_mmq = native_mmq | classic_mmq
     out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
     if (
         qweight_type2 in MMQ_QUANT_TYPES
         and qweight_type in MMQ_QUANT_TYPES
         and x.shape[0] > 64
+        and not (qweight_type in native_mmq and qweight_type2 in native_mmq)
     ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
@@ -576,7 +643,7 @@ def fused_moe_gguf(
         and qweight_type in native_mmq
         and qweight_type2 in native_mmq
     ):
-        # ik types with a MoE MMQ kernel of their own (kernels/ops/moe/gguf_moe_mmq.py)
+        # types with a MoE MMQ kernel of their own (kernels/ops/moe/gguf_moe_mmq.py)
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]

@@ -2394,6 +2394,14 @@ class Envs:
     # such a call depend on its shape and on the device's multiprocessor count; 0
     # keeps plain tiling everywhere, whose bits depend on neither.
     SGLANG_GGUF_DENSE_MMQ_STREAM_K = EnvBool(True)
+    # ggml's classic types (Q4_0 to Q8_0, Q2_K to Q6_K and the i-quants) in an
+    # all-GGUF MoE layer above 64 tokens: "mma" runs the int8 tensor-core MoE kernel
+    # (kernels/ops/moe/gguf_moe_mmq.py), "legacy" the earlier ones (the dp4a kernel
+    # in tiles of 4 tokens for the standard and K types, the vector kernel for the
+    # i-quants). SGLANG_GGUF_NATIVE_TYPES=none is "legacy" too. The tensor-core
+    # kernel applies a type's offset to the 8-bit activations it multiplies, the
+    # dp4a kernel to the unrounded ones, so the two do not give the same bits.
+    SGLANG_GGUF_CLASSIC_MMQ = EnvStr("mma")
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in

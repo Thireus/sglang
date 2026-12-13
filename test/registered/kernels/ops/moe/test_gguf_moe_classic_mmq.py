@@ -17,6 +17,8 @@ The reference weights are gguf-py's numpy dequantisation of the same packed rows
   built for, the ones of its 32-row product (64 and 128 rows of input a block) included; rows of
   the extreme byte values against activations at full scale; all-zero activations.
 * The rows a CUDA graph replays, the host checks, and the row layouts against gguf-py's.
+* ``fused_moe_gguf`` sends all-classic experts above 64 tokens to this kernel;
+  SGLANG_GGUF_CLASSIC_MMQ=legacy and SGLANG_GGUF_NATIVE_TYPES=none keep the earlier kernels.
 
 ``SGLANG_TEST_GGUF_CLASSIC_FIXTURES`` may name a directory of real rows written by ggml's
 quantiser (``<TYPE NAME>.npy``, uint8 [N, row_bytes]): they run the real-valued case too.
@@ -38,6 +40,7 @@ from sglang.kernels.ops.moe.gguf_moe_mmq import (
     gguf_moe_mmq_block_size,
     gguf_moe_mmq_row_bytes,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -380,6 +383,57 @@ class TestGgufMoeClassicMmq(CustomTestCase):
                 mmq(x, bad, ids, qtype, 1)
             with self.assertRaises(ValueError):
                 gguf_moe_mmq_row_bytes(qtype, 288)
+
+    @torch.inference_mode()
+    def test_moe_layer_route(self):
+        """fused_moe_gguf: all-classic experts above 64 tokens on the GGUF MoE MMQ kernel."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq_block_size
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(28)
+        hidden, inter, experts, top_k, tokens = 512, 256, 6, 2, 96
+        for qtype in (2, 12, 14, 23, 16):  # Q4_0, Q4_K, Q6_K, IQ4_XS, IQ2_XXS
+            w1 = packed_rows(qtype, (experts, 2 * inter), hidden, gen)
+            w2 = packed_rows(qtype, (experts, hidden), inter, gen)
+            x = torch.randn(tokens, hidden, generator=gen, device="cuda").bfloat16()
+            ids = torch.rand(tokens, experts, generator=gen, device="cuda").argsort(
+                dim=1
+            )[:, :top_k]
+            ids = ids.to(torch.int32).contiguous()
+            weights = torch.rand(tokens, top_k, generator=gen, device="cuda").bfloat16()
+            got = layer.fused_moe_gguf(x, w1, w2, weights, ids, qtype, qtype, "silu")
+            block = gguf_moe_mmq_block_size(qtype)
+            route = moe_align_block_size(ids, block, experts, pad_expert_ids=True)
+            up = gguf_moe_mmq(x, w1, *route, qtype, 2 * inter, top_k, tokens, block)
+            down = gguf_moe_mmq(
+                silu_and_mul(up), w2, *route, qtype, hidden, 1, tokens * top_k, block
+            )
+            layer.apply_gguf_moe_weights(down, weights, ids)
+            want = torch.empty_like(x)
+            layer.moe_sum(down.view(tokens, top_k, hidden), want)
+            self.assertTrue(torch.equal(got, want), f"type={qtype}")
+            # the earlier kernels with either switch: the same bits from both
+            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                legacy = layer.fused_moe_gguf(
+                    x, w1, w2, weights, ids, qtype, qtype, "silu"
+                )
+            with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
+                none = layer.fused_moe_gguf(
+                    x, w1, w2, weights, ids, qtype, qtype, "silu"
+                )
+            self.assertTrue(torch.equal(legacy, none), f"type={qtype}")
+            err = (got.float() - legacy.float()).abs().max() / legacy.abs().max()
+            self.assertLess(float(err), 0.2, f"type={qtype}")
+            # a batch at the limit keeps the vector kernel with either setting
+            few = layer.fused_moe_gguf(
+                x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
+            )
+            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                few_legacy = layer.fused_moe_gguf(
+                    x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
+                )
+            self.assertTrue(torch.equal(few, few_legacy), f"type={qtype}")
 
 
 if __name__ == "__main__":
