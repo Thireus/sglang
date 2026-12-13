@@ -181,6 +181,11 @@ _DENSE_STREAM_K_PARTS = 800
 # The address a packed row must start on (MmqTraits kAlignment) where it is not the
 # vector kernel's for the type; 4 for a type in neither table.
 GGUF_MMQ_DENSE_ALIGNMENT: Dict[int, int] = {22: 2}
+# the classic types whose blocks are read 2 bytes at a time (Q2_K ends with a half2
+# read in one 4-byte load, as the (d, m) pairs of Q4_1, Q5_1, Q4_K and Q5_K)
+GGUF_MMQ_DENSE_ALIGNMENT.update(
+    {t: 2 for t in (2, 6, 8, 11, 14, 16, 17, 18, 19, 20, 21, 29)}
+)
 
 
 @cache_once
@@ -189,8 +194,7 @@ def _jit_gguf_mmq_dense_module(
 ) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in GGUF_MOE_MMQ_TYPES:
-        raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
+    _mmq_row_layout(quant_type)
     if tile not in GGUF_MMQ_DENSE_TILES:
         raise ValueError(f"Unsupported GGUF dense MMQ tile: {tile}")
     args = make_cpp_args(dtype, quant_type, tile)
@@ -264,7 +268,9 @@ def gguf_mmq_matmul_serves_weight(qweight: torch.Tensor, type: int) -> bool:
     MMQ kernel, whole packed rows of blocks of 256 values, contiguous, on the address
     the type's rows need, and a size the kernel's int32 offsets and its grid
     hold."""
-    layout = GGUF_MOE_MMQ_TYPES.get(int(type))
+    layout = GGUF_MOE_MMQ_TYPES.get(int(type)) or GGUF_MOE_MMQ_CLASSIC_TYPES.get(
+        int(type)
+    )
     if layout is None or qweight.dim() != 2:
         return False
     meta, block = layout
@@ -293,7 +299,9 @@ def gguf_mmq_matmul_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) ->
     int32 offsets and its grid hold. Any number of rows of input: a batch larger
     than the kernel's offsets of a call hold runs in chunks. A caller takes another
     path when it does not."""
-    layout = GGUF_MOE_MMQ_TYPES.get(int(type))
+    layout = GGUF_MOE_MMQ_TYPES.get(int(type)) or GGUF_MOE_MMQ_CLASSIC_TYPES.get(
+        int(type)
+    )
     if layout is None or x.dim() != 2:
         return False
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):

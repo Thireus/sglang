@@ -381,6 +381,14 @@ def native_dense_route(
         and gguf_mmq_matmul_serves(x, qweight, qweight_type)
     ):
         return "mmq"
+    if (
+        rows >= _CLASSIC_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 2)
+        and qweight_type in classic_mmq_types()
+        and gguf_mmq_matmul_serves(x, qweight, qweight_type)
+    ):
+        # a classic type: the batched kernel reads the packed matrix once where the
+        # vector kernel, which keeps one row of input, reads it once a row
+        return "mmq"
     return None
 
 
@@ -453,6 +461,25 @@ def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -
         and rows * row_bytes <= limit
         and routes <= limit // rows
     )
+
+
+# A dense layer of a classic type takes the batched MMQ kernel from this many rows of
+# input (2 where a type is not named). At one row the vector kernel is the faster one
+# (RTX PRO 6000 Blackwell, the matrices of a 27B dense model: 0.039 to 0.048 ms against
+# 0.046 on the 87 M-weight ones); the batched kernel stays at that time up to 16 rows.
+# At two rows the vector kernel is still the faster one for the standard types, whose
+# rows unpack with a shift and a mask (the same model at two streams: Q4_0 decodes 7 %
+# slower on the batched kernel, Q4_K, Q6_K, IQ4_XS and IQ4_NL 4 to 8 % faster).
+_CLASSIC_DENSE_MMQ_MIN_ROWS = {
+    int(t): 3
+    for t in (
+        WeightType.Q4_0,
+        WeightType.Q4_1,
+        WeightType.Q5_0,
+        WeightType.Q5_1,
+        WeightType.Q8_0,
+    )
+}
 
 
 def ggml_moe_get_block_size(qweight_type: int) -> int:
@@ -800,7 +827,9 @@ def _merged_ik_type(layer: torch.nn.Module) -> Optional[int]:
     padded width (no padding bytes), and the shards lie in their output order
     without a gap: the padded matrix is then a valid packed matrix of that type,
     and each of its output rows is the same dot product as in the shard's own
-    call. Mixed types and classic types keep one call a shard.
+    call. Mixed types keep one call a shard, and so does a classic type while the
+    tensor-core kernels do not serve it (SGLANG_GGUF_CLASSIC_MMQ=legacy, a GPU
+    older than sm_80).
     """
     qweight = layer.qweight
     offsets = getattr(qweight, "shard_offset_map", None)
@@ -812,7 +841,10 @@ def _merged_ik_type(layer: torch.nn.Module) -> Optional[int]:
     if len(types) != 1:
         return None
     qweight_type = next(iter(types))
-    if qweight_type not in JIT_DEQUANT_TYPES:
+    if (
+        qweight_type not in JIT_DEQUANT_TYPES
+        and qweight_type not in classic_mmq_types()
+    ):
         return None
     cursor = 0
     for idx in _ordered_gguf_shard_ids(shard_id):
@@ -919,10 +951,13 @@ class GGUFLinearMethod(LinearMethodBase):
         if merged is not None:
             # multiplied in one call (apply): the scratch holds the whole matrix
             tensors.append((merged, qweight.shape[0], qweight.shape[-1]))
+        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
+        # the batched MMQ kernel of the classic types a larger batch runs on
+        for qweight_type in sorted({int(t[0]) for t in tensors} & classic_mmq_types()):
+            gguf_mmq_matmul_prepare(dtype, qweight_type)
         tensors = [t for t in tensors if t[0] in JIT_DEQUANT_TYPES]
         if not tensors:
             return
-        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
         gguf_dequantize_warmup(dtype, [t[0] for t in tensors])
         # the vector kernel of the types that have one: a decode batch compiles nothing
         for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):

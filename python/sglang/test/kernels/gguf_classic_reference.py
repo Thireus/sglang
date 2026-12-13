@@ -36,6 +36,7 @@ LAYOUT = {
     21: (256, 110, (0,)),  # IQ3_S
     23: (256, 136, (0,)),  # IQ4_XS
     29: (256, 56, ()),  # IQ1_M: the half scale is in the top nibbles of its scale words
+    22: (256, 82, (0,)),  # IQ2_S (its tiles are in mmq_id.cuh)
 }
 IQ1_M = 29
 EXACT_WEIGHT_SCALE, EXACT_ACT_SCALE = 2.0**-10, 2.0**-6

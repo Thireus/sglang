@@ -19,6 +19,11 @@ The reference weights are gguf-py's numpy dequantisation of the same packed rows
 * The rows a CUDA graph replays, the host checks, and the row layouts against gguf-py's.
 * ``fused_moe_gguf`` sends all-classic experts above 64 tokens to this kernel;
   SGLANG_GGUF_CLASSIC_MMQ=legacy and SGLANG_GGUF_NATIVE_TYPES=none keep the earlier kernels.
+* The dense form of the kernel (``gguf_mmq_matmul``) on the classic tiles: this kernel's
+  bits with one CTA a tile, within float rounding of them with its work cut into ranges;
+  ``fused_mul_mat_gguf`` sends a classic type to it from two rows of input and keeps the vector
+  kernel at one, with the same switches, and a width off the 256-value step keeps the earlier
+  kernels. A merged layer whose shards share a classic type is one call.
 
 ``SGLANG_TEST_GGUF_CLASSIC_FIXTURES`` may name a directory of real rows written by ggml's
 quantiser (``<TYPE NAME>.npy``, uint8 [N, row_bytes]): they run the real-valued case too.
@@ -434,6 +439,228 @@ class TestGgufMoeClassicMmq(CustomTestCase):
                     x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
                 )
             self.assertTrue(torch.equal(few, few_legacy), f"type={qtype}")
+
+    @torch.inference_mode()
+    def test_dense_kernel(self):
+        """The dense form of the kernel on the classic tiles: this kernel's bits as one expert
+        with one CTA a tile, at every tile width; within float rounding of them when its work
+        is cut into ranges, and the same bits where the sums are exact."""
+        from sglang.kernels.ops.moe.gguf_moe_mmq import (
+            GGUF_MMQ_DENSE_TILES,
+            gguf_mmq_matmul,
+            gguf_mmq_matmul_serves,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(18)
+        worst = 0.0
+        for qtype in TYPES:
+            for k, n in ((256, 200), (2304, 640)):
+                w = packed_rows(qtype, (n,), k, gen)
+                weights = dequant(w, qtype).double()
+                for rows in (1, 17, 300):
+                    x = torch.randn(rows, k, generator=gen, device="cuda").bfloat16()
+                    self.assertTrue(gguf_mmq_matmul_serves(x, w, qtype))
+                    ids = torch.zeros((rows, 1), dtype=torch.int32, device="cuda")
+                    terms = q8_1(x).abs() @ weights.abs().T
+                    for dtype in (torch.float32, torch.bfloat16):
+                        ref = mmq(x.to(dtype), w.unsqueeze(0), ids, qtype, 1)
+                        for tile in GGUF_MMQ_DENSE_TILES:
+                            y = gguf_mmq_matmul(x.to(dtype), w, qtype, tile, 0)
+                            tag = f"type={qtype} K={k} N={n} rows={rows} tile={tile} {dtype}"
+                            self.assertTrue(torch.equal(y, ref), tag)
+                    plain = gguf_mmq_matmul(x.float(), w, qtype, 128, 0)
+                    for ranges in (2, 7, 188):
+                        y = gguf_mmq_matmul(x.float(), w, qtype, 128, ranges)
+                        ratio = float(
+                            (
+                                (y.double() - plain.double()).abs()
+                                / terms.clamp_min(1e-30)
+                            ).max()
+                        )
+                        self.assertLessEqual(
+                            ratio, FLOAT_BOUND, f"type={qtype} ranges={ranges}"
+                        )
+                        worst = max(worst, ratio)
+                # exact inputs: any cut gives the uncut bits
+                w = packed_rows(qtype, (n,), k, gen, exact=True)
+                weights = dequant(w, qtype).double()
+                x, ok = exact_activations_for(
+                    40,
+                    k,
+                    gen,
+                    lambda x, wts=weights: (
+                        (x.double().abs() @ wts.abs().T) / EXACT_UNIT
+                    ),
+                )
+                expect = (x.double() @ weights.T).float()
+                for ranges in (0, 3, 188):
+                    y = gguf_mmq_matmul(x, w, qtype, 16, ranges)
+                    self.assertTrue(
+                        bool(((y == expect) | ~ok).all()),
+                        f"type={qtype} ranges={ranges}",
+                    )
+        print(
+            f"dense kernel, cut into ranges: fp32 max |cut - uncut| / sum|terms| {worst:.2e}"
+        )
+
+    @torch.inference_mode()
+    def test_dense_layer_route(self):
+        """fused_mul_mat_gguf: the vector kernel at one row of input (two for the standard
+        types), the batched MMQ kernel above; either switch and a width off the 256-value step
+        keep the earlier kernels."""
+        from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_mmq_matmul
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(19)
+        k, n = 512, 200
+        for qtype in TYPES + (22,):
+            w = packed_rows(qtype, (n,), k, gen)
+            x = torch.randn(20, k, generator=gen, device="cuda").bfloat16()
+            self.assertIn(qtype, layer.classic_mmq_types())
+            first = layer._CLASSIC_DENSE_MMQ_MIN_ROWS.get(qtype, 2)
+            self.assertEqual(first, 3 if qtype in (2, 3, 6, 7, 8) else 2)
+            for rows in range(1, first):
+                self.assertIsNone(layer.native_dense_route(x[:rows], w, qtype))
+                self.assertTrue(
+                    torch.equal(
+                        layer.fused_mul_mat_gguf(x[:rows], w, qtype),
+                        layer.ggml_mul_mat_vec_a8(w, x[:rows], qtype, n),
+                    ),
+                    f"type={qtype} rows={rows}",
+                )
+            for rows in (first, 7, 20):
+                self.assertEqual(layer.native_dense_route(x[:rows], w, qtype), "mmq")
+                y = layer.fused_mul_mat_gguf(x[:rows], w, qtype)
+                self.assertTrue(
+                    torch.equal(y, gguf_mmq_matmul(x[:rows], w, qtype)),
+                    f"type={qtype} rows={rows}",
+                )
+            # the earlier route: the vector kernel up to its rows, then the dp4a kernel or
+            # the dequantised matrix
+            if qtype in layer.IMATRIX_QUANT_TYPES:
+                earlier = x @ layer.dequantize_gguf_weight(w, qtype, x.dtype).T
+            else:
+                earlier = layer.ggml_mul_mat_a8(w, x, qtype, n)
+            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                few = layer.fused_mul_mat_gguf(x[:2], w, qtype)
+            for switch in (
+                envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"),
+                envs.SGLANG_GGUF_NATIVE_TYPES.override("none"),
+            ):
+                with switch:
+                    self.assertNotIn(qtype, layer.classic_mmq_types())
+                    self.assertIsNone(layer.native_dense_route(x, w, qtype))
+                    self.assertTrue(
+                        torch.equal(layer.fused_mul_mat_gguf(x, w, qtype), earlier),
+                        f"type={qtype}",
+                    )
+                    self.assertTrue(
+                        torch.equal(layer.fused_mul_mat_gguf(x[:2], w, qtype), few),
+                        f"type={qtype}",
+                    )
+            # one row of input is the same call with and without the route
+            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                one = layer.fused_mul_mat_gguf(x[:1], w, qtype)
+            self.assertTrue(torch.equal(layer.fused_mul_mat_gguf(x[:1], w, qtype), one))
+        # a row of 288 values (blocks of 32): not whole steps of 256
+        w = packed_rows(2, (n,), 288, gen)
+        x = torch.randn(20, 288, generator=gen, device="cuda").bfloat16()
+        self.assertIsNone(layer.native_dense_route(x, w, 2))
+        self.assertTrue(
+            torch.equal(
+                layer.fused_mul_mat_gguf(x, w, 2), layer.ggml_mul_mat_a8(w, x, 2, n)
+            )
+        )
+
+    @torch.inference_mode()
+    def test_q2_k_rows_need_four_bytes(self):
+        """Q2_K's block ends with a half2 (scale, min) read in one 4-byte load: a matrix
+        whose rows start 2 bytes off a 4-byte address is refused by the dense route (the
+        type's other paths), one on a 4-byte address is served."""
+        from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_mmq_matmul_serves
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(23)
+        qtype, k, n = 10, 512, 200
+        w = packed_rows(qtype, (n,), k, gen)
+        rb = w.shape[1]
+        self.assertEqual(rb % 4, 0)
+        x = torch.randn(20, k, generator=gen, device="cuda").bfloat16()
+        for offset, served in ((2, False), (4, True)):
+            buf = torch.zeros(n * rb + 8, dtype=torch.uint8, device="cuda")
+            view = buf[offset : offset + n * rb].view(n, rb)
+            view.copy_(w)
+            self.assertEqual(gguf_mmq_matmul_serves(x, view, qtype), served)
+            route = layer.native_dense_route(x, view, qtype)
+            self.assertEqual(route, "mmq" if served else None, f"offset={offset}")
+
+    @torch.inference_mode()
+    def test_merged_layer_one_call(self):
+        """A merged GGUF layer (QKV, gate and up) whose shards share a classic type runs one
+        call over the padded matrix: the per-shard calls' bits at one row of input and, with
+        one CTA a tile, on the batched kernel; their values when its work is cut into ranges.
+        With the earlier kernels chosen at load, and for shards of two types, the layer keeps
+        one call a shard."""
+        from torch import nn
+
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(20)
+        sizes = (384, 128, 128)
+
+        def merged(shards, types):
+            lin = nn.Module()
+            lin.quant_method = layer.GGUFLinearMethod(layer.GGUFConfig())
+            q = nn.Parameter(
+                torch.empty(0, dtype=torch.uint8, device="cuda"), requires_grad=False
+            )
+            q.data_container = [w for w in shards]
+            q.shard_id = list(range(len(shards)))
+            q.shard_id_map = {i: i for i in range(len(shards))}
+            lin.qweight = q
+            qt = nn.Parameter(
+                torch.zeros(len(shards), dtype=torch.uint8), requires_grad=False
+            )
+            qt.weight_type = types[0]
+            qt.shard_weight_type = dict(enumerate(types))
+            lin.qweight_type = qt
+            lin.quant_method.process_weights_after_loading(lin)
+            return lin
+
+        def per_shard(x, shards, qtype):
+            return torch.cat(
+                [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards], dim=1
+            )
+
+        for qtype in (2, 12, 14, 23, 29):  # Q4_0, Q4_K, Q6_K, IQ4_XS, IQ1_M
+            shards = [packed_rows(qtype, (n,), HIDDEN, gen) for n in sizes]
+            lin = merged(shards, [qtype] * len(sizes))
+            self.assertEqual(lin.gguf_merged_type, qtype)
+            for tokens in (1, 2, 100):
+                x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
+                y = lin.quant_method.apply(lin, x)
+                per = per_shard(x, shards, qtype)
+                if tokens == 1:
+                    self.assertTrue(torch.equal(y, per), f"type={qtype} T={tokens}")
+                    continue
+                self.assertLessEqual(nmse(y, per), 1e-6, f"type={qtype} T={tokens}")
+                with envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False):
+                    y = lin.quant_method.apply(lin, x)
+                    per = per_shard(x, shards, qtype)
+                self.assertTrue(torch.equal(y, per), f"type={qtype} T={tokens}")
+            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                self.assertIsNone(merged(shards, [qtype] * len(sizes)).gguf_merged_type)
+        shards = [
+            packed_rows(12, (256,), HIDDEN, gen),
+            packed_rows(14, (128,), HIDDEN, gen),
+        ]
+        lin = merged(shards, [12, 14])
+        self.assertIsNone(lin.gguf_merged_type)
+        x = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()
+        per = torch.cat(
+            [layer.fused_mul_mat_gguf(x, w, t) for w, t in zip(shards, (12, 14))], dim=1
+        )
+        self.assertTrue(torch.equal(lin.quant_method.apply(lin, x), per))
 
 
 if __name__ == "__main__":

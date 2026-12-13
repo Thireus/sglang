@@ -724,7 +724,8 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertFalse(gguf_mmq_matmul_serves(x.double(), w, qtype))
             self.assertFalse(gguf_mmq_matmul_serves(x[:, :384], w, qtype))
             self.assertFalse(gguf_mmq_matmul_serves(x, w[:, :-2], qtype))
-            self.assertFalse(gguf_mmq_matmul_serves(x, w, 2))
+            # a type with no tiles in the kernel (F16)
+            self.assertFalse(gguf_mmq_matmul_serves(x, w, 1))
             self.assertEqual(tuple(gguf_mmq_matmul(x[:0], w, qtype).shape), (0, 200))
         # the plan of a shape on a device of 188 multiprocessors: a prefill of a tall
         # matrix on plain tiling at the largest build, a decode batch and a low matrix

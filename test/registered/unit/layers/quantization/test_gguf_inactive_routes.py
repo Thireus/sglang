@@ -426,7 +426,8 @@ class TestGgufInactiveRoutes(CustomTestCase):
 
     def test_classic_types_keep_the_dp4a_kernel_below_sm80(self):
         """Below compute capability 8.0 the int8 tensor-core code traps or does not
-        build: a classic MoE layer above 64 tokens keeps the dp4a kernel and its bits."""
+        build: a classic MoE layer above 64 tokens keeps the dp4a kernel and its bits,
+        and a dense layer never takes the batched MMQ kernel."""
         rng = np.random.default_rng(80)
         generator = torch.Generator(device="cuda").manual_seed(80)
         experts, top_k, tokens = 4, 2, 96
@@ -438,6 +439,8 @@ class TestGgufInactiveRoutes(CustomTestCase):
         ids = scores.argsort(dim=1)[:, :top_k].to(torch.int32).contiguous()
         weights = torch.rand(tokens, top_k, generator=generator, device="cuda")
         args = (x, *packed, weights, ids, quant_type, quant_type, "silu")
+        dense = self._padded_weight(rng, (256, 256), quant_type)
+        xd = torch.randn(20, 256, generator=generator, device="cuda").half()
         calls = []
 
         def observe(name):
@@ -460,8 +463,18 @@ class TestGgufInactiveRoutes(CustomTestCase):
         ):
             self.assertEqual(gguf_runtime.classic_mmq_types(), frozenset())
             got = fused_moe_gguf(*args)
+            for rows in (3, 20):
+                route = gguf_runtime.native_dense_route(xd[:rows], dense, quant_type)
+                self.assertIsNone(route)
         self.assertEqual(calls, ["ggml_moe_a8", "ggml_moe_a8"])
         gguf_runtime._mma_capable.cache_clear()
+        with (
+            envs.SGLANG_GGUF_CLASSIC_MMQ.override("mma"),
+            envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+        ):
+            self.assertEqual(
+                gguf_runtime.native_dense_route(xd, dense, quant_type), "mmq"
+            )
         with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
             legacy = fused_moe_gguf(*args)
         torch.testing.assert_close(got, legacy, rtol=0, atol=0)
