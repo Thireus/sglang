@@ -1317,32 +1317,6 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
-    def init_min_free_slots_delayer(self):
-        """Build the admission hold from the launch and log which rule is in force."""
-        # DFlash auto-enables the legacy formula; other workloads opt in via
-        # --min-free-slots-delay. Built independently of the prefill delayer.
-        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
-        # Under PP, SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces the DFlash default.
-        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
-        min_free_slots, min_free_slots_why = resolve_min_free_slots_rule(
-            get_schedule().min_free_slots_delay,
-            self.max_running_requests,
-            is_dflash_family=self.spec_algorithm.is_dflash_family(),
-            pp_size=get_parallel().pp_size,
-            pp_micro_batch_cap=get_parallel().pp_max_micro_batch_size,
-            pp_value=read_pp_min_free_slots(),
-        )
-        if min_free_slots is not None:
-            self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
-            )
-            logger.info(
-                "Admission hold: a running batch admits only with at least "
-                f"{min_free_slots} free slots ({min_free_slots_why})"
-            )
-        else:
-            logger.info(f"Admission hold: off ({min_free_slots_why})")
-
     def init_model_execution_configs(self):
         model_configs = {ModelRole.TARGET: self.model_config}
         if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
@@ -5223,6 +5197,32 @@ class Scheduler(
             set_schedule_time_batch(ret)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def init_min_free_slots_delayer(self):
+        """Build the admission hold from the launch and log which rule is in force."""
+        # DFlash auto-enables the legacy formula; other workloads opt in via
+        # --min-free-slots-delay. Built independently of the prefill delayer.
+        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
+        # Under PP, SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces the DFlash default.
+        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
+        min_free_slots, min_free_slots_why = resolve_min_free_slots_rule(
+            get_schedule().min_free_slots_delay,
+            self.max_running_requests,
+            is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            pp_size=get_parallel().pp_size,
+            pp_micro_batch_cap=get_parallel().pp_max_micro_batch_size,
+            pp_value=read_pp_min_free_slots(),
+        )
+        if min_free_slots is not None:
+            self.min_free_slots_delayer = MinFreeSlotsDelayer(
+                min_free_slots=min_free_slots
+            )
+            logger.info(
+                "Admission hold: a running batch admits only with at least "
+                f"{min_free_slots} free slots ({min_free_slots_why})"
+            )
+        else:
+            logger.info(f"Admission hold: off ({min_free_slots_why})")
 
     def get_num_allocatable_reqs(
         self,
