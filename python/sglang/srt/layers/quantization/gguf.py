@@ -70,6 +70,7 @@ if _is_cuda:
         gguf_mmq_matmul,
         gguf_mmq_matmul_prepare,
         gguf_mmq_matmul_serves,
+        gguf_mmq_matmul_serves_weight,
         gguf_moe_mmq,
         gguf_moe_mmq_block_size,
     )
@@ -343,6 +344,27 @@ def native_dense_route(
     ):
         return "mmq"
     return None
+
+
+def native_kernels_cover(qweight: torch.Tensor, qweight_type: int) -> bool:
+    """Whether every batch of a dense layer of this packed matrix runs a matmul
+    kernel of its own: the batched MMQ kernel takes the matrix and has no row limit,
+    and the vector kernel takes the rows below its first. Such a matrix is never
+    dequantised whole, so it needs no scratch."""
+    if qweight_type not in native_dense_mmq_types():
+        return False
+    if (
+        native_dense_mmq_max_rows(qweight_type)
+        < envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.default
+    ):
+        return False
+    first = _NATIVE_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 1)
+    if first > 1 and not (
+        qweight_type in native_vec_types()
+        and native_vec_max_rows(qweight_type) >= first - 1
+    ):
+        return False
+    return gguf_mmq_matmul_serves_weight(qweight, qweight_type)
 
 
 def ggml_moe_get_block_size(qweight_type: int) -> int:
@@ -805,8 +827,15 @@ class GGUFLinearMethod(LinearMethodBase):
         for qweight_type in sorted({t[0] for t in tensors} & native_dense_mmq_types()):
             if native_dense_mmq_max_rows(qweight_type) > 0:
                 gguf_mmq_matmul_prepare(dtype, int(qweight_type))
-        # An embedding table is sized too: a tied output head multiplies with it.
+        # An embedding table is sized too: a tied output head multiplies with it. A
+        # matrix whose every batch runs a kernel of its own is never dequantised
+        # whole: it reserves nothing (a call the kernels refuse sizes the scratch
+        # then).
         for qweight_type, rows, row_bytes in tensors:
+            if row_bytes == qweight.shape[-1] and native_kernels_cover(
+                qweight, qweight_type
+            ):
+                continue
             gguf_dequantize_reserve(
                 qweight.device,
                 dtype,

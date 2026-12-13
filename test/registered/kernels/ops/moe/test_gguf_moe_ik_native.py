@@ -827,6 +827,63 @@ class TestGgufMoeIkNative(CustomTestCase):
                 self.assertTrue(torch.equal(native, out), f"{name} T={tokens}")
 
     @torch.inference_mode()
+    def test_no_scratch_for_a_matrix_on_its_kernels(self):
+        """A dense layer whose every batch runs a matmul kernel of its own reserves no
+        dequantise scratch at load. With a row limit on the batched kernel, with the
+        switch at none, or with rows the kernels refuse (a width off the 256 step), it
+        reserves as before."""
+        from unittest import mock
+
+        from sglang.srt.layers.linear import ReplicatedLinear
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(168)
+
+        def reserved(qtype, w, k):
+            lin = ReplicatedLinear(
+                k,
+                w.shape[0],
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=layer.GGUFConfig(),
+            ).cuda()
+            lin.weight_loader(lin.qweight_type, torch.tensor(qtype))
+            lin.weight_loader(lin.qweight, w.cpu())
+            with mock.patch.object(
+                layer, "gguf_dequantize_reserve", wraps=layer.gguf_dequantize_reserve
+            ) as spy:
+                lin.quant_method.process_weights_after_loading(lin)
+            return lin, spy.call_count
+
+        for qtype in TYPES:
+            w = packed_rows(qtype, (256,), HIDDEN, gen)
+            lin, calls = reserved(qtype, w, HIDDEN)
+            # a type with a row limit of its own on the batched kernel still
+            # dequantises above it
+            covered = qtype not in layer._NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS
+            self.assertEqual(layer.native_kernels_cover(lin.qweight, qtype), covered)
+            self.assertEqual(calls, 0 if covered else 1, T.by_id(qtype).name)
+            # the layer still multiplies at every batch size
+            for tokens in (1, 40):
+                x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
+                y, _ = lin(x)
+                self.assertLessEqual(
+                    nmse(y, gguf_dequantize_matmul(x, w, qtype)), 4 * NMSE_BOUND
+                )
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(4096):
+                self.assertFalse(layer.native_kernels_cover(lin.qweight, qtype))
+                self.assertEqual(reserved(qtype, w, HIDDEN)[1], 1)
+            with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
+                self.assertEqual(reserved(qtype, w, HIDDEN)[1], 1)
+        # Q6_0 rows of 288 values: not whole blocks of 256, so dequantise-and-multiply
+        if 133 in TYPES:
+            size = T.row_size(T.by_id(133), 288)
+            w = torch.zeros((64, size), dtype=torch.uint8, device="cuda")
+            lin, calls = reserved(133, w, 288)
+            self.assertFalse(layer.native_kernels_cover(lin.qweight, 133))
+            self.assertEqual(calls, 1)
+
+    @torch.inference_mode()
     def test_merged_layer_one_call(self):
         """A merged GGUF layer (QKV, gate and up) whose shards share an ik type runs one
         call over the padded matrix: the per-shard calls' bits on the vector kernel and

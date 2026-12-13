@@ -201,6 +201,33 @@ def gguf_mmq_matmul_prepare(dtype: torch.dtype, type: int) -> None:
     )
 
 
+def gguf_mmq_matmul_serves_weight(qweight: torch.Tensor, type: int) -> bool:
+    """The part of ``gguf_mmq_matmul_serves`` a matrix decides alone: a type of the
+    MMQ kernel, whole packed rows of blocks of 256 values, contiguous, on the address
+    the type's rows need, and a size the kernel's int32 offsets and its grid
+    hold."""
+    layout = GGUF_MOE_MMQ_TYPES.get(int(type))
+    if layout is None or qweight.dim() != 2:
+        return False
+    meta, block = layout
+    alignment = GGUF_MMQ_DENSE_ALIGNMENT.get(
+        int(type), GGUF_MOE_VEC_IK_TYPES.get(int(type), (0, 0, 4))[2]
+    )
+    rows, row_bytes = qweight.shape
+    return (
+        qweight.dtype == torch.uint8
+        and qweight.is_cuda
+        and qweight.is_contiguous()
+        and row_bytes > meta
+        and (row_bytes - meta) % block == 0
+        and row_bytes % alignment == 0
+        and qweight.data_ptr() % alignment == 0
+        and rows > 0
+        and rows <= 65535 * 128
+        and rows * row_bytes <= 2**31 - 1
+    )
+
+
 def gguf_mmq_matmul_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) -> bool:
     """Whether ``gguf_mmq_matmul`` takes this call: a type of the MMQ kernel, a 2-D
     input in a dtype the kernel is built for, whole packed rows (row header + K / 256
@@ -209,30 +236,18 @@ def gguf_mmq_matmul_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) ->
     than the kernel's offsets of a call hold runs in chunks. A caller takes another
     path when it does not."""
     layout = GGUF_MOE_MMQ_TYPES.get(int(type))
-    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+    if layout is None or x.dim() != 2:
         return False
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
     meta, block = layout
-    alignment = GGUF_MMQ_DENSE_ALIGNMENT.get(
-        int(type), GGUF_MOE_VEC_IK_TYPES.get(int(type), (0, 0, 4))[2]
-    )
     k = x.shape[1]
-    rows, row_bytes = qweight.shape
-    limit = 2**31 - 1
     return (
-        qweight.dtype == torch.uint8
-        and x.is_cuda
+        gguf_mmq_matmul_serves_weight(qweight, type)
         and qweight.device == x.device
-        and qweight.is_contiguous()
         and k > 0
         and k % 256 == 0
-        and row_bytes == meta + k // 256 * block
-        and row_bytes % alignment == 0
-        and qweight.data_ptr() % alignment == 0
-        and rows > 0
-        and rows <= 65535 * 128
-        and rows * row_bytes <= limit
+        and qweight.shape[1] == meta + k // 256 * block
     )
 
 
