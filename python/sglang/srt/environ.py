@@ -2375,15 +2375,17 @@ class Envs:
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
-    # input and dequantise-and-multiply above: the vector kernel costs a pass over
-    # the packed matrix a row, the dequantise path one pass and a dense matmul.
-    # While this is not set, IQ5_K and IQ6_K stop at 8 rows: their longer rows cross
-    # over earlier. Set, it is the one limit of every type.
+    # input: the vector kernel costs a pass over the packed matrix a row. While this
+    # is not set, a type that the batched MMQ kernel takes above stops at 2 rows (1
+    # for IQ5_K, IQ6_K, IQ5_KS, IQ4_KT, Q6_0 and Q8_KV, 3 for IQ2_K), and a type that
+    # dequantises above at this default (8 for IQ5_K, IQ6_K and IQ5_KS). Set, it is
+    # the one limit of every type.
     SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
     # Past that limit a dense layer of a type of the GGUF MMQ kernel runs the batched
     # form of that kernel (int8 tensor cores, straight from the packed rows) up to
     # this many rows of input, and dequantises and multiplies above; 0: never. While
-    # this is not set, a type may have a limit of its own.
+    # this is not set, a type may have a limit of its own: the K family (blocks of 16
+    # values with their own scale) stops at 384 to 512 rows.
     SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS = EnvInt(1 << 30)
     # That kernel spreads a call over the device with stream-k (equal ranges of the
     # work, one a multiprocessor) where plain tiling (a CTA a tile) would leave
