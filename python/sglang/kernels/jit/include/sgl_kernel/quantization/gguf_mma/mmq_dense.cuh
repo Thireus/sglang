@@ -5,14 +5,19 @@
 //
 // int8 tensor-core matmul (MMQ) of one packed GGUF matrix with a batch of activation rows: the
 // dense form of the GGUF MoE MMQ kernel (mmq_id.cuh), after ik_llama.cpp 77183881
-// ggml/src/ggml-cuda/mmq.cuh (mul_mat_q_process_tile, mmq_write_back_mma) with plain tiling.
+// ggml/src/ggml-cuda/mmq.cuh (mul_mat_q, mul_mat_q_process_tile, mmq_write_back_mma), with plain
+// tiling or with stream-k.
 //
-// A CTA owns mmq_x consecutive activation rows and one 128-row tile of the matrix. It takes its
-// tile loader and its products from the type's MmqTraits, so a type that the MoE kernel serves is
+// A tile is mmq_x consecutive activation rows and 128 rows of the matrix. It takes its tile
+// loader and its products from the type's MmqTraits, so a type that the MoE kernel serves is
 // served here with no code of its own, and the arithmetic of an output element is the MoE
 // kernel's: the same int8 values and scales, the same float expression, accumulated in the same
-// order (QK_K block, half, 32-value group). The output bits are those of gguf_moe_mmq_kernel with
-// the matrix as the one expert of every row, at any mmq_x.
+// order (QK_K block, half, 32-value group). With plain tiling (a CTA a tile) the output bits are
+// those of gguf_moe_mmq_kernel with the matrix as the one expert of every row, at any mmq_x. With
+// stream-k a tile that a range border cuts is the fp32 sum of its parts instead: the same terms,
+// added in the same order within a part, so exact where the whole sum is exact and within the fp32
+// rounding of a few additions otherwise; where the borders fall depends on the shape and on the
+// number of ranges.
 //
 // What differs is how the activations reach the CTA. The MoE kernel gathers each word of its y
 // tile through the sorted route ids (an index computation and a shared-memory read a word); a
@@ -74,26 +79,53 @@ static __device__ __forceinline__ void mmq_dense_write_back(
   }
 }
 
-// grid (ceil(nrows_y / mmq_x), ceil(N / 128)), block (32, 8).
-// x: weights [N, row_bytes]; y: [K / 128][nrows_y] block_q8_1_mmq; dst: [nrows_y, N].
+// A partial sum of a tile, kept in fp32 for the pass that adds the parts of a split tile: column j
+// of the tile at part[j * 128 + i], every column and row of the tile.
+template <int mmq_x, int mmq_y>
+static __device__ __forceinline__ void mmq_dense_write_part(const float* __restrict__ sum, float* __restrict__ part) {
+  typedef tile<16, 8, int> tile_C;
+  constexpr int granularity = mmq_granularity(mmq_x);
+  constexpr int rows_per_warp = 2 * granularity;
+  constexpr int ntx = rows_per_warp / tile_C::I;
+
+  const int i0 = (threadIdx.y / ntx) * (ntx * tile_C::I);
+
+#pragma unroll
+  for (int j0 = 0; j0 < mmq_x; j0 += ntx * tile_C::J) {
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+      for (int l = 0; l < tile_C::ne; ++l) {
+        const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+        const int i = i0 + n * tile_C::I + tile_C::get_i(l);
+        part[j * mmq_y + i] = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+      }
+    }
+  }
+}
+
+// One tile (128 rows of the matrix, mmq_x activation rows) over the QK_K blocks [kb0_start, kb0_stop):
+// mul_mat_q_process_tile. part == nullptr: the tile's whole sum, written to dst in the output dtype;
+// else a partial sum, written to part in fp32.
 template <typename scalar_t, int kType, int mmq_x, bool need_check>
-__global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_kernel(
+static __device__ __forceinline__ void mmq_dense_process_tile(
     const char* __restrict__ x,
     const int* __restrict__ y,
     scalar_t* __restrict__ dst,
-    const int ncols_x,
+    float* __restrict__ part,
     const int nrows_x,
     const int stride_row_x,
-    const int nrows_y) {
+    const int nrows_y,
+    const int it,
+    const int jt,
+    const int kb0_start,
+    const int kb0_stop) {
   using Traits = MmqTraits<kType>;
-  static_assert(mmq_x % mmq_granularity(mmq_x) == 0, "mmq_x must be a multiple of the granularity");
 
   extern __shared__ int data_mul_mat_q[];
   int* tile_y = data_mul_mat_q;
   int* tile_x = tile_y + pad_to(mmq_x * kTileYK, kNWarps * kWarpSize);
 
-  const int jt = blockIdx.x;
-  const int it = blockIdx.y;
   const int col0 = jt * mmq_x;
   const int tid = threadIdx.y * kWarpSize + threadIdx.x;
 
@@ -103,11 +135,10 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_kernel(
   // the last tile of a call may hold fewer rows than mmq_x: its other columns repeat the last
   // row (never written back), so no word past the activations is read
   const bool whole = tile_y_max_j >= mmq_x - 1;
-  const int blocks_per_row = ncols_x / QK_K;
 
   float sum[mmq_x * kMmqY / (kNWarps * kWarpSize)] = {0.0f};
 
-  for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
+  for (int kb0 = kb0_start; kb0 < kb0_stop; ++kb0) {
     Traits::template load<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);
 
 #pragma unroll
@@ -140,8 +171,119 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_kernel(
     }
   }
 
-  mmq_dense_write_back<scalar_t, mmq_x, kMmqY, need_check>(
-      sum, dst + (int64_t)col0 * nrows_x + it * kMmqY, nrows_x, tile_x_max_i, tile_y_max_j);
+  if (part == nullptr) {
+    mmq_dense_write_back<scalar_t, mmq_x, kMmqY, need_check>(
+        sum, dst + (int64_t)col0 * nrows_x + it * kMmqY, nrows_x, tile_x_max_i, tile_y_max_j);
+  } else {
+    mmq_dense_write_part<mmq_x, kMmqY>(sum, part);
+  }
+}
+
+// Plain tiling: grid (ceil(nrows_y / mmq_x), ceil(N / 128)), block (32, 8), a CTA a tile.
+// x: weights [N, row_bytes]; y: [K / 128][nrows_y] block_q8_1_mmq; dst: [nrows_y, N].
+template <typename scalar_t, int kType, int mmq_x, bool need_check>
+__global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_kernel(
+    const char* __restrict__ x,
+    const int* __restrict__ y,
+    scalar_t* __restrict__ dst,
+    const int ncols_x,
+    const int nrows_x,
+    const int stride_row_x,
+    const int nrows_y) {
+  static_assert(mmq_x % mmq_granularity(mmq_x) == 0, "mmq_x must be a multiple of the granularity");
+  mmq_dense_process_tile<scalar_t, kType, mmq_x, need_check>(
+      x, y, dst, nullptr, nrows_x, stride_row_x, nrows_y, blockIdx.y, blockIdx.x, 0, ncols_x / QK_K);
+}
+
+// Stream-k (mul_mat_q, https://arxiv.org/abs/2301.03598): grid (parts, 1). The call is one run of
+// (tile, QK_K block) units, tiles in the order it * ntx + jt, cut into `parts` equal ranges, one a
+// CTA: every multiprocessor gets the same work whatever the tile count. A tile that falls whole
+// into one range is written as in plain tiling. A tile cut by a range border is written in parts:
+// the range that ends inside it leaves its partial sum in head[its index], the range that reaches
+// the tile's end leaves its own in tail[its index], and gguf_mmq_dense_fixup_kernel adds them.
+template <typename scalar_t, int kType, int mmq_x, bool need_check>
+__global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_stream_k_kernel(
+    const char* __restrict__ x,
+    const int* __restrict__ y,
+    scalar_t* __restrict__ dst,
+    float* __restrict__ head,
+    float* __restrict__ tail,
+    const int ncols_x,
+    const int nrows_x,
+    const int stride_row_x,
+    const int nrows_y) {
+  static_assert(mmq_x % mmq_granularity(mmq_x) == 0, "mmq_x must be a multiple of the granularity");
+  const int bpn = ncols_x / QK_K;
+  const int ntx = (nrows_y + mmq_x - 1) / mmq_x;
+  const int nty = (nrows_x + kMmqY - 1) / kMmqY;
+  const int64_t total = (int64_t)bpn * ntx * nty;
+
+  int64_t kbc = (int64_t)blockIdx.x * total / gridDim.x;
+  const int64_t kbc_stop = (int64_t)(blockIdx.x + 1) * total / gridDim.x;
+
+  while (kbc < kbc_stop) {
+    const int64_t tile_index = kbc / bpn;
+    const int kb0_start = (int)(kbc - tile_index * bpn);
+    const int kb0_stop = (int)min((int64_t)bpn, kb0_start + (kbc_stop - kbc));
+    const int it = (int)(tile_index / ntx);
+    const int jt = (int)(tile_index - (int64_t)it * ntx);
+    float* part = nullptr;
+    if (kb0_stop < bpn) {
+      part = head + (int64_t)blockIdx.x * (mmq_x * kMmqY);
+    } else if (kb0_start > 0) {
+      part = tail + (int64_t)blockIdx.x * (mmq_x * kMmqY);
+    }
+    mmq_dense_process_tile<scalar_t, kType, mmq_x, need_check>(
+        x, y, dst, part, nrows_x, stride_row_x, nrows_y, it, jt, kb0_start, kb0_stop);
+    kbc += kb0_stop - kb0_start;
+  }
+}
+
+// The tiles a range border cut: grid (parts, 1), CTA b for the tile whose end range b reached after
+// starting inside it. Its sum is the parts in the order of the QK_K blocks: the heads of the ranges
+// before b that end inside the tile, then b's tail; rounded once to the output dtype.
+template <typename scalar_t, int mmq_x>
+__global__ void gguf_mmq_dense_fixup_kernel(
+    scalar_t* __restrict__ dst,
+    const float* __restrict__ head,
+    const float* __restrict__ tail,
+    const int ncols_x,
+    const int nrows_x,
+    const int nrows_y) {
+  const int bpn = ncols_x / QK_K;
+  const int ntx = (nrows_y + mmq_x - 1) / mmq_x;
+  const int nty = (nrows_x + kMmqY - 1) / kMmqY;
+  const int64_t total = (int64_t)bpn * ntx * nty;
+  const int b = blockIdx.x;
+  const int64_t start = (int64_t)b * total / gridDim.x;
+  const int64_t stop = (int64_t)(b + 1) * total / gridDim.x;
+  const int64_t tile_index = start / bpn;
+  if (start == tile_index * bpn || stop < (tile_index + 1) * bpn) {
+    return;  // range b left no tail
+  }
+  int first = b - 1;
+  while (first > 0 && (int64_t)first * total / gridDim.x > tile_index * bpn) {
+    --first;
+  }
+  const int it = (int)(tile_index / ntx);
+  const int jt = (int)(tile_index - (int64_t)it * ntx);
+  const int i_max = nrows_x - it * kMmqY - 1;
+  const int j_max = nrows_y - jt * mmq_x - 1;
+  constexpr int kPart = mmq_x * kMmqY;
+  scalar_t* out = dst + (int64_t)jt * mmq_x * nrows_x + it * kMmqY;
+  for (int e = threadIdx.x; e < kPart; e += blockDim.x) {
+    const int j = e / kMmqY;
+    const int i = e - j * kMmqY;
+    if (j > j_max || i > i_max) {
+      continue;
+    }
+    float s = head[(int64_t)first * kPart + e];
+    for (int r = first + 1; r < b; ++r) {
+      s += head[(int64_t)r * kPart + e];
+    }
+    s += tail[(int64_t)b * kPart + e];
+    out[(int64_t)j * nrows_x + i] = static_cast<scalar_t>(s);
+  }
 }
 
 }  // namespace gguf_mma

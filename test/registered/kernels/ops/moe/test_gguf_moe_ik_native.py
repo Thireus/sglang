@@ -25,7 +25,9 @@ test_gguf_dequantize.py), so a kernel that decodes a block differently fails her
   host checks.
 * The batched MMQ kernel of a dense layer (one packed matrix, consecutive rows) runs
   every case above as a third kernel, on the rows routed to each expert, and its own
-  case: the bits of the MoE MMQ kernel at every build, on row counts on and off them.
+  case: the bits of the MoE MMQ kernel at every build with plain tiling, on row counts
+  on and off them, and stream-k at several range counts within the rounding of the
+  few fp32 additions that join a cut tile.
 
 ``SGLANG_TEST_GGUF_IK_FIXTURES`` may name a directory of experts written by ik's
 quantiser (``ik_<type>_E8.pt``, as test_gguf_moe_mmq.py) and their source values
@@ -70,8 +72,8 @@ from sglang.kernels.ops.moe.gguf_moe_mmq import (
     _jit_gguf_mmq_dense_module,
     _jit_gguf_moe_mmq_module,
     gguf_mmq_matmul,
+    gguf_mmq_matmul_plan,
     gguf_mmq_matmul_serves,
-    gguf_mmq_matmul_tile,
     gguf_moe_mmq,
     gguf_moe_mmq_block_size,
 )
@@ -650,16 +652,21 @@ class TestGgufMoeIkNative(CustomTestCase):
 
     @torch.inference_mode()
     def test_dense_mmq_matmul(self):
-        """The batched kernel: the bits of the MoE MMQ kernel with the matrix as the one
-        expert of every row, at every build, on row counts on and off the builds, one
-        row, heights on and off the 128-row tile and one output row; every element is
-        written; the build a shape takes; the calls a caller sends elsewhere."""
+        """The batched kernel. Plain tiling: the bits of the MoE MMQ kernel with the
+        matrix as the one expert of every row, at every build, on row counts on and off
+        the builds, one row, heights on and off the 128-row tile and one output row.
+        Stream-k: the same bits with one range, and with ranges whose borders cut tiles
+        every element within the fp32 rounding of the additions that join the parts,
+        judged against the sum of the element's |terms| (no element left unwritten).
+        The plan of a shape; the calls a caller sends elsewhere."""
         gen = torch.Generator(device="cuda").manual_seed(167)
         counts = (1, 15, 16, 17, 33, 64, 127, 128, 129, 300)
         for qtype in TYPES:
             _, _, alignment = GGUF_MOE_VEC_IK_TYPES[qtype]
+            worst = 0.0
             for n in (384, 200, 1):
                 w = packed_rows(qtype, (n,), HIDDEN, gen)
+                weights = kernel_weights(w, qtype).double().abs()
                 x = torch.randn(counts[-1], HIDDEN, generator=gen, device="cuda")
                 x = x.bfloat16()
                 for tokens in counts:
@@ -667,17 +674,30 @@ class TestGgufMoeIkNative(CustomTestCase):
                     self.assertTrue(gguf_mmq_matmul_serves(xt, w, qtype))
                     ids = torch.zeros(tokens, 1, dtype=torch.int32, device="cuda")
                     want = mmq(xt, w[None], ids, qtype, 1)
-                    for tile in GGUF_MMQ_DENSE_TILES + (None,):
-                        y = gguf_mmq_matmul(xt, w, qtype, tile)
-                        self.assertTrue(
-                            torch.equal(y, want),
-                            f"{T.by_id(qtype).name} N={n} T={tokens} tile={tile}",
-                        )
-                # a row's result does not depend on the rows beside it
+                    want32 = mmq(xt.float(), w[None], ids, qtype, 1).double()
+                    terms = (q8_1(xt).abs() @ weights.T).clamp_min(1e-30)
+                    for tile in GGUF_MMQ_DENSE_TILES:
+                        label = f"{T.by_id(qtype).name} N={n} T={tokens} tile={tile}"
+                        for ranges in (0, 1):
+                            y = gguf_mmq_matmul(xt, w, qtype, tile, ranges)
+                            self.assertTrue(torch.equal(y, want), f"{label} {ranges}")
+                        for ranges in (2, 7, 188, 5000):
+                            y = gguf_mmq_matmul(xt.float(), w, qtype, tile, ranges)
+                            err = float(((y.double() - want32).abs() / terms).max())
+                            self.assertLessEqual(
+                                err, FLOAT_BOUND, f"{label} ranges={ranges}"
+                            )
+                            worst = max(worst, err)
+                            y = gguf_mmq_matmul(xt, w, qtype, tile, ranges)
+                            self.assertLessEqual(nmse(y, want), 1e-6, label)
+                    # the planned call: one of the above
+                    y = gguf_mmq_matmul(xt, w, qtype)
+                    self.assertLessEqual(nmse(y, want), 1e-6)
+                # plain tiling: a row's result does not depend on the rows beside it
                 self.assertTrue(
                     torch.equal(
-                        gguf_mmq_matmul(x[128:300].contiguous(), w, qtype),
-                        gguf_mmq_matmul(x, w, qtype)[128:300],
+                        gguf_mmq_matmul(x[128:300].contiguous(), w, qtype, None, 0),
+                        gguf_mmq_matmul(x, w, qtype, None, 0)[128:300],
                     )
                 )
                 if n >= 128:
@@ -688,6 +708,10 @@ class TestGgufMoeIkNative(CustomTestCase):
                         ),
                         NMSE_BOUND,
                     )
+            print(
+                f"dense {T.by_id(qtype).name}: stream-k against plain tiling in fp32, "
+                f"max |difference| / sum|terms| {worst:.2e}"
+            )
             w = packed_rows(qtype, (200,), HIDDEN, gen)
             x = torch.randn(2, HIDDEN, generator=gen, device="cuda").bfloat16()
             rb = w.shape[1]
@@ -702,20 +726,21 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertFalse(gguf_mmq_matmul_serves(x, w[:, :-2], qtype))
             self.assertFalse(gguf_mmq_matmul_serves(x, w, 2))
             self.assertEqual(tuple(gguf_mmq_matmul(x[:0], w, qtype).shape), (0, 200))
-        # the build of a shape: the smallest that holds a small batch of a tall matrix,
-        # smaller ones where the matrix is too low to fill the device, the largest for
-        # a prefill
-        for tokens, rows, sms, tile in (
-            (9, 34816, 188, 16),
-            (32, 34816, 188, 32),
-            (64, 34816, 188, 64),
-            (2048, 34816, 188, 128),
-            (64, 5120, 188, 16),
-            (128, 5120, 188, 32),
-            (512, 5120, 188, 128),
-            (1, 1, 1, 16),
+        # the plan of a shape on a device of 188 multiprocessors: a prefill on plain
+        # tiling at the largest build, a decode batch on stream-k at the build that
+        # holds it; with the switch off, plain tiling at the build that fills the device
+        for tokens, rows, k, plan, plain in (
+            (2048, 34816, 5120, (128, 0), (128, 0)),
+            (512, 34816, 5120, (128, 0), (128, 0)),
+            (512, 5120, 17408, (128, 0), (128, 0)),
+            (32, 34816, 5120, (32, 188), (32, 0)),
+            (17, 5120, 17408, (32, 188), (16, 0)),
+            (64, 5120, 17408, (64, 188), (16, 0)),
+            (128, 5120, 17408, (64, 188), (32, 0)),
         ):
-            self.assertEqual(gguf_mmq_matmul_tile(tokens, rows, sms), tile)
+            self.assertEqual(gguf_mmq_matmul_plan(tokens, rows, k, 188), plan)
+            with envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False):
+                self.assertEqual(gguf_mmq_matmul_plan(tokens, rows, k, 188), plain)
 
     @torch.inference_mode()
     def test_layer_dispatch(self):
@@ -887,8 +912,9 @@ class TestGgufMoeIkNative(CustomTestCase):
     def test_merged_layer_one_call(self):
         """A merged GGUF layer (QKV, gate and up) whose shards share an ik type runs one
         call over the padded matrix: the per-shard calls' bits on the vector kernel and
-        on the batched MMQ kernel, their values on dequantise-and-multiply. A shard of
-        another type, or of another row size, keeps one call a shard."""
+        on the batched MMQ kernel with plain tiling, their values with stream-k and on
+        dequantise-and-multiply. A shard of another type, or of another row size, keeps
+        one call a shard."""
         from torch import nn
 
         from sglang.srt.layers.quantization import gguf as layer
@@ -929,8 +955,19 @@ class TestGgufMoeIkNative(CustomTestCase):
                     per = torch.cat(
                         [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards], dim=1
                     )
-                    self.assertTrue(torch.equal(y, per), f"T={tokens}")
-                    if tokens > limit:
+                    if tokens <= limit:
+                        self.assertTrue(torch.equal(y, per), f"T={tokens}")
+                    else:
+                        # the batched kernel: the same bits with plain tiling; with
+                        # stream-k the borders of the two shapes cut other tiles
+                        self.assertLessEqual(nmse(y, per), 1e-6, f"T={tokens}")
+                        with envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False):
+                            y = lin.quant_method.apply(lin, x)
+                            per = torch.cat(
+                                [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards],
+                                dim=1,
+                            )
+                        self.assertTrue(torch.equal(y, per), f"T={tokens}")
                         # past the MMQ limit: dequantise-and-multiply, where the
                         # dense bf16 matmul's last bits depend on its shape (up to
                         # 1.4e-5 between two splits of the same rows)
