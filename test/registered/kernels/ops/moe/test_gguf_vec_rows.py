@@ -11,8 +11,8 @@ ik_llama.cpp types and for ggml's own (Q4_0 to IQ1_M).
   inputs whose sums are exact in fp32 the result is the exact product bit for bit
   (fp32 and bf16), on real-valued inputs it is the float64 product of the
   dequantised weights and the Q8_1 activations up to float rounding.
-* The dense entry of the GGUF layer with its setting, and a replayed CUDA graph
-  against the eager call.
+* The launch shape the call picks by itself (``gguf_vec_rows_shape``) and its
+  setting, and a replayed CUDA graph against the eager call.
 
 The helpers and the type tables are those of test_gguf_moe_ik_native.py, which holds
 the MoE vector kernel itself to the exact products.
@@ -42,12 +42,14 @@ from test_gguf_moe_ik_native import (
 from sglang.kernels.jit.utils import parallel_compile
 from sglang.kernels.ops.moe.gguf_moe_vec import (
     _GGML_VEC_TYPES,
+    _VEC_ROWS_SMALL_WEIGHTS,
     GGUF_VEC_ROWS_MAX,
     _jit_gguf_moe_vec_module,
     _jit_gguf_vec_rows_module,
     gguf_a8_vec_matmul,
     gguf_moe_a8_vec,
     gguf_vec_rows_matmul,
+    gguf_vec_rows_shape,
 )
 from sglang.kernels.ops.quantization.gguf_dequantize import (
     _jit_gguf_dequantize_module,
@@ -199,9 +201,29 @@ class TestGgufVecRows(CustomTestCase):
                     ratio, ORDER_BOUND, f"type={qtype} warps={warps} block={per_block}"
                 )
 
-    def test_setting(self):
-        """The dense entry of the GGUF layer: the MoE vector kernel's bits at every
-        setting, the setting at 0 being that kernel itself."""
+    def test_launch_shape(self):
+        """The shape a call takes by itself, and its setting."""
+        small = _VEC_ROWS_SMALL_WEIGHTS // HIDDEN
+        dense, light = HIDDEN // 2 + 4, HIDDEN // 2 - 4  # packed row bytes
+        # a small matrix at every batch size
+        self.assertEqual(gguf_vec_rows_shape(16, small, HIDDEN, light, 157), (0, 1))
+        self.assertEqual(gguf_vec_rows_shape(16, small + 1, HIDDEN, light, 157), (1, 8))
+        # one row of input on long packed rows: the ik types by their row bytes,
+        # ggml's Q4_0 and IQ4_XS
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, dense, 144), (0, 1))
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, light, 157), (1, 8))
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, 2880, 2), (0, 1))
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, 2720, 23), (0, 1))
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, 4200, 14), (1, 8))
+        self.assertEqual(gguf_vec_rows_shape(1, 17408, HIDDEN, 2880, 20), (1, 8))
+        self.assertEqual(gguf_vec_rows_shape(4, 17408, HIDDEN, dense, 144), (1, 8))
+        with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1):
+            self.assertEqual(gguf_vec_rows_shape(1, 48, HIDDEN, dense, 144), (1, 8))
+        with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(4):
+            self.assertEqual(gguf_vec_rows_shape(4, 17408, HIDDEN, dense, 144), (4, 1))
+        with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(9):
+            with self.assertRaises(ValueError):
+                gguf_vec_rows_shape(1, 48, HIDDEN, dense, 144)
         with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(GGUF_VEC_ROWS_MAX + 1):
             with self.assertRaises(ValueError):
                 gguf_a8_vec_matmul(
@@ -209,15 +231,16 @@ class TestGgufVecRows(CustomTestCase):
                     torch.zeros(1, 140, dtype=torch.uint8, device="cuda"),
                     144,
                 )
+        # the dense entry of the GGUF layer: the setting at 0 is the MoE kernel itself,
+        # at its default the product within the activation rounding of it
         gen = torch.Generator(device="cuda").manual_seed(164)
         w = packed_rows(144, (384,), HIDDEN, gen)
-        ids = torch.zeros(20, 1, dtype=torch.int32, device="cuda")
-        x = torch.randn(20, HIDDEN, generator=gen, device="cuda").bfloat16()
-        moe = gguf_moe_a8_vec(x, w[None], ids, 1, 144, 384, 20)
-        for per_pass in (0, 1, 8, 16):
-            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(per_pass):
-                self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, 144), moe))
-        self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, 144), moe))
+        ids = torch.zeros(6, 1, dtype=torch.int32, device="cuda")
+        x = torch.randn(6, HIDDEN, generator=gen, device="cuda").bfloat16()
+        moe = gguf_moe_a8_vec(x, w[None], ids, 1, 144, 384, 6)
+        with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+            self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, 144), moe))
+        self.assertLessEqual(nmse(gguf_a8_vec_matmul(x, w, 144), moe), 1e-6)
         self.assertEqual(tuple(gguf_vec_rows_matmul(x[:0], w, 144).shape), (0, 384))
 
     def test_graph_replay_matches_eager(self):

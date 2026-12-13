@@ -187,6 +187,17 @@ def gguf_a8_vec_matmul_serves(
 # Rows of input one pass over the weights of the dense kernel can take: the kernel
 # is built once a count up to this many (gemm/gguf_vec_rows.cuh).
 GGUF_VEC_ROWS_MAX = 16
+# A matrix of up to this many weights leaves the device partly idle with one warp a
+# weight row: it takes a thread a run of values at every batch size (measured on
+# Qwen3.8-27B, RTX PRO 6000 Blackwell, 21 types: the 48- to 2048-row projections of
+# 5120 columns gain 0.2 to 0.5 ms a decode step on every type).
+_VEC_ROWS_SMALL_WEIGHTS = 1 << 24
+# With one row of input a larger matrix gains from that shape when its packed rows
+# are long. The ik types: from half a byte a value up (the 4-bit types and above
+# gain 0.1 to 0.5 ms a step, the lighter ones lose up to 0.5; 16 types measured).
+# ggml's own types: Q4_0 and IQ4_XS gain, Q4_K is even, Q6_K and IQ4_NL lose; the
+# types not measured keep one warp.
+_VEC_ROWS_ONE_ROW_GGML_TYPES = frozenset({2, 23})
 
 
 def gguf_vec_rows_per_pass() -> int:
@@ -199,6 +210,33 @@ def gguf_vec_rows_per_pass() -> int:
             f"SGLANG_GGUF_VEC_ROWS_PER_PASS must be 0..{GGUF_VEC_ROWS_MAX}, got {rows}"
         )
     return rows
+
+
+def gguf_vec_rows_shape(
+    tokens: int, rows: int, columns: int, row_bytes: int, type: int
+) -> Tuple[int, int]:
+    """(warps a weight row, weight rows a CTA) of a dense call of ``tokens`` rows of
+    input on a matrix of ``rows`` x ``columns`` weights in packed rows of
+    ``row_bytes`` bytes. SGLANG_GGUF_VEC_ROW_WARPS names the warps (1 = the MoE
+    vector kernel's sums at every batch size); at 0, the default, a small matrix at
+    every batch size, and one row of input on a matrix of long packed rows (an ik
+    type of at least half a byte a value, Q4_0, IQ4_XS), take as many warps as give
+    every thread one step (0: the launcher counts them, at most 8), one weight row a
+    CTA; every other call one warp a weight row, eight rows a CTA."""
+    warps = envs.SGLANG_GGUF_VEC_ROW_WARPS.get()
+    if not 0 <= warps <= 8:
+        raise ValueError(f"SGLANG_GGUF_VEC_ROW_WARPS must be 0..8, got {warps}")
+    if warps == 0:
+        if rows * columns <= _VEC_ROWS_SMALL_WEIGHTS:
+            return 0, 1
+        if tokens == 1 and (
+            2 * row_bytes >= columns
+            if int(type) in GGUF_MOE_VEC_IK_TYPES
+            else int(type) in _VEC_ROWS_ONE_ROW_GGML_TYPES
+        ):
+            return 0, 1
+        return 1, 8
+    return warps, 8 if warps == 1 else 1
 
 
 @cache_once
@@ -227,23 +265,29 @@ def gguf_vec_rows_matmul(
     type: int,
     rows_per_pass: int | None = None,
     rows_per_block: int | None = None,
-    warps_per_row: int = 1,
+    warps_per_row: int | None = None,
 ) -> torch.Tensor:
     """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of a
     ggml or ik type of the vector kernels, with one pass over the packed weights
     for every ``rows_per_pass`` rows of ``x`` (None: SGLANG_GGUF_VEC_ROWS_PER_PASS,
     which must not be 0). [tokens, rows] in ``x``'s dtype; ``x`` and ``qweight``
     are contiguous. ``warps_per_row`` and ``rows_per_block`` name the launch shape
-    (weight rows a CTA: 8 with one warp a row, else 1). With one warp a weight row a
-    row's result is the one ``gguf_moe_a8_vec`` writes for it, whatever the rows a
-    pass and a CTA; more warps a row (0: as many as give every thread one step) add
-    the same products in another order, in passes of at most 8 rows. A CTA holds at
-    most 8 warps."""
+    (None: ``gguf_vec_rows_shape``). With one warp a weight row a row's result is
+    the one ``gguf_moe_a8_vec`` writes for it, whatever the rows a pass and a CTA;
+    more warps a row (0: as many as give every thread one step) add the same
+    products in another order, in passes of at most 8 rows. A CTA holds at most 8
+    warps."""
     tokens, rows = x.shape[0], qweight.shape[0]
     if rows_per_pass is None:
         rows_per_pass = gguf_vec_rows_per_pass()
+    if warps_per_row is None:
+        warps_per_row, shape_block = gguf_vec_rows_shape(
+            tokens, rows, x.shape[1], qweight.shape[1], type
+        )
+    else:
+        shape_block = 8 if warps_per_row == 1 else 1
     if rows_per_block is None:
-        rows_per_block = 8 if warps_per_row == 1 else 1
+        rows_per_block = shape_block
     output = torch.empty((tokens, rows), dtype=x.dtype, device=x.device)
     padded = (x.shape[1] + 511) // 512 * 512
     quantized_input = torch.empty(
