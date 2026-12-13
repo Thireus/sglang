@@ -5,9 +5,9 @@
 //
 // int8 tensor-core matmul (MMQ) for ggml's classic types, on the kernel of mmq_id.cuh: tile
 // loaders and MmqTraits for Q4_0 (2), Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_0 (8), Q2_K (10),
-// Q3_K (11), Q4_K (12), Q5_K (13) and Q6_K (14).
+// Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20) and IQ4_XS (23).
 // Ported from ik_llama.cpp 77183881 ggml/src/ggml-cuda/mmq.cuh (the int8-MMA branches of
-// load_tiles_q4_0 ... load_tiles_q6_K, vec_dot_q8_1_q8_1_mma, vec_dot_q2_K_q8_1_mma) and
+// load_tiles_q4_0 ... load_tiles_iq4_xs, vec_dot_q8_1_q8_1_mma, vec_dot_q2_K_q8_1_mma) and
 // quantize.cu (quantize_mmq_q8_1_row, the block sums of the DS4 layout).
 //
 // Changes from ik:
@@ -43,6 +43,8 @@
 #define GGML_TYPE_Q4_K_ID 12
 #define GGML_TYPE_Q5_K_ID 13
 #define GGML_TYPE_Q6_K_ID 14
+#define GGML_TYPE_IQ4_NL_ID 20
+#define GGML_TYPE_IQ4_XS_ID 23
 
 namespace sglang {
 namespace gguf_mma {
@@ -601,6 +603,87 @@ static __device__ __forceinline__ void load_tiles_q6_K(
   }
 }
 
+// IQ4_NL: eight blocks of 32 values a step, the 16 non-linear values, the block's half scale.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq4_nl(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+  const int kbx = threadIdx.x / 4;
+  const int kqsx = threadIdx.x % 4;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+    int i = i0 + threadIdx.y;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq4_nl* bxi = (const block_iq4_nl*)(x + (int64_t)i * stride) + 8 * kbx0 + kbx;
+    const int2 v = iqk_get_int_from_table_16(mmq_get_int_b2(bxi->qs, kqsx), iqk_iq4k_values);
+
+    x_qs[i * kTileXK_Q8_0 + 8 * kbx + kqsx + 0] = v.x;
+    x_qs[i * kTileXK_Q8_0 + 8 * kbx + kqsx + 4] = v.y;
+  }
+
+  const int kbxd = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq4_nl* bxi = (const block_iq4_nl*)(x + (int64_t)i * stride) + 8 * kbx0 + kbxd;
+    x_df[i * kTileXK_Q8_0 + kbxd] = __half2float(bxi->d);
+  }
+}
+
+// IQ4_XS: the values of IQ4_NL, the block scale x (6-bit scale - 32) a 32 values.
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_iq4_xs(
+    const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+  int* x_qs = (int*)x_tile;
+  float* x_df = (float*)(x_qs + 2 * kTileNeK);
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+    int i = i0 + threadIdx.y;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq4_xs* bxi = (const block_iq4_xs*)(x + (int64_t)i * stride) + kbx0;
+    const int2 v = iqk_get_int_from_table_16(mmq_get_int_b4(bxi->qs, threadIdx.x), iqk_iq4k_values);
+    const int k0 = 8 * (threadIdx.x / 4) + threadIdx.x % 4;
+
+    x_qs[i * kTileXK_Q8_0 + k0 + 0] = v.x;
+    x_qs[i * kTileXK_Q8_0 + k0 + 4] = v.y;
+  }
+
+  const int ib = threadIdx.x % 8;
+
+#pragma unroll
+  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+    int i = i0 + threadIdx.y * 4 + threadIdx.x / 8;
+
+    if (need_check) {
+      i = min(i, i_max);
+    }
+
+    const block_iq4_xs* bxi = (const block_iq4_xs*)(x + (int64_t)i * stride) + kbx0;
+    const float d = __half2float(bxi->d);
+    const int ls = ((bxi->scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((bxi->scales_h >> (2 * ib)) & 0x03) << 4);
+
+    x_df[i * kTileXK_Q8_0 + ib] = d * (ls - 32);
+  }
+}
+
 // ----------------------------------------------------------------------------------------------
 // Tile products of the types with a min.
 
@@ -814,6 +897,11 @@ SGLANG_MMQ_TRAITS_CLASSIC(
     GGML_TYPE_Q5_K_ID, block_q5_K, 1, 4, kTileXK_Q3_K, load_tiles_q5_K, vec_dot_q8_1_q8_1_mma, true);
 SGLANG_MMQ_TRAITS_CLASSIC(
     GGML_TYPE_Q6_K_ID, block_q6_K, 1, 2, kTileXK_Q3_K, load_tiles_q6_K, vec_dot_q8_0_16_q8_1_mma, false);
+// the i-quants
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ4_NL_ID, block_iq4_nl, 8, 2, kTileXK_Q8_0, load_tiles_iq4_nl, vec_dot_q8_0_q8_1_mma, false);
+SGLANG_MMQ_TRAITS_CLASSIC(
+    GGML_TYPE_IQ4_XS_ID, block_iq4_xs, 1, 4, kTileXK_Q8_0, load_tiles_iq4_xs, vec_dot_q8_0_q8_1_mma, false);
 
 #undef SGLANG_MMQ_TRAITS_CLASSIC
 
