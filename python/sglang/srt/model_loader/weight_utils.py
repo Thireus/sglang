@@ -1777,6 +1777,8 @@ def gguf_quant_weights_iterator(
     path has no kernel for is refused before anything is loaded.
     """
 
+    import gguf
+
     from sglang.srt.model_loader.gguf_ik import open_gguf, served_tensor, served_type
 
     source = open_gguf(gguf_file)
