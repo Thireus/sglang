@@ -267,7 +267,7 @@ class TestGgufVecRows(CustomTestCase):
             for tokens in (1, 2):
                 x = torch.randn(tokens, k, generator=gen, device="cuda").bfloat16()
                 self.assertTrue(gguf_vec_rows_serves(x, w, qtype))
-                # from a type's first batched row (2, 3 for the standard types) the
+                # from a type's first batched row (_CLASSIC_DENSE_MMQ_MIN_ROWS) the
                 # layer runs the batched MMQ kernel; the vector branch is then the
                 # one of SGLANG_GGUF_CLASSIC_MMQ=legacy
                 batched = gguf_layer.native_dense_route(x, w, qtype) == "mmq"

@@ -595,21 +595,30 @@ def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -
 
 
 # A dense layer of a classic type takes the batched MMQ kernel from this many rows of
-# input (2 where a type is not named). At one row the vector kernel is the faster one
-# (RTX PRO 6000 Blackwell, the matrices of a 27B dense model: 0.039 to 0.048 ms against
-# 0.046 on the 87 M-weight ones); the batched kernel stays at that time up to 16 rows.
-# At two rows the vector kernel is still the faster one for the standard types, whose
-# rows unpack with a shift and a mask (the same model at two streams: Q4_0 decodes 7 %
-# slower on the batched kernel, Q4_K, Q6_K, IQ4_XS and IQ4_NL 4 to 8 % faster).
+# input (2 where a type is not named), the dense vector kernel below. The vector
+# kernel's time grows with the rows, the batched kernel's stays flat up to 16 rows: over
+# the matrices of a 27B dense layer (ffn up, ffn down and attention gate weighted 2, 1
+# and 1.3; RTX 5090, CUDA graph replays) the vector kernel is not slower up to 1 row for
+# IQ2_XXS, IQ2_XS, IQ4_NL and IQ4_XS, 2 for Q3_K to Q6_K and IQ3_XXS, 3 for Q4_0, Q8_0,
+# Q2_K, IQ1_S, IQ3_S, IQ2_S and IQ1_M, and 4 for Q4_1, Q5_0 and Q5_1. A standard or K
+# type stops at 3 all the same: the vector branch takes at most 2 rows of a matrix of
+# more than 5120 rows (mmvq_safe in fused_mul_mat_gguf).
 _CLASSIC_DENSE_MMQ_MIN_ROWS = {
-    int(t): 3
-    for t in (
-        WeightType.Q4_0,
-        WeightType.Q4_1,
-        WeightType.Q5_0,
-        WeightType.Q5_1,
-        WeightType.Q8_0,
-    )
+    int(WeightType.Q4_0): 3,
+    int(WeightType.Q4_1): 3,
+    int(WeightType.Q5_0): 3,
+    int(WeightType.Q5_1): 3,
+    int(WeightType.Q8_0): 3,
+    int(WeightType.Q2_K): 3,
+    int(WeightType.Q3_K): 3,
+    int(WeightType.Q4_K): 3,
+    int(WeightType.Q5_K): 3,
+    int(WeightType.Q6_K): 3,
+    int(WeightType.IQ3_XXS): 3,
+    int(WeightType.IQ1_S): 4,
+    int(WeightType.IQ3_S): 4,
+    int(WeightType.IQ2_S): 4,
+    int(WeightType.IQ1_M): 4,
 }
 
 

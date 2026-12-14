@@ -526,7 +526,26 @@ class TestGgufMoeClassicMmq(CustomTestCase):
             x = torch.randn(20, k, generator=gen, device="cuda").bfloat16()
             self.assertIn(qtype, layer.classic_mmq_types())
             first = layer._CLASSIC_DENSE_MMQ_MIN_ROWS.get(qtype, 2)
-            self.assertEqual(first, 3 if qtype in (2, 3, 6, 7, 8) else 2)
+            self.assertEqual(
+                first,
+                {
+                    2: 3,
+                    3: 3,
+                    6: 3,
+                    7: 3,
+                    8: 3,
+                    10: 3,
+                    11: 3,
+                    12: 3,
+                    13: 3,
+                    14: 3,
+                    18: 3,
+                    19: 4,
+                    21: 4,
+                    22: 4,
+                    29: 4,
+                }.get(qtype, 2),
+            )
             for rows in range(1, first):
                 self.assertIsNone(layer.native_dense_route(x[:rows], w, qtype))
                 if layer.gguf_vec_rows_serves(x[:rows], w, qtype):
