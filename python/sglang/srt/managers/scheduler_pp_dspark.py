@@ -154,6 +154,19 @@ def _block_pos_offsets(self: Scheduler, width: int) -> torch.Tensor:
     return offsets
 
 
+def _forward_reads_lengths(self: Scheduler, batch: ScheduleBatch) -> None:
+    """The last stage's round reads ``batch.seq_lens`` on the forward stream up to
+    its end, where it computes the round's new lengths from it, and the scheduler
+    drops it when those replace it, as soon as the round is launched. It can be
+    another stream's tensor (the relayed lengths, a recomposition, a merge or a
+    filter), whose memory that stream's next tensor would get at once; the round
+    would then add one to that tensor's bytes. Recorded on the forward stream, its
+    memory waits for the forward's work."""
+    seq_lens = batch.seq_lens
+    if seq_lens is not None and seq_lens.is_cuda:
+        seq_lens.record_stream(self.forward_stream)
+
+
 def _run_last_stage(
     self: Scheduler,
     batch: ScheduleBatch,
@@ -163,6 +176,7 @@ def _run_last_stage(
 ) -> GenerationBatchResult:
     mb_id = next((i for i, mb in enumerate(self.mbs) if mb is batch), 0)
     decoding_requests = sum(mb.batch_size() for mb in self.running_mbs)
+    _forward_reads_lengths(self, batch)
     with self._forward_isolation(batch, overlap=False):
         result = self.model_worker.pp_last_stage.forward_round(
             batch,
@@ -241,6 +255,7 @@ def begin_last_stage_round(
     relay = _aligned_relay(batch)
     mb_id = next((i for i, mb in enumerate(self.mbs) if mb is batch), 0)
     decoding_requests = sum(mb.batch_size() for mb in self.running_mbs)
+    _forward_reads_lengths(self, batch)
     with self._forward_isolation(batch, overlap=False):
         half = self.model_worker.pp_last_stage.begin_round(
             batch,
