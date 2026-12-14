@@ -1228,6 +1228,14 @@ class Scheduler(
             # the lm_head, both of which live on the last PP stage only.
             self.draft_worker = None
             self.external_corpus_manager = None
+            if self.spec_algorithm.is_dspark():
+                # The last stage's DSpark worker broadcasts over the PP group
+                # before the KV pools are sized; this stage takes part.
+                from sglang.srt.speculative.dspark_components.dspark_pp_launch import (
+                    join_draft_weight_update_restriction,
+                )
+
+                join_draft_weight_update_restriction(self.tp_worker)
             return
 
         # Launch a draft worker for speculative decoding. It builds its draft
