@@ -529,11 +529,12 @@ class TestGgufMoeClassicMmq(CustomTestCase):
             self.assertEqual(first, 3 if qtype in (2, 3, 6, 7, 8) else 2)
             for rows in range(1, first):
                 self.assertIsNone(layer.native_dense_route(x[:rows], w, qtype))
+                if layer.gguf_vec_rows_serves(x[:rows], w, qtype):
+                    below = layer.gguf_vec_rows_matmul(x[:rows], w, qtype)
+                else:
+                    below = layer.ggml_mul_mat_vec_a8(w, x[:rows], qtype, n)
                 self.assertTrue(
-                    torch.equal(
-                        layer.fused_mul_mat_gguf(x[:rows], w, qtype),
-                        layer.ggml_mul_mat_vec_a8(w, x[:rows], qtype, n),
-                    ),
+                    torch.equal(layer.fused_mul_mat_gguf(x[:rows], w, qtype), below),
                     f"type={qtype} rows={rows}",
                 )
             for rows in (first, 7, 20):
@@ -679,8 +680,9 @@ class TestGgufMoeClassicMmq(CustomTestCase):
     @torch.inference_mode()
     def test_merged_layer_one_call(self):
         """A merged GGUF layer (QKV, gate and up) whose shards share a classic type runs one
-        call over the padded matrix: the per-shard calls' bits at one row of input and, with
-        one CTA a tile, on the batched kernel; their values when its work is cut into ranges.
+        call over the padded matrix: the per-shard calls' bits below the first batched row
+        with one warp a weight row and, with one CTA a tile, on the batched kernel; their
+        values with several warps a row and when the batched kernel's work is cut into ranges.
         With the earlier kernels chosen at load, and for shards of two types, the layer keeps
         one call a shard."""
         from torch import nn
@@ -722,11 +724,16 @@ class TestGgufMoeClassicMmq(CustomTestCase):
                 x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda").bfloat16()
                 y = lin.quant_method.apply(lin, x)
                 per = per_shard(x, shards, qtype)
-                if tokens == 1:
-                    self.assertTrue(torch.equal(y, per), f"type={qtype} T={tokens}")
-                    continue
                 self.assertLessEqual(nmse(y, per), 1e-6, f"type={qtype} T={tokens}")
-                with envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False):
+                if tokens < layer._CLASSIC_DENSE_MMQ_MIN_ROWS.get(qtype, 2):
+                    # the dense vector kernel: its launch shape depends on the matrix,
+                    # so do its bits with several warps a weight row; with one, not
+                    switch = envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1)
+                else:
+                    # the batched kernel: with plain tiling its bits do not depend on
+                    # the matrix
+                    switch = envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False)
+                with switch:
                     y = lin.quant_method.apply(lin, x)
                     per = per_shard(x, shards, qtype)
                 self.assertTrue(torch.equal(y, per), f"type={qtype} T={tokens}")
