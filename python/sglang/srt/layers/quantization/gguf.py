@@ -1317,22 +1317,44 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Build the MoE kernels of the layer's ik types that have them, before any
-        forward or graph capture (the classic types' kernels build at first use)."""
+        """Build the MoE kernels of the layer's types that have them, before any
+        forward or graph capture: the ik types' vector and MMQ kernels, and the MMQ
+        kernel of the classic types the tensor-core kernels serve when every
+        projection of the layer runs on it (the classic types' vector kernels build
+        at first use)."""
         types = set()
-        for name in ("w13_qweight_type", "w2_qweight_type"):
-            param = getattr(layer, name, None)
+        weights = []
+        for name in ("w13", "w2"):
+            param = getattr(layer, f"{name}_qweight_type", None)
             if param is not None:
-                types.add(int(getattr(param, "weight_type", 0)))
+                qweight_type = int(getattr(param, "weight_type", 0))
+                types.add(qweight_type)
+                weights.append((qweight_type, getattr(layer, f"{name}_qweight", None)))
         qweight = getattr(layer, "w13_qweight", None)
         if qweight is None or isinstance(qweight, UninitializedParameter):
             return
-        if not qweight.is_cuda or not types & native_vec_types():
+        if not qweight.is_cuda:
             return
         dtype = torch.bfloat16
         for qweight_type in sorted(types & native_vec_types()):
             _jit_gguf_moe_vec_module(dtype, qweight_type)
-        if types <= native_mmq_types():
+        # above 64 tokens the layer runs the MoE MMQ kernel when every projection's
+        # type has one there: an ik type, or a classic type with experts of whole
+        # 256-value steps
+        classic = classic_mmq_types()
+        if classic and types & classic:
+            classic = frozenset(
+                t
+                for t in types & classic
+                if all(
+                    w is not None
+                    and not isinstance(w, UninitializedParameter)
+                    and _classic_whole_steps(w, t)
+                    for u, w in weights
+                    if u == t
+                )
+            )
+        if types and types <= native_mmq_types() | classic:
             for qweight_type in sorted(types):
                 _jit_gguf_moe_mmq_module(
                     dtype, qweight_type, gguf_moe_mmq_block_size(qweight_type)
