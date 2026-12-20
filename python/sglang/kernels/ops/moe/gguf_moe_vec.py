@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, Dict, Tuple
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    load_jit,
+    make_cpp_args,
+    parallel_compile,
+)
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.environ import envs
 
@@ -255,6 +260,25 @@ def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
         cuda_files=["gemm/gguf_vec_rows.cuh"],
         cuda_wrappers=[("run", f"gguf_vec_rows<{args}>")],
         extra_cuda_cflags=flags,
+    )
+
+
+def gguf_vec_rows_prepare(dtype: torch.dtype, types) -> None:
+    """Build (or load from the JIT cache) the dense vector kernel of ``types`` for
+    ``dtype``, before any forward or graph capture: ``gguf_vec_rows_matmul`` then
+    compiles nothing at a layer's first decode-size batch. Nothing with
+    SGLANG_GGUF_VEC_ROWS_PER_PASS=0 (the MoE vector kernel takes those batches), nor
+    for a dtype or a type the kernel is not built for."""
+    if gguf_vec_rows_per_pass() == 0:
+        return
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return
+    served = _GGML_VEC_TYPES | frozenset(GGUF_MOE_VEC_IK_TYPES)
+    parallel_compile(
+        [
+            (lambda t=t: _jit_gguf_vec_rows_module(dtype, t))
+            for t in sorted({int(t) for t in types} & served)
+        ]
     )
 
 

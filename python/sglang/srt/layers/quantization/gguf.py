@@ -86,6 +86,7 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
         gguf_vec_rows_matmul,
+        gguf_vec_rows_prepare,
         gguf_vec_rows_serves,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
@@ -1100,6 +1101,13 @@ class GGUFLinearMethod(LinearMethodBase):
             # multiplied in one call (apply): the scratch holds the whole matrix
             tensors.append((merged, qweight.shape[0], qweight.shape[-1]))
         dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
+        if _is_cuda:
+            # the dense vector kernel a decode-size batch runs on, of the ik types on
+            # their kernels and of ggml's own types: the first forward compiles nothing
+            types = {int(t[0]) for t in tensors}
+            gguf_vec_rows_prepare(
+                dtype, types & (native_vec_types() | MMVQ_QUANT_TYPES)
+            )
         # the batched MMQ kernel of the classic types a larger batch runs on
         for qweight_type in sorted({int(t[0]) for t in tensors} & classic_mmq_types()):
             gguf_mmq_matmul_prepare(dtype, qweight_type)
