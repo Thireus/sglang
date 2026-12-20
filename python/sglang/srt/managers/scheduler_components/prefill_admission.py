@@ -1117,8 +1117,9 @@ class PrefillAdder:
             return None
         truncated = cand_extend_input_len > _rem_tokens
         if not truncated and not self.chunked_req_can_finish:
-            # Park the last chunk until a running batch has room for the request.
-            return req
+            # Park the last chunk until a running batch has room for the request:
+            # no room this pass, like a chunk that does not fit.
+            return None
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )

@@ -182,6 +182,10 @@ class _AdmitAdder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = CHUNK
+        # No unfinished chunked request waits or is skipped here (upstream
+        # #57119): the admitted requests are the counted ones.
+        self.chunked_req_waits = False
+        self.counted_reqs = self.can_run_list
 
     def budget_state(self):
         return AddReqResult.CONTINUE
@@ -234,7 +238,10 @@ class TestScheduler(CustomTestCase):
             calc_priority=lambda queue, *a, **k: list(queue),
             admission_candidates=lambda queue: iter(queue),
         )
-        s.schedule_planner.chunked_req_limit.return_value = None
+        # The planner keeps the adder's chunk budget (upstream #57119).
+        s.schedule_planner.next_chunk_tokens.side_effect = (
+            lambda req, queue, chunk_tokens, *a, **k: chunk_tokens
+        )
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
         s.dynamic_chunk_sizer = None
@@ -552,7 +559,8 @@ class TestPrefillAdder(CustomTestCase):
         adder.chunked_req_can_finish = False
         req = _chunked(remaining=260)
 
-        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
+        self.assertTrue(adder.chunked_req_waits)
         self.assertEqual(adder.can_run_list, [])
         self.assertEqual(adder.rem_chunk_tokens, CHUNK)
         self.assertEqual(req.extend_end, req.prefix_len)
@@ -562,7 +570,7 @@ class TestPrefillAdder(CustomTestCase):
         adder.chunked_req_can_finish = False
         req = _chunked(remaining=4000)
 
-        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
         self.assertEqual(adder.can_run_list, [req])
         self.assertEqual(req.extend_len, CHUNK)
 
@@ -570,7 +578,7 @@ class TestPrefillAdder(CustomTestCase):
         adder = _adder(_running(0))
         req = _chunked(remaining=260)
 
-        self.assertIsNone(adder.add_chunked_req(req))
+        self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget(req)))
         self.assertEqual(adder.can_run_list, [req])
         self.assertEqual(req.extend_len, 260)
 
