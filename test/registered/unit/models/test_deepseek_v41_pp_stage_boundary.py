@@ -208,7 +208,11 @@ class TestReplayedSourceModule(CustomTestCase):
         cls.config = _v41_text_config()
 
     def test_parameters_match_the_checkpoint_names(self):
-        remap = self.m.DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
+        # A module function since upstream moved it out of the model class.
+        from sglang.srt.model_loader.deepseek_v4_names import (
+            remap_weight_name_to_dpsk_hf_format as remap,
+        )
+
         sources = torch.nn.ModuleDict(
             {
                 str(i): self.m.DeepseekV41ReplayedSource(

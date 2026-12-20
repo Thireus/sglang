@@ -23,8 +23,11 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -50,6 +53,9 @@ class _Req:
     extend_len = Req.extend_len
     # The request list that holds it (upstream #49623): none until one adopts it.
     owner_list = None
+    # No bidirectional (prefix-LM) prefix (upstream #45776), no input embeddings.
+    bidir_prefix_len = -1
+    input_embeds = None
 
     def __init__(self, rid, prompt_len=1028, prefix_len=0, holds_row=True):
         self.rid = rid
@@ -170,6 +176,8 @@ class _AdmitAdder(PrefillAdder):
     micro-batch cap are the scheduler's, not the adder's."""
 
     def __init__(self, *args, **kwargs):
+        # No state-aware admission (no copy-on-write state slots) here.
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
@@ -218,14 +226,15 @@ class TestScheduler(CustomTestCase):
         s.min_free_slots_delayer = None
         s.request_retirer = Mock()
         s.invariant_checker = Mock()
-        s.policy = Mock()
-        s.policy.shortest_prefill_chunk_limit.return_value = None
-        # The tail-aware policy may cap the pass's prefill tokens and bound the
-        # active requests (upstream's UniBoost): neither here.
-        s.policy.prefill_token_budget.return_value = None
-        s.policy._bounded_active = False
-        # The waiting list takes calc_priority's order since upstream #43910.
-        s.policy.calc_priority.side_effect = lambda queue, *a, **k: list(queue)
+        # The schedule planner (upstream #51667) orders the waiting list by
+        # calc_priority and offers every waiting request; no chunk limit, no
+        # bounded active set.
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
+            calc_priority=lambda queue, *a, **k: list(queue),
+            admission_candidates=lambda queue: iter(queue),
+        )
+        s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
         s.dynamic_chunk_sizer = None
@@ -366,10 +375,9 @@ class TestScheduler(CustomTestCase):
         )
         members = list(running.reqs)
 
-        with (
-            patch.object(ScheduleBatch, "release_req"),
-            patch.object(ScheduleBatch, "filter_batch", _filter_reqs),
-        ):
+        # A preempted request is released through the request retirer (a Mock
+        # here) since upstream #49855.
+        with patch.object(ScheduleBatch, "filter_batch", _filter_reqs):
             built = self._pass(s, running)
 
         self.assertIsNone(built, "the last chunk joined a micro-batch at the cap")
@@ -382,9 +390,10 @@ class TestScheduler(CustomTestCase):
 class TestDSparkAdmissionHold(CustomTestCase):
     """The admission hold of a DFlash-family algorithm (DSpark) under PP.
 
-    Its default threshold, min(4, max(2, (27 + 5) // 6)) = 4, counts free slots of
-    one micro-batch of 9: a micro-batch running 6 or more admits nobody.
-    SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces it; unset keeps it."""
+    Its default threshold is sized to the micro-batch of 9 (the admission cap),
+    min(4, max(2, (min(27, 9) + 5) // 6)) = 2: a micro-batch running 8 or more
+    admits nobody. SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces it; unset keeps it
+    (4 restores the hold of the default before it was sized to the cap)."""
 
     SWITCH = "SGLANG_PP_DSPARK_MIN_FREE_SLOTS"
 
@@ -416,7 +425,7 @@ class TestDSparkAdmissionHold(CustomTestCase):
                 envs.SGLANG_PP_DSPARK_MIN_FREE_SLOTS.get(),
                 (None if switch is None else int(switch)),
             )
-            s._init_min_free_slots_delayer()
+            s.init_min_free_slots_delayer()
         (line,) = [m for m in logs.output if "Admission hold" in m]
         return s, line
 
@@ -427,13 +436,23 @@ class TestDSparkAdmissionHold(CustomTestCase):
             for i in range(n)
         ]
 
-    def test_unset_holds_a_micro_batch_of_six_as_stock_does(self):
+    def test_unset_holds_a_micro_batch_of_eight_as_stock_does(self):
         waiting = self._waiting(2)
         s, line = self._launch(waiting, None)
 
+        self.assertEqual(s.min_free_slots_delayer._min_free_slots, 2)
+        self.assertIn("at least 2 free slots", line)
+        self.assertIn("DFlash-family default", line)
+        self.assertIsNone(self._pass(s, _running(8)))
+        self.assertEqual(list(s.waiting_queue), waiting)
+        self.assertEqual(self._pass(s, _running(7)), waiting)
+
+    def test_four_holds_a_micro_batch_of_six(self):
+        waiting = self._waiting(2)
+        s, line = self._launch(waiting, "4")
+
         self.assertEqual(s.min_free_slots_delayer._min_free_slots, 4)
         self.assertIn("at least 4 free slots", line)
-        self.assertIn("DFlash-family default", line)
         for running in (6, 7, 8):
             self.assertIsNone(self._pass(s, _running(running)))
             self.assertEqual(list(s.waiting_queue), waiting)
@@ -445,7 +464,7 @@ class TestDSparkAdmissionHold(CustomTestCase):
         self.assertIsNone(s.min_free_slots_delayer)
         self.assertIn("Admission hold: off", line)
         self.assertIn(f"{self.SWITCH}=1", line)
-        self.assertIn("stock: 4", line)
+        self.assertIn("stock: 2", line)
         self.assertEqual(len(self._pass(s, _running(6))), 2)
 
         s, _ = self._launch(self._waiting(2), "1")
@@ -492,7 +511,7 @@ class TestDSparkAdmissionHold(CustomTestCase):
                 ),
                 self.assertRaises(ValueError) as ctx,
             ):
-                s._init_min_free_slots_delayer()
+                s.init_min_free_slots_delayer()
             self.assertIn(f"{self.SWITCH}={switch!r}", str(ctx.exception))
             self.assertIn("not a whole number", str(ctx.exception))
 
@@ -507,9 +526,10 @@ class TestDSparkAdmissionHold(CustomTestCase):
         )
 
     def test_pipeline_of_seven_six_six(self):
-        # 19 long streams running as 7 / 6 / 6 and 2 more requests arriving: stock
-        # keeps both waiting through every pass; off, the next pass admits them.
-        for switch, admitted in ((None, 0), ("1", 2)):
+        # 19 long streams running as 7 / 6 / 6 and 2 more requests arriving: a hold
+        # of 4 keeps both waiting through every pass; the default sized to the
+        # micro-batch (2) and off admit them at the next pass.
+        for switch, admitted in (("4", 0), (None, 2), ("1", 2)):
             s, _ = self._launch(self._waiting(2), switch)
             slots = [_running(7), _running(6), _running(6)]
             for step in range(2 * NUM_MICRO_BATCHES):

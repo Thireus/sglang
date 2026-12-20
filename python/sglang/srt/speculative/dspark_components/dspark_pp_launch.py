@@ -160,3 +160,36 @@ def validate_pp_dspark_launch(server_args: ServerArgs) -> None:
             "the single-stage folds; turned off: %s",
             ", ".join(changed),
         )
+
+
+class _StageWithoutDraft:
+    """What DSparkWorkerV2._publish_draft_weight_update_restriction reads on a stage
+    that holds no draft."""
+
+    _hosts_draft = False
+    _draft_weight_update_error: Optional[str] = None
+
+    def __init__(self, model_runner: Any) -> None:
+        self.model_runner = model_runner
+
+
+def join_draft_weight_update_restriction(target_worker: Any) -> Optional[str]:
+    """A non-last stage's part in the broadcast the last stage's DSpark worker makes.
+
+    Under the relayed flow only the last stage builds a DSparkWorkerV2 (the
+    scheduler's SGLANG_ENABLE_PP_SPEC branch). Its ``__init__`` broadcasts the draft's
+    weight-update restriction from the last stage over the PP group, which upstream
+    pairs with the early return of the worker every other stage builds. Without a
+    partner the other stages go on to the KV pool sizing's all-reduce over the world
+    group while the last stage waits in the broadcast, and the launch hangs. Called
+    where the worker would have been built, this runs the worker's own non-last-stage
+    half, so both halves stay one call and every stage refuses the same online weight
+    updates. Returns the restriction (None when there is none).
+    """
+    from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+        DSparkWorkerV2,
+    )
+
+    stage = _StageWithoutDraft(target_worker.model_runner)
+    DSparkWorkerV2._publish_draft_weight_update_restriction(stage)
+    return stage._draft_weight_update_error

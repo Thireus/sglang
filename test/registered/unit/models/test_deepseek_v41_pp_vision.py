@@ -276,7 +276,11 @@ class TestDeepseekV41PipelineVision(CustomTestCase):
 
 class TestDeepseekV41StageCheckpoint(CustomTestCase):
     def test_each_stage_loads_its_share_of_the_vision_tensors(self):
-        remap = dsv4.DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
+        # A module function since upstream moved it out of the model class.
+        from sglang.srt.model_loader.deepseek_v4_names import (
+            remap_weight_name_to_dpsk_hf_format as remap,
+        )
+
         names = {
             "tower": remap("vision.blocks.0.attn.wqkv.weight"),
             "aligner": remap("aligner.w1.weight"),

@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import (
     decode_alloc_targets,
     get_decode_ahead,
+    spec_decode_headroom_pages,
 )
 from sglang.srt.mem_cache.capacity import tokens_fit
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -62,8 +63,8 @@ def _same_device(a: torch.device | str, b: torch.device | str) -> bool:
 
 @functools.cache
 def _prealloc_pages(hisparse: bool) -> int:
-    pages = envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.get()
-    if pages <= 0:
+    pages = spec_decode_headroom_pages()
+    if pages == 0:
         return 0
     if hisparse:
         if envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.is_set():
@@ -71,7 +72,7 @@ def _prealloc_pages(hisparse: bool) -> int:
                 "SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES is ignored under HiSparse."
             )
         return 0
-    return min(pages, 8)
+    return pages
 
 
 def _add_prealloc_pages(

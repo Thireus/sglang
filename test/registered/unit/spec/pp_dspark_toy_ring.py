@@ -180,6 +180,8 @@ class ToyBatch:
     chunked_req: Optional[ToyReq] = None
     extend_tokens: Optional[List[int]] = None
     device: str = "cpu"
+    # No HiSparse: the decode step's buffer mapping stays off.
+    hisparse_coordinator: object = None
 
     def batch_size(self) -> int:
         return len(self.reqs)
@@ -286,6 +288,7 @@ class ToyInjector:
         commit_lens,
         state_slot,
         iteration_ids=None,  # passed by upstream's verify since #48001
+        batch=None,  # passed by upstream's verify for M-RoPE drafts (none here)
     ):
         bs, width = cache_loc_2d.shape
         assert target_hidden.shape[0] == bs * width
@@ -461,6 +464,12 @@ class ToyStage(SchedulerPPMixin):
         self.copy_stream_ctx = nullcontext()
         # No unified memory: the loop's stage-capacity agreement stays off (upstream #49301).
         self.token_to_kv_pool_allocator = None
+        # The first stage asks the checkpoint manager each turn whether a release or
+        # restore step goes down the pipeline: never on the toy ring.
+        self.checkpoint_manager = SimpleNamespace(
+            pp_step=lambda all_ranks: None,
+            run_pp_step=lambda step, all_stages: None,
+        )
         # The first stage asks the flush wrapper each turn whether a cache flush
         # waits for an idle pipeline (upstream #51780): never on the toy ring.
         self.flush_wrapper = SimpleNamespace(
