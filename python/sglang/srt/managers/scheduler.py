@@ -5333,7 +5333,6 @@ class Scheduler(
             self.get_admission_cap(),
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
             pp_size=get_parallel().pp_size,
-            pp_micro_batch_cap=get_parallel().pp_max_micro_batch_size,
             pp_value=read_pp_min_free_slots(),
         )
         if min_free_slots is not None:

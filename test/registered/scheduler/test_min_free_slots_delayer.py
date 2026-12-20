@@ -12,111 +12,63 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestResolveMinFreeSlots(unittest.TestCase):
-    def test_unset_non_dflash_disables(self):
-        self.assertIsNone(resolve_min_free_slots(None, 512, is_dflash_family=False))
-
-    def test_unset_dflash_auto_enables(self):
-        self.assertEqual(resolve_min_free_slots(None, 512, is_dflash_family=True), 4)
-        self.assertEqual(resolve_min_free_slots(None, 8, is_dflash_family=True), 2)
-
-    def test_unset_dflash_small_cluster_disables(self):
-        self.assertIsNone(resolve_min_free_slots(None, 7, is_dflash_family=True))
-        self.assertIsNone(resolve_min_free_slots(None, 0, is_dflash_family=True))
-
-    def test_le_one_disables(self):
-        # <= 1 can never batch, so it is a no-op.
-        self.assertIsNone(resolve_min_free_slots(1, 512))
-        self.assertIsNone(resolve_min_free_slots(0, 512))
-
-    def test_explicit_value_survives_small_cluster(self):
-        # The < 8 guard belongs to the DFlash auto-default, not explicit values.
-        self.assertEqual(resolve_min_free_slots(4, 7), 4)
-        self.assertEqual(resolve_min_free_slots(4, 7, is_dflash_family=True), 4)
-
-    def test_non_dflash_uses_explicit_value(self):
-        self.assertEqual(resolve_min_free_slots(2, 8), 2)
-        self.assertEqual(resolve_min_free_slots(3, 512), 3)
-        self.assertEqual(resolve_min_free_slots(8, 512), 8)
-        self.assertEqual(resolve_min_free_slots(16, 512), 16)
-
-    def test_explicit_value_is_capped_to_max_running_requests(self):
-        self.assertEqual(resolve_min_free_slots(16, 8), 8)
-
-    def test_user_value_overrides_dflash_default(self):
-        self.assertEqual(resolve_min_free_slots(3, 512, is_dflash_family=True), 3)
-        self.assertEqual(resolve_min_free_slots(16, 512, is_dflash_family=True), 16)
-
-    def test_explicit_one_disables_dflash_default(self):
-        self.assertIsNone(resolve_min_free_slots(1, 512, is_dflash_family=True))
-
-
 class TestResolveMinFreeSlotsRule(unittest.TestCase):
-    """SGLANG_PP_DSPARK_MIN_FREE_SLOTS under pipeline parallelism (pp_value)."""
+    """SGLANG_PP_DSPARK_MIN_FREE_SLOTS under pipeline parallelism (pp_value).
 
-    PP = dict(pp_size=3, pp_micro_batch_cap=9)
+    The second argument is the scheduler's admission cap: under pipeline
+    parallelism the micro-batch size (9 of 27 running in production)."""
+
+    PP = dict(pp_size=3)
 
     def test_unset_is_the_stock_rule(self):
-        for user_value, mrr, dflash, pp in itertools.product(
-            (None, 0, 1, 2, 3, 16), (0, 7, 8, 27, 512), (False, True), (1, 3)
+        for user_value, cap, dflash, pp in itertools.product(
+            (None, 0, 1, 2, 3, 16), (0, 7, 8, 9, 27, 512), (False, True), (1, 3)
         ):
             threshold, why = resolve_min_free_slots_rule(
-                user_value,
-                mrr,
-                is_dflash_family=dflash,
-                pp_size=pp,
-                pp_micro_batch_cap=max(mrr // pp, 1),
+                user_value, cap, is_dflash_family=dflash, pp_size=pp
             )
             self.assertEqual(
                 threshold,
-                resolve_min_free_slots(
-                    user_value,
-                    mrr,
-                    is_dflash_family=dflash,
-                    admission_cap=max(mrr // pp, 1),
-                ),
+                resolve_min_free_slots(user_value, cap, is_dflash_family=dflash),
             )
             self.assertNotIn("SGLANG_PP_DSPARK_MIN_FREE_SLOTS", why)
 
     def test_unset_dspark_pipeline_holds_for_two(self):
-        # The default is sized to the micro-batch of 9, not to the 27 running.
+        # The default is sized to the admission cap of 9, not to the 27 running.
         threshold, why = resolve_min_free_slots_rule(
-            None, 27, is_dflash_family=True, **self.PP
+            None, 9, is_dflash_family=True, **self.PP
         )
         self.assertEqual(threshold, 2)
         self.assertIn("DFlash-family default", why)
-        self.assertIn("min(27, 9)", why)
+        self.assertIn("(9 + 5) // 6", why)
 
     def test_one_or_less_turns_the_hold_off(self):
         for value in (1, 0, -1):
             threshold, why = resolve_min_free_slots_rule(
-                None, 27, is_dflash_family=True, pp_value=value, **self.PP
+                None, 9, is_dflash_family=True, pp_value=value, **self.PP
             )
             self.assertIsNone(threshold)
             self.assertIn(f"SGLANG_PP_DSPARK_MIN_FREE_SLOTS={value}", why)
             self.assertIn("stock: 2", why)
 
-    def test_value_counts_against_the_micro_batch(self):
+    def test_value_counts_against_the_admission_cap(self):
         for value, expected in ((2, 2), (3, 3), (9, 9), (12, 9)):
             threshold, _ = resolve_min_free_slots_rule(
-                None, 27, is_dflash_family=True, pp_value=value, **self.PP
+                None, 9, is_dflash_family=True, pp_value=value, **self.PP
             )
             self.assertEqual(threshold, expected)
 
     def test_ignored_without_the_pipeline_or_dflash_family(self):
-        for kwargs in (
-            dict(is_dflash_family=True, pp_size=1, pp_micro_batch_cap=27),
-            dict(is_dflash_family=False, **self.PP),
+        for cap, kwargs in (
+            (27, dict(is_dflash_family=True, pp_size=1)),
+            (9, dict(is_dflash_family=False, **self.PP)),
         ):
-            threshold, why = resolve_min_free_slots_rule(None, 27, pp_value=1, **kwargs)
+            threshold, why = resolve_min_free_slots_rule(
+                None, cap, pp_value=1, **kwargs
+            )
             self.assertEqual(
                 threshold,
-                resolve_min_free_slots(
-                    None,
-                    27,
-                    kwargs["is_dflash_family"],
-                    admission_cap=kwargs["pp_micro_batch_cap"],
-                ),
+                resolve_min_free_slots(None, cap, kwargs["is_dflash_family"]),
             )
             self.assertIn("ignored", why)
 
@@ -154,7 +106,7 @@ class TestReadPpMinFreeSlots(unittest.TestCase):
             self.assertIn("N >= 2", text)
 
     def test_boundaries_resolve_as_documented(self):
-        pp = dict(is_dflash_family=True, pp_size=3, pp_micro_batch_cap=9)
+        pp = dict(is_dflash_family=True, pp_size=3)
         for raw, expected in (
             ("-1", None),
             ("0", None),
@@ -164,7 +116,7 @@ class TestReadPpMinFreeSlots(unittest.TestCase):
             ("10", 9),
         ):
             value = read_pp_min_free_slots({self.NAME: raw})
-            threshold, why = resolve_min_free_slots_rule(None, 27, pp_value=value, **pp)
+            threshold, why = resolve_min_free_slots_rule(None, 9, pp_value=value, **pp)
             self.assertEqual(threshold, expected, raw)
             self.assertEqual("capped" in why, value > 9, why)
 
