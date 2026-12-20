@@ -148,11 +148,9 @@ class TestSingleStageFolds(CustomTestCase):
         self.assertEqual(
             set(launch._SINGLE_STAGE_FOLDS),
             {
-                "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
                 "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
-                "SGLANG_DSPARK_DEFER_CONTEXT_KV",
                 "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
-                "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
+                "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
             },
         )
 

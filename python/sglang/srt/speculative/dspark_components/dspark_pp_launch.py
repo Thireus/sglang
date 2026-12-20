@@ -25,13 +25,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Graph folds written for the single-stage step: each moves work into a graph the
-# relayed verify does not have (the head of the draft graph, the verify epilogue).
+# relayed verify does not have (the verify epilogue, the draft graph's tail). The
+# mid fold now also writes the verify ids straight into the target verify graph's
+# input slot (upstream #50049), a step the relayed round was never checked with.
+# (TARGET_METADATA_EARLY, DSPARK_DEFER_CONTEXT_KV and SAMPLING_ACCEPT_GRAPH went
+# upstream: only the NVIDIA megakernel plugin runs those paths.)
 _SINGLE_STAGE_FOLDS = (
-    "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
     "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
-    "SGLANG_DSPARK_DEFER_CONTEXT_KV",
     "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
-    "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
+    "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
 )
 
 
