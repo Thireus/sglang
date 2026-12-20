@@ -28,13 +28,16 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
     InklingThinkingBudgetLogitProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
+    _uncommitted_output_ids,
     apply_custom_logit_processor,
+    output_ids_with_uncommitted,
 )
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import REQUEST_REASONING_END_TOKEN_IDS_KEY
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
@@ -178,6 +181,24 @@ class TestDisallowedTokensLogitsProcessor(CustomTestCase):
         params = [{"token_ids": [1, 2]}, {"token_ids": [3, 4]}]
         with self.assertRaises(AssertionError):
             self.processor(logits, params)
+
+    def test_rows_without_token_ids_stay_unmasked(self):
+        """A request that selects the processor without token_ids must not crash
+        sampling; its row stays unmasked while other rows keep their mask."""
+        result = self.processor(torch.ones(1, 10), [None])
+        torch.testing.assert_close(result, torch.ones(1, 10))
+
+        params = [
+            {"token_ids": [2, 5]},
+            None,
+            {REQUEST_REASONING_END_TOKEN_IDS_KEY: [7]},
+            {"token_ids": [2, 5]},
+        ]
+        result = self.processor(torch.ones(4, 10), params)
+        expected = torch.ones(4, 10)
+        expected[0, [2, 5]] = -float("inf")
+        expected[3, [2, 5]] = -float("inf")
+        torch.testing.assert_close(result, expected)
 
 
 # ThinkingBudgetLogitProcessor (using Qwen3 variant)
@@ -936,6 +957,37 @@ class TestUncommittedOutputIdsReadAsOutput(CustomTestCase):
         )
         st = req.page_guard_state
         self.assertEqual((st.seen, st.marks, st.last), (2, 1, 0))
+
+
+class TestUncommittedOutputIdsMalformed(CustomTestCase):
+    """A malformed __uncommitted_output_ids__ (e.g. the int 1 from a client)
+    must read as no uncommitted tokens, not raise inside the forward pass."""
+
+    def test_malformed_uncommitted_reads_as_none(self):
+        req = SimpleNamespace(output_ids=array("q", [7, 8]))
+        for value in (1, "ab", [1, "x"], {"a": 1}, [2**70]):
+            self.assertEqual(
+                list(
+                    output_ids_with_uncommitted(
+                        req, {UNCOMMITTED_OUTPUT_IDS_KEY: value}
+                    )
+                ),
+                [7, 8],
+            )
+        self.assertEqual(
+            list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: [9]})),
+            [7, 8, 9],
+        )
+
+    def test_uncommitted_reaches_page_guard_uncopied(self):
+        """The per-row page-guard read must hand the engine's list through as
+        is; converting it to an array cost 5-10x per verify row."""
+        uncommitted = [9, 10, 11]
+        self.assertIs(
+            _uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted}),
+            uncommitted,
+        )
+        self.assertEqual(_uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: 1}), ())
 
 
 if __name__ == "__main__":

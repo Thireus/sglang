@@ -713,6 +713,7 @@ def _validate_flashinfer_sparse_mla_backend(
     kv_cache_dtype: torch.dtype,
     prefill_impl: str,
     decode_impl: str,
+    index_kpool: int = 1,
 ) -> bool:
     selected = {prefill_impl, decode_impl}
     uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
@@ -744,7 +745,8 @@ def _validate_flashinfer_sparse_mla_backend(
             raise ValueError(
                 "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
                 "only flashinfer_sparse_mla (default) or triton_sparse_mla "
-                f"(prefill), but got {sorted(unsupported)}."
+                "(prefill), or tilelang in both phases for KPool, "
+                f"but got {sorted(unsupported)}."
             )
     return uses_flashinfer_sparse_mla
 

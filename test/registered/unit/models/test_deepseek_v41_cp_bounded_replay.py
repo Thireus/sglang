@@ -91,7 +91,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
 
                     # The layer loop also takes the previous pipeline stage's
                     # pre-mix, by keyword (None here: no stage plan).
-                    def layers(*args, prev_pre=None):
+                    def layers(*args, prev_pre=None, lora_scope=None):
                         packer = args[-1]
                         if packer is not None:
                             packer.slot(markers).copy_(markers + 5000)

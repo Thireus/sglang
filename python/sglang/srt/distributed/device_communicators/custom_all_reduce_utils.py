@@ -24,7 +24,10 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibra
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs as sglang_envs
 from sglang.srt.utils import is_cuda, is_hip, is_musa
-from sglang.srt.utils.cuda_vmm_utils import _gpu_fabric_clique
+from sglang.srt.utils.cuda_vmm_utils import (
+    _gpu_fabric_clique,
+    resolve_physical_device_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -443,37 +446,13 @@ def can_p2p(rank: int, world_size: int) -> bool:
     return True
 
 
-@with_nvml_context
-def _physical_device_ids(entries: Sequence[str]) -> List[int]:
-    """Physical device indices for the entries of CUDA_VISIBLE_DEVICES.
-
-    The variable may carry indices or GPU UUIDs (``GPU-xxxx``, ``MIG-xxxx``),
-    and the NVLink and P2P checks below want indices. A UUID is resolved
-    through NVML.
-    """
-    ids = []
-    for entry in entries:
-        entry = entry.strip()
-        if entry.lstrip("-").isdigit() or not _is_cuda:
-            ids.append(int(entry))
-        else:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(entry)
-            ids.append(int(pynvml.nvmlDeviceGetIndex(handle)))
-    return ids
-
-
 def gather_physical_device_ids(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> List[int]:
     """Every rank's physical GPU index (before CUDA_VISIBLE_DEVICES), gathered
     over a CPU group."""
     world_size = dist.get_world_size(group=group)
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-    if cuda_visible_devices:
-        device_ids = _physical_device_ids(cuda_visible_devices.split(","))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    physical_device_id = device_ids[device.index]
+    physical_device_id = resolve_physical_device_index(device)
     tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
     gather_list = [
         torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
