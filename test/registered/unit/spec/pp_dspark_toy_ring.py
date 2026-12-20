@@ -516,7 +516,9 @@ class ToyStage(SchedulerPPMixin):
             self._maybe_finish(req)
         return []
 
-    def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
+    def _pp_send_pyobj_to_next_stage(
+        self, data, async_send=False, tag=0, requests=False
+    ):
         return []
 
     def _send_tensor_dict(self, tensor_dict, all_gather_group=None, async_send=True):
@@ -925,6 +927,12 @@ class ToyRing:
             mock.patch.object(scheduler_pp_mixin, "get_parallel", fake_parallel),
             mock.patch.object(scheduler_pp_mixin, "get_spec", lambda: fake_spec),
             mock.patch.object(scheduler_pp_mixin, "get_exec", lambda: fake_exec),
+            # No PD disaggregation (the PP prefill async D2H reads its mode).
+            mock.patch.object(
+                scheduler_pp_mixin,
+                "get_disagg",
+                lambda: SimpleNamespace(disaggregation_mode="null"),
+            ),
             mock.patch.object(scheduler_pp_dspark, "get_spec", lambda: fake_spec),
             mock.patch.object(
                 scheduler_pp_mixin, "set_time_batch", lambda *a, **k: None

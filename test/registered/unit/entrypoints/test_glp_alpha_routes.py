@@ -42,7 +42,8 @@ class _StandInModel:
 
     def _convert_to_internal_request(self, request, raw_request=None):
         self.served.append(request)
-        return SimpleNamespace(), request
+        # The Messages door now reads the adapted request's rid.
+        return SimpleNamespace(rid=None), request
 
     async def _handle_non_streaming_request(self, adapted, request, raw_request):
         return {"served": True}

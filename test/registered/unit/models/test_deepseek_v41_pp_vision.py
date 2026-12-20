@@ -68,6 +68,8 @@ class _Batch:
         self.extend_prefix_lens_cpu = prefix_lens
         self.extend_seq_lens_cpu = seq_lens
         self.mm_input_embeds = None
+        # The embedding cache keys a request's items by its rid (None: by item).
+        self.rids = None
 
     def contains_image_inputs(self):
         return any(m is not None and m.contains_image_inputs() for m in self.mm_inputs)

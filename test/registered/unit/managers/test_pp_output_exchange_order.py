@@ -169,7 +169,11 @@ def _last_stage_for_split(pp_size, ops, queue):
         )
 
     scheduler.mbs = [decode_batch() for _ in range(pp_size)]
-    scheduler.mb_metadata = [None] * pp_size
+    # Each launched micro-batch has its metadata; upstream reads its
+    # pd_local_result before the exchange.
+    scheduler.mb_metadata = [
+        pp_mod.PPBatchMetadata(can_run_cuda_graph=False) for _ in range(pp_size)
+    ]
     scheduler.last_rank_comm_queue = queue
     scheduler.send_output_work = []
     scheduler.pp_outputs = None
