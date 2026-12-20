@@ -1,5 +1,6 @@
 """GGUF expert kernels drop inactive routes during padded graph replay."""
 
+import os
 import unittest
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -112,8 +113,11 @@ class TestGgufInactiveRoutes(CustomTestCase):
     def _q8_1_matmul(inputs, weight, packed_weight, quant_type, input_sum=True):
         # GGUF GEMMs quantize each 32 input values to Q8_1, including an FP16
         # scale and input sum. CUDA roundf rounds halfway values away from zero.
-        # input_sum=False: the int8 tensor-core MoE kernel, which applies Q4_0's
-        # zero point to the 8-bit values it multiplies.
+        # input_sum=False: the block sum is the scale times the sum of the codes
+        # (this tree's quantize_q8_1, up to the half it is stored in) or the int8
+        # tensor-core MoE kernel applies Q4_0's zero point to the 8-bit values it
+        # multiplies; input_sum=True: a prebuilt library from before this tree's
+        # quantize_q8_1.cuh, which stores the sum of the inputs before rounding.
         blocks = inputs.float().unflatten(-1, (-1, 32))
         amax = blocks.abs().amax(dim=-1, keepdim=True)
         # A scalar divisor lets PyTorch multiply by its rounded reciprocal,
@@ -262,13 +266,19 @@ class TestGgufInactiveRoutes(CustomTestCase):
             self.assertTrue((ids[live:] == -1).all().item())
             self.assertEqual(torch.count_nonzero(output[live:]).item(), 0)
             if live:
+                # up to 64 tokens the vector kernel of this tree runs, above them the
+                # tensor-core kernel (mma) or the prebuilt library's MMQ kernel
+                # (legacy), whose block sum is this tree's only when the library is
+                # built from it (SGLANG_TEST_GGUF_AOT_Q8=1)
                 expected = self._reference(
                     base_hidden[:live],
                     base_logits[:live],
                     dense,
                     packed,
                     quant_type,
-                    input_sum=mode == "legacy" or tokens <= 64,
+                    input_sum=tokens > 64
+                    and mode == "legacy"
+                    and not os.environ.get("SGLANG_TEST_GGUF_AOT_Q8"),
                 )
                 self.assertGreater(expected.abs().max().item(), 1e-3)
                 torch.testing.assert_close(
@@ -513,6 +523,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 dense[0][expert],
                 packed[0][expert],
                 GGMLQuantizationType.Q4_0,
+                input_sum=False,
             )
             gate, up = projected.float().chunk(2)
             activated = (torch.nn.functional.silu(gate) * up).half()
@@ -523,6 +534,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                         dense[1][expert],
                         packed[1][expert],
                         GGMLQuantizationType.Q4_0,
+                        input_sum=False,
                     ).float()
                     * scale
                 )
@@ -566,9 +578,18 @@ class TestGgufInactiveRoutes(CustomTestCase):
             self.assertEqual(routes.data_ptr(), ids.data_ptr())
             return actual_vector(inputs, weights, routes, *args)
 
+        # Q4_0 adds a product of the Q8_1 block sum, which the prebuilt library writes
+        # with its own copy of quantize_q8_1.cuh: it gives this tree's bits only when it
+        # is built from this tree (SGLANG_TEST_GGUF_AOT_Q8=1). Without that the clamped
+        # reference of Q4_0 runs this tree's kernel; Q8_0 reads no sum.
+        own_library = bool(os.environ.get("SGLANG_TEST_GGUF_AOT_Q8"))
         for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
             packed, _ = self._weights(quant_type)
-            with patch.object(gguf_runtime, "ggml_moe_a8_vec", legacy_vector):
+            reads_sum = quant_type == GGMLQuantizationType.Q4_0
+            reference = (
+                actual_vector if reads_sum and not own_library else legacy_vector
+            )
+            with patch.object(gguf_runtime, "ggml_moe_a8_vec", reference):
                 expected = fused_moe_gguf(
                     hidden.nan_to_num(),
                     *packed,

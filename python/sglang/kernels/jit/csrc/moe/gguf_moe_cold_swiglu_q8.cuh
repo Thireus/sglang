@@ -8,11 +8,12 @@
 //                  same flags: bit-equal per row);
 //   quantized[row] ggml's Q8_1 blocks of that row, as quantize_q8_1 writes them from the STORED
 //                  values (rounded to the dtype): per 32 values d = amax / 127, q = round(v / d),
-//                  and the block's sum in ggml's order (value i with i ^ 16, then ^ 8, ^ 4, ^ 2, ^ 1).
+//                  and the block's sum as d times the sum of its 32 int8 values (an integer sum:
+//                  exact in any order).
 //
 // This module is built with silu_and_mul_clamp's fast-math flags (the SwiGLU must round alike),
 // quantize_q8_1 is built without them. The quantisation therefore asks for its two divisions and
-// its additions by intrinsic (__fdiv_rn, __fadd_rn: IEEE whatever the flags say). What the flags
+// its product by intrinsic (__fdiv_rn, __fmul_rn: IEEE whatever the flags say). What the flags
 // still change is the treatment of subnormal numbers, and those never reach the result: a block
 // whose d is subnormal stores d = 0 as a half in both builds, and the projection multiplies the
 // block's integer sums by that d.
@@ -98,38 +99,27 @@ __launch_bounds__(1024, 2) void gguf_moe_cold_swiglu_q8_kernel(const ColdSwigluQ
       }
 
       float amax = 0.0f;
-      float s[kVecSize];
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize; ++i) {
         amax = fmaxf(amax, fabsf(v[i]));
-        s[i] = v[i];
       }
-      // quantize_q8_1 reduces a block over 32 lanes with xor masks 16, 8, 4, 2, 1; value j of the
-      // block is value j % 8 of thread j / 8 here, so masks 16 and 8 are the threads 2 and 1 away
-      // and masks 4, 2, 1 pair values inside a thread.
+      // a block is the 8 values of four neighbouring threads: the threads 2 and 1 away
       amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
       amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-#pragma unroll
-      for (uint32_t i = 0; i < kVecSize; ++i) {
-        s[i] = __fadd_rn(s[i], __shfl_xor_sync(0xFFFFFFFFu, s[i], 2));
-      }
-#pragma unroll
-      for (uint32_t i = 0; i < kVecSize; ++i) {
-        s[i] = __fadd_rn(s[i], __shfl_xor_sync(0xFFFFFFFFu, s[i], 1));
-      }
-      const float s4_0 = __fadd_rn(s[0], s[4]);
-      const float s4_1 = __fadd_rn(s[1], s[5]);
-      const float s4_2 = __fadd_rn(s[2], s[6]);
-      const float s4_3 = __fadd_rn(s[3], s[7]);
-      const float sum = __fadd_rn(__fadd_rn(s4_0, s4_2), __fadd_rn(s4_1, s4_3));
 
       const float d = __fdiv_rn(amax, 127.0f);
       uint32_t words[2] = {0u, 0u};
+      int32_t qsum = 0;
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize; ++i) {
         const int8_t q = amax == 0.0f ? 0 : roundf(__fdiv_rn(v[i], d));
         words[i / 4] |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * (i % 4));
+        qsum += q;
       }
+      qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+      qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+      // quantize_q8_1's block sum: d times the sum of the int8 values, one rounding
+      const float sum = __fmul_rn(d, static_cast<float>(qsum));
       if (live) {
         int32_t* block = q_row + static_cast<uint64_t>(vec_id / 4) * 9;
         block[1 + 2 * lane] = static_cast<int32_t>(words[0]);
