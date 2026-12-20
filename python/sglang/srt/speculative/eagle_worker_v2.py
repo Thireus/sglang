@@ -467,6 +467,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             maybe_share_target_lm_head()
             self._maybe_quantize_draft_lm_head()
 
+        # Both branches above move the target's embedding *tensor* onto the
+        # draft. When that table is quantized the tensor is only the packed
+        # rows; the draft also needs the module state that dequantizes them.
+        share_target_embedding(
+            self.target_worker.model_runner.model, self.draft_runner.model, embed
+        )
+
     def _maybe_quantize_draft_lm_head(self):
         """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
@@ -495,13 +502,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             head=self.draft_runner.model.lm_head,
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
-        )
-
-        # Both branches above move the target's embedding *tensor* onto the
-        # draft. When that table is quantized the tensor is only the packed
-        # rows; the draft also needs the module state that dequantizes them.
-        share_target_embedding(
-            self.target_worker.model_runner.model, self.draft_runner.model, embed
         )
 
     def _resolve_shared_embed_and_head(self):
