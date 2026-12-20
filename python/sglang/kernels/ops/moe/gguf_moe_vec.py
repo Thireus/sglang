@@ -184,6 +184,181 @@ def gguf_a8_vec_matmul_serves(
     )
 
 
+# Rows of input one pass over the weights of the dense kernel can take: the kernel
+# is built once a count up to this many (gemm/gguf_vec_rows.cuh).
+GGUF_VEC_ROWS_MAX = 16
+# A matrix of up to this many weights leaves the device partly idle with one warp a
+# weight row: it takes a thread a run of values at every batch size (measured on
+# Qwen3.8-27B, RTX PRO 6000 Blackwell, 21 types: the 48- to 2048-row projections of
+# 5120 columns gain 0.2 to 0.5 ms a decode step on every type).
+_VEC_ROWS_SMALL_WEIGHTS = 1 << 24
+# With one row of input a larger matrix gains from that shape when its packed rows
+# are long. The ik types: from half a byte a value up (the 4-bit types and above
+# gain 0.1 to 0.5 ms a step, the lighter ones lose up to 0.5; 16 types measured).
+# ggml's own types: Q4_0 and IQ4_XS gain, Q4_K is even, Q6_K and IQ4_NL lose; the
+# types not measured keep one warp.
+_VEC_ROWS_ONE_ROW_GGML_TYPES = frozenset({2, 23})
+
+
+def gguf_vec_rows_per_pass() -> int:
+    """Rows of input a dense matrix's vector kernel takes in one pass over the packed
+    weights: SGLANG_GGUF_VEC_ROWS_PER_PASS, 1..16; 0 runs the MoE vector kernel with
+    every row its own route, one pass a row."""
+    rows = envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.get()
+    if not 0 <= rows <= GGUF_VEC_ROWS_MAX:
+        raise ValueError(
+            f"SGLANG_GGUF_VEC_ROWS_PER_PASS must be 0..{GGUF_VEC_ROWS_MAX}, got {rows}"
+        )
+    return rows
+
+
+def gguf_vec_rows_shape(
+    tokens: int, rows: int, columns: int, row_bytes: int, type: int
+) -> Tuple[int, int]:
+    """(warps a weight row, weight rows a CTA) of a dense call of ``tokens`` rows of
+    input on a matrix of ``rows`` x ``columns`` weights in packed rows of
+    ``row_bytes`` bytes. SGLANG_GGUF_VEC_ROW_WARPS names the warps (1 = the MoE
+    vector kernel's sums at every batch size); at 0, the default, a small matrix at
+    every batch size, and one row of input on a matrix of long packed rows (an ik
+    type of at least half a byte a value, Q4_0, IQ4_XS), take as many warps as give
+    every thread one step (0: the launcher counts them, at most 8), one weight row a
+    CTA; every other call one warp a weight row, eight rows a CTA."""
+    warps = envs.SGLANG_GGUF_VEC_ROW_WARPS.get()
+    if not 0 <= warps <= 8:
+        raise ValueError(f"SGLANG_GGUF_VEC_ROW_WARPS must be 0..8, got {warps}")
+    if warps == 0:
+        if rows * columns <= _VEC_ROWS_SMALL_WEIGHTS:
+            return 0, 1
+        if tokens == 1 and (
+            2 * row_bytes >= columns
+            if int(type) in GGUF_MOE_VEC_IK_TYPES
+            else int(type) in _VEC_ROWS_ONE_ROW_GGML_TYPES
+        ):
+            return 0, 1
+        return 1, 8
+    return warps, 8 if warps == 1 else 1
+
+
+@cache_once
+def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
+    if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
+        raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
+    args = make_cpp_args(dtype, quant_type)
+    # the flags of the MoE vector kernel: with one warp a row the sums are the same
+    flags = ["--use_fast_math"] if current_arch().is_sm(9, 0) else []
+    flags.append(f"-DGGUF_VEC_ROWS_MAX={GGUF_VEC_ROWS_MAX}")
+    return load_jit(
+        "gguf_vec_rows",
+        *args,
+        cuda_files=["gemm/gguf_vec_rows.cuh"],
+        cuda_wrappers=[("run", f"gguf_vec_rows<{args}>")],
+        extra_cuda_cflags=flags,
+    )
+
+
+@debug_kernel_api
+def gguf_vec_rows_matmul(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    type: int,
+    rows_per_pass: int | None = None,
+    rows_per_block: int | None = None,
+    warps_per_row: int | None = None,
+) -> torch.Tensor:
+    """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of a
+    ggml or ik type of the vector kernels, with one pass over the packed weights
+    for every ``rows_per_pass`` rows of ``x`` (None: SGLANG_GGUF_VEC_ROWS_PER_PASS,
+    which must not be 0). [tokens, rows] in ``x``'s dtype; ``x`` and ``qweight``
+    are contiguous. ``warps_per_row`` and ``rows_per_block`` name the launch shape
+    (None: ``gguf_vec_rows_shape``). With one warp a weight row a row's result is
+    the one ``gguf_moe_a8_vec`` writes for it, whatever the rows a pass and a CTA;
+    more warps a row (0: as many as give every thread one step) add the same
+    products in another order, in passes of at most 8 rows. A CTA holds at most 8
+    warps."""
+    tokens, rows = x.shape[0], qweight.shape[0]
+    if rows_per_pass is None:
+        rows_per_pass = gguf_vec_rows_per_pass()
+    if warps_per_row is None:
+        warps_per_row, shape_block = gguf_vec_rows_shape(
+            tokens, rows, x.shape[1], qweight.shape[1], type
+        )
+    else:
+        shape_block = 8 if warps_per_row == 1 else 1
+    if rows_per_block is None:
+        rows_per_block = shape_block
+    output = torch.empty((tokens, rows), dtype=x.dtype, device=x.device)
+    padded = (x.shape[1] + 511) // 512 * 512
+    quantized_input = torch.empty(
+        (tokens, padded // 32 * 9), dtype=torch.int32, device=x.device
+    )
+    _jit_gguf_vec_rows_module(x.dtype, int(type)).run(
+        x,
+        qweight,
+        output,
+        quantized_input,
+        rows_per_pass,
+        warps_per_row,
+        rows_per_block,
+    )
+    return output
+
+
+# ggml's own types of the vector kernels: id -> (values a block, bytes a block, the
+# address a packed row starts on). A packed row is whole blocks, no header; a block
+# with a half2 (d, m) pair is read 4 bytes at a time there, the others 2.
+GGUF_VEC_GGML_TYPES: Dict[int, Tuple[int, int, int]] = {
+    2: (32, 18, 2),  # Q4_0
+    3: (32, 20, 4),  # Q4_1
+    6: (32, 22, 2),  # Q5_0
+    7: (32, 24, 4),  # Q5_1
+    8: (32, 34, 2),  # Q8_0
+    10: (256, 84, 4),  # Q2_K
+    11: (256, 110, 2),  # Q3_K
+    12: (256, 144, 4),  # Q4_K
+    13: (256, 176, 4),  # Q5_K
+    14: (256, 210, 2),  # Q6_K
+    16: (256, 66, 2),  # IQ2_XXS
+    17: (256, 74, 2),  # IQ2_XS
+    18: (256, 98, 2),  # IQ3_XXS
+    19: (256, 50, 2),  # IQ1_S
+    20: (32, 18, 2),  # IQ4_NL
+    21: (256, 110, 2),  # IQ3_S
+    22: (256, 82, 2),  # IQ2_S
+    23: (256, 136, 2),  # IQ4_XS
+    29: (256, 56, 2),  # IQ1_M
+}
+
+
+def gguf_vec_rows_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) -> bool:
+    """Whether ``gguf_vec_rows_matmul`` takes this call of a ggml type: the kernel on
+    (SGLANG_GGUF_VEC_ROWS_PER_PASS above 0), a 2-D contiguous input in a dtype the
+    kernel is built for and contiguous packed rows of whole blocks on the address the
+    type's blocks need. A caller keeps its other vector path when it does not. (The
+    ik types ask ``gguf_a8_vec_matmul_serves``.)"""
+    layout = GGUF_VEC_GGML_TYPES.get(int(type))
+    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+        return False
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    values, block, alignment = layout
+    row_bytes = qweight.shape[1]
+    return (
+        qweight.dtype == torch.uint8
+        and x.is_cuda
+        and qweight.device == x.device
+        and x.is_contiguous()
+        and qweight.is_contiguous()
+        and qweight.shape[0] > 0
+        and row_bytes % block == 0
+        and x.shape[1] == row_bytes // block * values
+        and row_bytes % alignment == 0
+        and qweight.data_ptr() % alignment == 0
+        and gguf_vec_rows_per_pass() > 0
+    )
+
+
 @debug_kernel_api
 def gguf_a8_vec_matmul(
     x: torch.Tensor,
@@ -192,15 +367,18 @@ def gguf_a8_vec_matmul(
     rows_per_block: int | None = None,
 ) -> torch.Tensor:
     """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of an
-    ik type, multiplied straight from the packed bytes: the vector kernel with the
-    matrix as the single expert of every input row. [tokens, rows] in ``x``'s
-    dtype; the activations are rounded to Q8_1 as in ``gguf_moe_a8_vec``. The
+    ik type, multiplied straight from the packed bytes: the dense vector kernel
+    (``gguf_vec_rows_matmul``), or with SGLANG_GGUF_VEC_ROWS_PER_PASS=0 the MoE vector
+    kernel with the matrix as the single expert of every input row. [tokens, rows] in
+    ``x``'s dtype; the activations are rounded to Q8_1 as in ``gguf_moe_a8_vec``. The
     caller checks ``gguf_a8_vec_matmul_serves`` first."""
     tokens, rows = x.shape[0], qweight.shape[0]
     if tokens == 0 or rows == 0:
         return x.new_empty((tokens, rows))
     if not x.is_contiguous():
         x = x.contiguous()
+    if gguf_vec_rows_per_pass() > 0:
+        return gguf_vec_rows_matmul(x, qweight, type)
     module = _jit_gguf_moe_vec_module(x.dtype, int(type), rows_per_block)
     weight = qweight.unsqueeze(0)
     padded = (x.shape[1] + 511) // 512 * 512
