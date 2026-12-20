@@ -631,7 +631,10 @@ class TestGgufMoeIkNative(CustomTestCase):
                 y = gguf_a8_vec_matmul(x, w, qtype)
                 ids = torch.zeros(tokens, 1, dtype=torch.int32, device="cuda")
                 moe = gguf_moe_a8_vec(x, w[None], ids, 1, qtype, 384, tokens)
-                self.assertTrue(torch.equal(y, moe))
+                # one warp a weight row: the MoE kernel's sums (test_gguf_vec_rows.py
+                # holds the other launch shapes to the same products)
+                with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1):
+                    self.assertTrue(torch.equal(gguf_a8_vec_matmul(x, w, qtype), moe))
                 self.assertLessEqual(
                     nmse(y, gguf_dequantize_matmul(x, w, qtype)), NMSE_BOUND
                 )
@@ -757,13 +760,26 @@ class TestGgufMoeIkNative(CustomTestCase):
             name = T.by_id(qtype).name
             self.assertIn(qtype, layer.native_vec_types())
             self.assertIn(qtype, layer.native_mmq_types())
-            # the type's own row limit while the variable is not set: 2 rows before the
-            # batched MMQ kernel (1 for the types of the table); where
-            # dequantise-and-multiply follows, the earlier ones (IQ5_K, IQ6_K and IQ5_KS
-            # stop at 8 rows); set, the variable is the limit of every type
+            # the type's own row limit while the variable is not set: 2 to 6 rows
+            # before the batched MMQ kernel (the table), further on a small matrix;
+            # where dequantise-and-multiply follows, the earlier ones (IQ5_K, IQ6_K and
+            # IQ5_KS stop at 8 rows); set, the variable is the limit of every type
             limit = layer.native_vec_max_rows(qtype)
-            self.assertEqual(limit, layer._NATIVE_VEC_DEFAULT_MAX_ROWS.get(qtype, 2))
-            self.assertIn(limit, (1, 2, 3))
+            self.assertEqual(
+                limit,
+                layer._NATIVE_VEC_DEFAULT_MAX_ROWS.get(
+                    qtype, layer._NATIVE_VEC_BEFORE_MMQ_MAX_ROWS
+                ),
+            )
+            self.assertIn(limit, range(2, 7))
+            self.assertEqual(layer.native_vec_max_rows(qtype, 17408, HIDDEN), limit)
+            # a small matrix: the larger of that and its size's rows (12 up to 96 x
+            # 5120, 8 up to 1024 x 5120); a larger one: the type's own
+            for n, small in ((96, 12), (97, 8), (1024, 8), (1025, limit)):
+                self.assertEqual(
+                    layer.native_vec_max_rows(qtype, n, HIDDEN), max(limit, small)
+                )
+            limit = layer.native_vec_max_rows(qtype, 256, HIDDEN)
             earlier = 8 if qtype in (140, 141, 152) else common
             with envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.override(12):
                 self.assertEqual(layer.native_vec_max_rows(qtype), 12)
@@ -790,7 +806,9 @@ class TestGgufMoeIkNative(CustomTestCase):
             for cap in (limit + 1, limit):
                 with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(cap):
                     self.assertEqual(layer.native_dense_mmq_max_rows(qtype), cap)
-                    self.assertEqual(layer.native_vec_max_rows(qtype), limit)
+                    self.assertEqual(
+                        layer.native_vec_max_rows(qtype, 256, HIDDEN), limit
+                    )
                     served = gguf_mmq_matmul if cap > limit else gguf_dequantize_matmul
                     self.assertTrue(
                         torch.equal(
@@ -805,7 +823,7 @@ class TestGgufMoeIkNative(CustomTestCase):
                 big = torch.randn(earlier + 1, HIDDEN, generator=gen, device="cuda")
                 big = big.bfloat16()
                 for rows, served in (
-                    (above, gguf_a8_vec_matmul),
+                    (above[:2].contiguous(), gguf_a8_vec_matmul),
                     (big[:earlier].contiguous(), gguf_a8_vec_matmul),
                     (big, gguf_dequantize_matmul),
                 ):
@@ -984,7 +1002,8 @@ class TestGgufMoeIkNative(CustomTestCase):
                 shards = [packed_rows(qtype, (n,), HIDDEN, gen) for n in sizes]
                 lin = merged(shards, [qtype] * len(sizes))
                 self.assertEqual(lin.gguf_merged_type, qtype)
-                limit = layer.native_vec_max_rows(qtype)
+                # the merged matrix and its shards are small ones: the same limit
+                limit = layer.native_vec_max_rows(qtype, sum(sizes), HIDDEN)
                 for tokens in sorted({1, 4, 6, 17, limit, limit + 1, 100, 300}):
                     x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda")
                     x = x.bfloat16()
@@ -1190,12 +1209,14 @@ class TestGgufMoeIkNative(CustomTestCase):
                     f"{qtype} dense",
                 )
             # A row count first met inside a capture: the routes made there are filled
-            # at replay only, so an eager call before any replay must not reuse them.
+            # at replay only, so an eager call before any replay must not reuse them
+            # (the MoE vector kernel with a route a row: the setting at 0).
             x11 = torch.randn(11, HIDDEN, generator=gen, device="cuda").bfloat16()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out11 = gguf_a8_vec_matmul(x11, dense, qtype)
-            eager = gguf_a8_vec_matmul(x11, dense, qtype)
+            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out11 = gguf_a8_vec_matmul(x11, dense, qtype)
+                eager = gguf_a8_vec_matmul(x11, dense, qtype)
             ids = torch.zeros(11, 1, dtype=torch.int32, device="cuda")
             self.assertTrue(
                 torch.equal(
@@ -1332,7 +1353,8 @@ class TestGgufMoeIkNative(CustomTestCase):
             w = packed_rows(qtype, (256,), HIDDEN, gen)
             x = torch.randn(common + 1, HIDDEN, generator=gen, device="cuda")
             x = x.bfloat16()
-            limit = layer.native_vec_max_rows(qtype)
+            # a small matrix: its own limit before the batched kernel
+            limit = layer.native_vec_max_rows(qtype, 256, HIDDEN)
             earlier = layer._NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(qtype, common)
             self.assertEqual(layer.native_dense_route(x[: limit + 1], w, qtype), "mmq")
             with mock.patch.object(layer, "gguf_mmq_matmul_serves", return_value=False):

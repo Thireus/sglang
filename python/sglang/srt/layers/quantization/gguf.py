@@ -85,6 +85,8 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
+        gguf_vec_rows_matmul,
+        gguf_vec_rows_serves,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
     from sglang.kernels.ops.quantization.gguf_dequantize import (
@@ -264,14 +266,44 @@ def native_mmq_types() -> frozenset:
 
 
 # A dense layer's row limit of the vector kernel while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
-# is not set. The vector kernel reads the packed matrix once a row of input, the
-# batched MMQ kernel unpacks it once a tile of rows: over the four dense matrices of
-# a Qwen3.8-27B layer the batched kernel is the faster from 3 rows of input on, from
-# 2 rows on IQ5_K, IQ6_K, IQ5_KS, IQ4_KT, Q6_0 and Q8_KV and from 4 on IQ2_K (RTX
-# PRO 6000 Blackwell; IQ4_KS, a layer: 4 rows 0.20 against 0.17 ms, 16 rows 0.71
-# against 0.17 ms).
+# is not set. The dense vector kernel takes the rows of a batch in one pass over the
+# packed matrix and costs more with every row; the batched MMQ kernel unpacks the
+# matrix once a tile of rows and costs about the same from 1 to 12 rows.
+# Over the quantised matmuls of a Qwen3.8-27B decode step (merged layers, RTX 5090,
+# 17 types) a type keeps the vector kernel up to the row count where the step is the
+# shortest with every large matrix (gate and up, QKV, output, down, LM head) on one
+# kernel: IQ4_KS, all on the vector kernel against the large ones batched, 5 rows
+# 10.7 against 11.0 ms a step, 6 rows 12.5 against 11.1 ms.
+# A type not measured takes the common value.
 _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS = 2
-_NATIVE_VEC_DEFAULT_MAX_ROWS = {133: 1, 137: 3, 140: 1, 141: 1, 151: 1, 152: 1, 155: 1}
+_NATIVE_VEC_DEFAULT_MAX_ROWS = {
+    133: 6,
+    137: 3,
+    138: 3,
+    139: 5,
+    140: 3,
+    141: 3,
+    144: 5,
+    145: 2,
+    146: 4,
+    151: 6,
+    152: 4,
+    153: 4,
+    154: 4,
+    155: 4,
+    156: 3,
+    157: 3,
+    158: 4,
+}
+# A small matrix keeps the vector kernel further on every type, up to the rows of the
+# first size here that holds it: the batched kernel's call costs 7 to 9 us on a 96 x
+# 5120 matrix and 8 to 11 us on a 1024 x 5120 one. One matrix at a time (17 types, RTX
+# 5090), the calls of all types take the least time with the vector kernel up to 12
+# rows on 96 x 5120 (the batched kernel is the faster from 9 or 10 rows only on IQ2_K,
+# IQ3_K, IQ2_KS and IQ3_KS) and up to 8 on 1024 x 5120 (from 7 or 8 on the same four;
+# the vector kernel's ninth row starts a second pass). From 2048 x 5120 on the batched
+# kernel passes it near the type's own limit (from 3 rows on IQ2_KS).
+_NATIVE_VEC_SMALL_MAX_ROWS = ((96 * 5120, 12), (1024 * 5120, 8))
 # The same limit where dequantise-and-multiply follows the vector kernel (a type off
 # the batched kernel): the types whose packed rows are long enough that one
 # dequantise and a dense matmul win before the common limit, IQ5_K and IQ6_K (176 and
@@ -280,11 +312,15 @@ _NATIVE_VEC_DEFAULT_MAX_ROWS = {133: 1, 137: 3, 140: 1, 141: 1, 151: 1, 152: 1, 
 _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
 
 
-def native_vec_max_rows(qweight_type: int) -> int:
+def native_vec_max_rows(
+    qweight_type: int, rows: Optional[int] = None, columns: Optional[int] = None
+) -> int:
     """Rows of input up to which a dense layer of this ik type runs the vector
     kernel: SGLANG_GGUF_NATIVE_VEC_MAX_ROWS when it is set (one limit for every
     type), else the type's own default, which depends on what takes the rows above:
-    the batched MMQ kernel or dequantise-and-multiply."""
+    the batched MMQ kernel or dequantise-and-multiply. ``rows`` and ``columns`` are
+    the matrix's, when the caller has it: before the batched kernel a small matrix
+    keeps the vector kernel further."""
     limit = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
     if limit.is_set():
         return limit.get()
@@ -292,9 +328,14 @@ def native_vec_max_rows(qweight_type: int) -> int:
         qweight_type in native_dense_mmq_types()
         and native_dense_mmq_max_rows(qweight_type) > 0
     ):
-        return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(
+        before_mmq = _NATIVE_VEC_DEFAULT_MAX_ROWS.get(
             int(qweight_type), _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS
         )
+        if rows is not None and columns is not None:
+            for weights, small in _NATIVE_VEC_SMALL_MAX_ROWS:
+                if rows * columns <= weights:
+                    return max(before_mmq, small)
+        return before_mmq
     return _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(int(qweight_type), limit.get())
 
 
@@ -368,14 +409,15 @@ def native_dense_route(
     batched kernel off) it keeps the earlier kernels."""
     rows = x.shape[0]
     if qweight_type in native_vec_types():
-        limit = native_vec_max_rows(qweight_type)
+        limit = native_vec_max_rows(qweight_type, qweight.shape[0], x.shape[1])
         if (
-            rows > limit
+            rows > native_vec_max_rows(qweight_type)
             and not envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.is_set()
             and not gguf_mmq_matmul_serves(x, qweight, qweight_type)
         ):
             # a matrix the batched kernel refuses: dequantise-and-multiply follows
-            # the vector kernel, which keeps its limit before that path
+            # the vector kernel, which keeps its limit before that path (a small
+            # matrix too: its larger limit holds only before the batched kernel)
             limit = _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(
                 int(qweight_type), envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
             )
@@ -625,7 +667,11 @@ def fused_mul_mat_gguf(
         y = gguf_dequantize_matmul(x, qweight, qweight_type)
     # enable MMVQ in contiguous batching with batch_size=1
     elif x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
-        y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+        if _is_cuda and gguf_vec_rows_serves(x, qweight, qweight_type):
+            # the dense vector kernel: one pass over the packed weights for the rows
+            y = gguf_vec_rows_matmul(x, qweight, qweight_type)
+        else:
+            y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants)
     elif qweight_type in MMQ_QUANT_TYPES:
         y = ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
