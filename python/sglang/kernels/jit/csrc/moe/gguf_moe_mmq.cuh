@@ -9,6 +9,7 @@
 
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/quantization/gguf_mma/mmq_classic.cuh>  // the classic types (lane KC)
 #include <sgl_kernel/quantization/gguf_mma/mmq_id.cuh>
 
 #include <cstdint>
@@ -73,7 +74,8 @@ void gguf_moe_mmq(
   if (tokens == 0 || blocks.unwrap() == 0) return;
 
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
-  gguf_mma::quantize_mmq_q8_1_d4_cuda<scalar_t>(
+  // by the type: the D4 layout, or the one with the block sums (mmq_classic.cuh, lane KC)
+  gguf_mma::quantize_mmq_q8_1_cuda<scalar_t, kQuantType>(
       static_cast<const scalar_t*>(input.data_ptr()),
       quantized_input.data_ptr(),
       static_cast<int>(k),

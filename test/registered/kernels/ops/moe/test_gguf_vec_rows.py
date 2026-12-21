@@ -21,6 +21,7 @@ the MoE vector kernel itself to the exact products.
 
 import os
 import unittest
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -253,8 +254,9 @@ class TestGgufVecRows(CustomTestCase):
         self.assertEqual(tuple(gguf_vec_rows_matmul(x[:0], w, 144).shape), (0, 384))
 
     def test_ggml_types_in_the_layer(self):
-        """A dense layer of a ggml type at a vector-size batch runs the dense vector
-        kernel: with one warp a weight row the AOT vector kernel's bits."""
+        """A dense layer of a ggml type at a vector-size batch below its first batched
+        row (or at SGLANG_GGUF_CLASSIC_MMQ=legacy) runs the dense vector kernel: with
+        one warp a weight row the AOT vector kernel's bits."""
         gen = torch.Generator(device="cuda").manual_seed(166)
         for qtype in CLASSIC:
             k, n = 2560, 200
@@ -262,16 +264,27 @@ class TestGgufVecRows(CustomTestCase):
             for tokens in (1, 2):
                 x = torch.randn(tokens, k, generator=gen, device="cuda").bfloat16()
                 self.assertTrue(gguf_vec_rows_serves(x, w, qtype))
-                y = gguf_layer.fused_mul_mat_gguf(x, w, qtype)
-                self.assertTrue(torch.equal(y, gguf_vec_rows_matmul(x, w, qtype)))
-                if qtype in AOT_OLDER_TYPES:
-                    continue
-                aot = gguf_layer.ggml_mul_mat_vec_a8(w, x, qtype, n)
-                with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1):
-                    self.assertTrue(
-                        torch.equal(gguf_layer.fused_mul_mat_gguf(x, w, qtype), aot),
-                        f"type={qtype} T={tokens}",
-                    )
+                # from a type's first batched row (2, 3 for the standard types) the
+                # layer runs the batched MMQ kernel; the vector branch is then the
+                # one of SGLANG_GGUF_CLASSIC_MMQ=legacy
+                batched = gguf_layer.native_dense_route(x, w, qtype) == "mmq"
+                with (
+                    envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy")
+                    if batched
+                    else nullcontext()
+                ):
+                    y = gguf_layer.fused_mul_mat_gguf(x, w, qtype)
+                    self.assertTrue(torch.equal(y, gguf_vec_rows_matmul(x, w, qtype)))
+                    if qtype in AOT_OLDER_TYPES:
+                        continue
+                    aot = gguf_layer.ggml_mul_mat_vec_a8(w, x, qtype, n)
+                    with envs.SGLANG_GGUF_VEC_ROW_WARPS.override(1):
+                        self.assertTrue(
+                            torch.equal(
+                                gguf_layer.fused_mul_mat_gguf(x, w, qtype), aot
+                            ),
+                            f"type={qtype} T={tokens}",
+                        )
                 self.assertLessEqual(nmse(y, aot), 1e-6, f"type={qtype} T={tokens}")
         # the calls that keep the AOT kernel
         w = self._classic_rows(12, 8, 512, 1)
@@ -320,7 +333,12 @@ class TestGgufVecRows(CustomTestCase):
             w = self._classic_rows(qtype, n, k, 5000 + qtype)
             x = torch.randn(2, k, generator=gen, device="cuda").bfloat16()
             aot = gguf_layer.ggml_mul_mat_vec_a8(w, x, qtype, n)
-            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+            # two rows: the batched MMQ kernel's from a type's first batched row, so
+            # the vector branch is the one of SGLANG_GGUF_CLASSIC_MMQ=legacy
+            with (
+                envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0),
+                envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"),
+            ):
                 self.assertFalse(gguf_vec_rows_serves(x, w, qtype))
                 y = gguf_layer.fused_mul_mat_gguf(x, w, qtype)
             self.assertTrue(torch.equal(y, aot), f"type={qtype}")
