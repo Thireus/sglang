@@ -50,11 +50,30 @@ _KERNELS_LOGGED = False
 
 
 def _mmq_types():
+    """The cold types the MoE MMQ kernel serves now: its table of the ik types and
+    IQ2_S, and ggml's classic types where the GGUF model path runs them on it
+    (_classic_cold_mmq_types)."""
     try:
         from sglang.kernels.ops.moe.gguf_moe_mmq import GGUF_MOE_MMQ_TYPES
     except ImportError:
         return frozenset()
-    return frozenset(GGUF_MOE_MMQ_TYPES)
+    return frozenset(GGUF_MOE_MMQ_TYPES) | _classic_cold_mmq_types()
+
+
+def _classic_cold_mmq_types() -> frozenset:
+    """ggml's classic types on the MoE MMQ kernel (GGUF_MOE_MMQ_CLASSIC_TYPES, the int8
+    tensor-core path): none on a GPU older than sm_80, under
+    SGLANG_GGUF_CLASSIC_MMQ=legacy or SGLANG_GGUF_NATIVE_TYPES=none (the GGUF model
+    path's classic_mmq_types), or in the cold tier's legacy mode (the earlier
+    kernels). Such a cold type then runs the vector kernel at every batch size."""
+    if envs.SGLANG_HOTCOLD_COLD_KERNEL.get() == "legacy":
+        return frozenset()
+    try:
+        from sglang.kernels.ops.moe.gguf_moe_mmq import GGUF_MOE_MMQ_CLASSIC_TYPES
+        from sglang.srt.layers.quantization.gguf import classic_mmq_types
+    except ImportError:
+        return frozenset()
+    return frozenset(classic_mmq_types()) & frozenset(GGUF_MOE_MMQ_CLASSIC_TYPES)
 
 
 _COLD_KERNEL_MODES = ("auto", "vec", "vecm", "mmq", "legacy")
