@@ -1,5 +1,6 @@
 """GGUF route weighting preserves per-slot rounding and skips inactive data."""
 
+import os
 import unittest
 
 import sgl_kernel  # noqa: F401
@@ -15,6 +16,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=90, stage="nightly", runner_config="1-gpu-large")
 # backend-specific: MUSA uses the native weighting operator in its serving path.
 register_musa_ci(est_time=6, suite="nightly-test-1-gpu-musa", nightly=True)
+
+# IQ3_S takes its grid from ggml-common.h, which the prebuilt library holds a copy
+# of: the JIT kernel matches it bit for bit only when the library is built from
+# this tree (SGLANG_TEST_GGUF_AOT_IQ3_S=1).
+GRID_FROM_THIS_TREE = (21,)
 
 
 class TestGgufMoeWeights(CustomTestCase):
@@ -64,6 +70,10 @@ class TestGgufMoeWeights(CustomTestCase):
             )
             for dtype in dtypes:
                 with self.subTest(quant_type=quant_type, dtype=dtype):
+                    if quant_type in GRID_FROM_THIS_TREE and not os.environ.get(
+                        "SGLANG_TEST_GGUF_AOT_IQ3_S"
+                    ):
+                        self.skipTest("the prebuilt library is not from this tree")
                     inputs = (
                         torch.randn(
                             3, 256, generator=generator, device="cuda", dtype=dtype
