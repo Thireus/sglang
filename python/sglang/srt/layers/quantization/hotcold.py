@@ -1239,6 +1239,136 @@ def select_cold_group_paths(
     return tuple(plans)
 
 
+# The paths on which one launch makes a projection of every cold group of a layer (one
+# module a list of the groups' types: gguf_moe_vec_fused.py for the vector kernels,
+# gguf_moe_mmq_staged.py for the staged MMQ).
+_FUSED_PATHS = frozenset({"vec", "vecm", "staged"})
+
+
+def select_group_fused(plans: tuple, types) -> Optional[str]:
+    """The path on which ONE launch makes a projection of every cold group of a layer
+    ('vec', 'vecm' or 'staged'; SGLANG_HOTCOLD_GROUP_FUSED), or None: one launch a
+    group. One launch when every group takes that same path and block and the fused
+    kernels are built for the types of this projection (``types``: one a group). Same
+    bits either way; one answer per (plans, types), so a captured graph and its
+    replay agree."""
+    if len(plans) < 2 or not envs.SGLANG_HOTCOLD_GROUP_FUSED.get():
+        return None
+    path, block = plans[0]
+    if path not in _FUSED_PATHS or any(plan != plans[0] for plan in plans):
+        return None
+    if _cold_kernel_mode() == "legacy":
+        return None
+    if path == "staged":
+        from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
+            gguf_moe_mmq_staged_fused_serves,
+        )
+
+        return path if gguf_moe_mmq_staged_fused_serves(types, block) else None
+    from sglang.kernels.ops.moe.gguf_moe_vec_fused import gguf_moe_vec_fused_serves
+
+    return path if gguf_moe_vec_fused_serves(types) else None
+
+
+def _mmq_staged_fused_project(
+    x,
+    weights,
+    types,
+    first,
+    sorted_ids,
+    expert_ids,
+    post_padded,
+    rows,
+    top_k,
+    tokens,
+    wide,
+    **compact,
+):
+    """The staged MMQ projection of every cold group in one launch; ``compact``:
+    sorted_rows with out_rows (the compact gate/up rows) or row_count (the down
+    projection of a compact call), as _mmq_staged_project and
+    _mmq_staged_project_counted pass them."""
+    from sglang.kernels.ops.moe.gguf_moe_mmq_staged import gguf_moe_mmq_staged_fused
+
+    return gguf_moe_mmq_staged_fused(
+        x,
+        weights,
+        types,
+        sorted_ids,
+        expert_ids,
+        post_padded,
+        rows,
+        top_k,
+        tokens,
+        wide,
+        zero_init=False,
+        first_expert=first,
+        **compact,
+    )
+
+
+def _fused_project(
+    path,
+    inp,
+    groups,
+    weights,
+    types,
+    block,
+    ids,
+    aligns,
+    rows,
+    top_k,
+    tokens,
+    lanes,
+    quantized,
+):
+    """One projection of every cold group in one launch (select_group_fused): the
+    rows of all cold routes, [tokens * top_k, rows] (not zero-filled, as the groups'
+    own launches leave it). The groups' slots are consecutive ranges (ColdGGUFExperts
+    checks it), which is what the kernels take."""
+    first = groups[0].lo
+    if path == "staged":
+        return _mmq_staged_fused_project(
+            inp, weights, types, first, *aligns[block], rows, top_k, tokens, block
+        )
+    from sglang.kernels.ops.moe.gguf_moe_vec_fused import (
+        gguf_moe_vec_fused,
+        gguf_moe_vec_multi_fused,
+    )
+
+    if path == "vec":
+        return gguf_moe_vec_fused(
+            inp,
+            weights,
+            types,
+            ids,
+            top_k,
+            rows,
+            tokens,
+            rows_per_block=_vec_rows_per_block(),
+            quantized_input=quantized,
+            first_expert=first,
+            out=inp.new_empty((tokens * top_k, rows)),
+        )
+    sorted_ids, expert_ids, post_padded = aligns[block]
+    return gguf_moe_vec_multi_fused(
+        inp,
+        weights,
+        types,
+        sorted_ids,
+        expert_ids,
+        post_padded,
+        rows,
+        top_k,
+        tokens,
+        block,
+        lanes=envs.SGLANG_HOTCOLD_VECM_LANES.get() if lanes is None else lanes,
+        zero_init=False,
+        quantized_input=quantized,
+        first_expert=first,
+    )
+
+
 def _project_groups(
     inp,
     groups,
@@ -1258,7 +1388,26 @@ def _project_groups(
     group makes the buffer when its path takes no range (its op allocates it, as in a
     one-type layer); else the buffer is new and every group writes into it. The vector
     kernels' Q8_1 rows of ``inp`` are made once for every vector-kernel group
-    (``quantized``: already made, the decode pack's), the 16-route MMQ's once a layout."""
+    (``quantized``: already made, the decode pack's), the 16-route MMQ's once a layout.
+    On the vector kernels and the staged MMQ one launch writes every group's rows
+    when the fused kernels serve the groups' types (select_group_fused)."""
+    fused = select_group_fused(plans, types)
+    if fused is not None:
+        return _fused_project(
+            fused,
+            inp,
+            groups,
+            weights,
+            types,
+            plans[0][1],
+            ids,
+            aligns,
+            rows,
+            top_k,
+            tokens,
+            lanes,
+            quantized,
+        )
     vec_groups = [i for i, (path, _) in enumerate(plans) if path in ("vec", "vecm")]
     if quantized is None and len(vec_groups) > 1:
         quantized = _vec_quantize(inp, types[vec_groups[0]])
@@ -1391,41 +1540,76 @@ def _cold_moe_one_call(
         # the compact rows (cold_moe): one row map for all groups, each group's staged
         # calls write the compact rows of its routes
         rows, sorted_rows, count = _compact_row_map(ids, sorted_ids, post_padded)
-        h = x.new_empty((routes, inter2))
-        for g, w13 in zip(groups, w13s):
-            _mmq_staged_project(
+        first = groups[0].lo
+        if select_group_fused(plans, t13) is not None:
+            # one launch for the groups (and one quantisation of x)
+            h = _mmq_staged_fused_project(
                 x,
-                w13,
+                w13s,
+                t13,
+                first,
                 sorted_ids,
                 expert_ids,
                 post_padded,
-                g.w13_type,
                 inter2,
                 top_k,
                 tokens,
                 block,
                 sorted_rows=sorted_rows,
                 out_rows=routes,
-                expert_range=(g.lo, g.hi),
-                out=h,
             )
+        else:
+            h = x.new_empty((routes, inter2))
+            for g, w13 in zip(groups, w13s):
+                _mmq_staged_project(
+                    x,
+                    w13,
+                    sorted_ids,
+                    expert_ids,
+                    post_padded,
+                    g.w13_type,
+                    inter2,
+                    top_k,
+                    tokens,
+                    block,
+                    sorted_rows=sorted_rows,
+                    out_rows=routes,
+                    expert_range=(g.lo, g.hi),
+                    out=h,
+                )
         a = _counted_swiglu(h, count, swiglu_limit)
-        y = x.new_empty((routes, rows2))
-        for g, w2 in zip(groups, w2s):
-            _mmq_staged_project_counted(
+        if select_group_fused(plans, t2) is not None:
+            y = _mmq_staged_fused_project(
                 a,
-                w2,
+                w2s,
+                t2,
+                first,
                 sorted_rows,
                 expert_ids,
                 post_padded,
-                g.w2_type,
                 rows2,
+                1,
                 routes,
                 block,
-                count,
-                expert_range=(g.lo, g.hi),
-                out=y,
+                row_count=count,
             )
+        else:
+            y = x.new_empty((routes, rows2))
+            for g, w2 in zip(groups, w2s):
+                _mmq_staged_project_counted(
+                    a,
+                    w2,
+                    sorted_rows,
+                    expert_ids,
+                    post_padded,
+                    g.w2_type,
+                    rows2,
+                    routes,
+                    block,
+                    count,
+                    expert_range=(g.lo, g.hi),
+                    out=y,
+                )
         out = _compact_weight_and_sum(y, topk_weights, rows)
         return out if fold_into is None else fold_into.add_(out)
     h = _project_groups(
@@ -1824,6 +2008,7 @@ class ColdGGUFExperts(nn.Module):
             envs.SGLANG_HOTCOLD_MMQ_WIDE_MIN_TOKENS.get(),
         }
         builds = set()
+        fused = set()
         decode = False
         for tokens in sorted(t for t in counts if t > 0):
             plans = select_cold_group_paths(tokens, self.groups)
@@ -1833,7 +2018,31 @@ class ColdGGUFExperts(nn.Module):
             for g, (path, block) in zip(self.groups, plans):
                 for t in sorted({g.w13_type, g.w2_type}):
                     builds.add((path, t, block))
+            # one launch for the groups: a module a list of types, per projection
+            for types in (
+                tuple(g.w13_type for g in self.groups),
+                tuple(g.w2_type for g in self.groups),
+            ):
+                if select_group_fused(plans, types) is not None:
+                    fused.add((plans[0][0], types, plans[0][1]))
         bf16 = torch.bfloat16
+        if fused:
+            from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
+                _jit_gguf_moe_mmq_staged_fused_module,
+            )
+            from sglang.kernels.ops.moe.gguf_moe_vec_fused import (
+                _jit_gguf_moe_vec_fused_module,
+            )
+
+            for path, types, block in sorted(fused):
+                if path == "vec":
+                    _jit_gguf_moe_vec_fused_module(
+                        bf16, types, 0, _vec_rows_per_block()
+                    )
+                elif path == "vecm":
+                    _jit_gguf_moe_vec_fused_module(bf16, types, block)
+                else:
+                    _jit_gguf_moe_mmq_staged_fused_module(bf16, types, block)
         for path, t, block in sorted(builds):
             if path == "vec":
                 from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
@@ -1886,8 +2095,14 @@ class ColdGGUFExperts(nn.Module):
             _GROUP_CALLS_LOGGED.add(key)
             logger.info(
                 "hot/cold cold groups %s: one call a layer (one alignment, activation "
-                "and sum; each group's projections on its own kernels), paths %s",
+                "and sum; each group's projections on its own kernels%s), paths %s",
                 "+".join(f"{a}/{b}" for a, b in key),
+                (
+                    "; one launch a projection for all groups on "
+                    + ", ".join(sorted({path for path, _, _ in fused}))
+                    if fused
+                    else ""
+                ),
                 "; ".join(
                     f"{t} tokens "
                     + (

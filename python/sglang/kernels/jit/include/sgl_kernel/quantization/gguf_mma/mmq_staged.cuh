@@ -479,48 +479,35 @@ static __device__ __forceinline__ void mmq_staged_block(
   }
 }
 
-// grid (num_blocks of kWide sorted rows, ceil(N / 128)), block (32, 16).
-// The arguments are those of gguf_moe_mmq_wide_kernel (sorted_rows may be null; the expert range of
-// one group of a layer); x and y must start on 16-byte boundaries (the host entry checks both).
+// The work of one CTA of gguf_moe_mmq_staged_iq2_s_kernel once its block of routes has an expert:
+// tile `it` of expert `expert` of the tensor at x (stride_expert_x bytes an expert), for the sorted
+// columns from col0. `shared`: the CTA's dynamic shared memory (mmq_staged_shared_words<kWide>()
+// words).
 template <typename scalar_t, int kWide, bool need_check>
-__global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kernel(
+static __device__ __forceinline__ void mmq_staged_iq2_s_cta(
     const char* __restrict__ x,
+    const int expert,
+    const int64_t stride_expert_x,
     const int* __restrict__ y,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ sorted_rows,
-    const int32_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ num_tokens_post_padded,
     scalar_t* __restrict__ dst,
+    int* __restrict__ shared,
     const int ncols_x,
     const int nrows_x,
     const int stride_row_x,
-    const int64_t stride_expert_x,
     const int nrows_y,
     const int top_k,
     const int numel,
-    const int expert_lo,
-    const int expert_hi) {
+    const int col0,
+    const int it) {
   constexpr int kMaxGroups = kWide / kWideGroup;
-  static_assert(kWide == 32 || kWide == 64, "kWide: 32 or 64");
-
-  extern __shared__ int data_mul_mat_q[];
-  int* ids_dst = data_mul_mat_q;
+  int* ids_dst = shared;
   int* ids_src = ids_dst + kWide;
   int* grid = ids_src + kWide;
   int* stage = grid + kStGridWords;
   int* tile_y = stage + 2 * kStStageWords;
   int* tile_x = tile_y + 2 * kWide * kTileYK;
-
-  const int jt = blockIdx.x;
-  const int it = blockIdx.y;
-  const int col0 = jt * kWide;
-  if (col0 >= num_tokens_post_padded[0]) {
-    return;
-  }
-  const int expert = expert_ids[jt];
-  if (expert < expert_lo || expert >= expert_hi) {
-    return;
-  }
 
   const int tid = threadIdx.y * kWarpSize + threadIdx.x;
   for (int j = tid; j < kWide; j += kStThreads) {
@@ -550,7 +537,7 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
     }
   }
 
-  const char* xt = x + (int64_t)(expert - expert_lo) * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
+  const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
   const int blocks_per_row = ncols_x / QK_K;
   scalar_t* out = dst + it * kMmqY;
@@ -589,6 +576,59 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
       break;  // no route in the block
   }
 #undef SGLANG_MMQ_STAGED_CASE
+}
+
+// grid (num_blocks of kWide sorted rows, ceil(N / 128)), block (32, 16).
+// The arguments are those of gguf_moe_mmq_wide_kernel (sorted_rows may be null; the expert range of
+// one group of a layer); x and y must start on 16-byte boundaries (the host entry checks both).
+template <typename scalar_t, int kWide, bool need_check>
+__global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kernel(
+    const char* __restrict__ x,
+    const int* __restrict__ y,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ sorted_rows,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    scalar_t* __restrict__ dst,
+    const int ncols_x,
+    const int nrows_x,
+    const int stride_row_x,
+    const int64_t stride_expert_x,
+    const int nrows_y,
+    const int top_k,
+    const int numel,
+    const int expert_lo,
+    const int expert_hi) {
+  static_assert(kWide == 32 || kWide == 64, "kWide: 32 or 64");
+
+  extern __shared__ int data_mul_mat_q[];
+  const int jt = blockIdx.x;
+  const int it = blockIdx.y;
+  const int col0 = jt * kWide;
+  if (col0 >= num_tokens_post_padded[0]) {
+    return;
+  }
+  const int expert = expert_ids[jt];
+  if (expert < expert_lo || expert >= expert_hi) {
+    return;
+  }
+  mmq_staged_iq2_s_cta<scalar_t, kWide, need_check>(
+      x,
+      expert - expert_lo,
+      stride_expert_x,
+      y,
+      sorted_ids,
+      sorted_rows,
+      dst,
+      data_mul_mat_q,
+      ncols_x,
+      nrows_x,
+      stride_row_x,
+      nrows_y,
+      top_k,
+      numel,
+      col0,
+      it);
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -972,57 +1012,39 @@ static __device__ __forceinline__ void mmq_stage_block(
   }
 }
 
-// grid (num_blocks of kWide sorted rows, ceil(N / 128)), block (32, 16).
-// The arguments are those of gguf_moe_mmq_wide_kernel (sorted_rows may be null; the expert range of
-// one group of a layer); x and y must start on 16-byte boundaries and an expert be a multiple of
-// 16 bytes (the host entry checks all three).
+// The work of one CTA of gguf_moe_mmq_staged_kernel once its block of routes has an expert: tile
+// `it` of expert `expert` of the tensor at x (stride_expert_x bytes an expert), for the sorted
+// columns from col0. `shared`: the CTA's dynamic shared memory
+// (mmq_staged_types_shared_words<kType, kWide>() words).
 template <typename scalar_t, int kType, int kWide, bool need_check>
-__global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_kernel(
+static __device__ __forceinline__ void mmq_stage_cta(
     const char* __restrict__ x,
+    const int expert,
+    const int64_t stride_expert_x,
     const int* __restrict__ y,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ sorted_rows,
-    const int32_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ num_tokens_post_padded,
     scalar_t* __restrict__ dst,
+    int* __restrict__ shared,
     const int ncols_x,
     const int nrows_x,
     const int stride_row_x,
-    const int64_t stride_expert_x,
     const int nrows_y,
     const int top_k,
     const int numel,
-    const int expert_lo,
-    const int expert_hi) {
+    const int col0,
+    const int it) {
   using Traits = MmqTraits<kType>;
   using Stage = MmqStage<kType>;
   constexpr int kMaxGroups = kWide / kWideGroup;
-  static_assert(kWide == 32 || kWide == 64, "kWide: 32 or 64");
-  static_assert(mmq_product<kType>() != MmqProduct::kOther, "no staged product for this type");
-  static_assert(
-      mmq_staged_types_shared_words<kType, kWide>() * 4 <= kStSharedMax,
-      "two staged tiles of this type do not fit one CTA with this many routes");
-
-  extern __shared__ int data_mul_mat_q[];
-  int* ids_dst = data_mul_mat_q;
+  int* ids_dst = shared;
   int* ids_src = ids_dst + kWide;
   uint16_t* hdr = (uint16_t*)(ids_src + kWide);
   char* stage = (char*)(ids_src + kWide + Stage::kHdrWords);
   int* tile_y = ids_src + kWide + Stage::kHdrWords + 2 * Stage::kStageWords;
   int* tile_x = tile_y + 2 * kWide * kTileYK;
 
-  const int jt = blockIdx.x;
-  const int it = blockIdx.y;
-  const int col0 = jt * kWide;
-  if (col0 >= num_tokens_post_padded[0]) {
-    return;
-  }
-  const int expert = expert_ids[jt];
-  if (expert < expert_lo || expert >= expert_hi) {
-    return;
-  }
-
-  const char* xt = x + (int64_t)(expert - expert_lo) * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
+  const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
 
   const int tid = threadIdx.y * kWarpSize + threadIdx.x;
@@ -1098,6 +1120,64 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_kernel(
       break;  // no route in the block
   }
 #undef SGLANG_MMQ_STAGE_CASE
+}
+
+// grid (num_blocks of kWide sorted rows, ceil(N / 128)), block (32, 16).
+// The arguments are those of gguf_moe_mmq_wide_kernel (sorted_rows may be null; the expert range of
+// one group of a layer); x and y must start on 16-byte boundaries and an expert be a multiple of
+// 16 bytes (the host entry checks all three).
+template <typename scalar_t, int kType, int kWide, bool need_check>
+__global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_kernel(
+    const char* __restrict__ x,
+    const int* __restrict__ y,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ sorted_rows,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    scalar_t* __restrict__ dst,
+    const int ncols_x,
+    const int nrows_x,
+    const int stride_row_x,
+    const int64_t stride_expert_x,
+    const int nrows_y,
+    const int top_k,
+    const int numel,
+    const int expert_lo,
+    const int expert_hi) {
+  static_assert(kWide == 32 || kWide == 64, "kWide: 32 or 64");
+  static_assert(mmq_product<kType>() != MmqProduct::kOther, "no staged product for this type");
+  static_assert(
+      mmq_staged_types_shared_words<kType, kWide>() * 4 <= kStSharedMax,
+      "two staged tiles of this type do not fit one CTA with this many routes");
+
+  extern __shared__ int data_mul_mat_q[];
+  const int jt = blockIdx.x;
+  const int it = blockIdx.y;
+  const int col0 = jt * kWide;
+  if (col0 >= num_tokens_post_padded[0]) {
+    return;
+  }
+  const int expert = expert_ids[jt];
+  if (expert < expert_lo || expert >= expert_hi) {
+    return;
+  }
+  mmq_stage_cta<scalar_t, kType, kWide, need_check>(
+      x,
+      expert - expert_lo,
+      stride_expert_x,
+      y,
+      sorted_ids,
+      sorted_rows,
+      dst,
+      data_mul_mat_q,
+      ncols_x,
+      nrows_x,
+      stride_row_x,
+      nrows_y,
+      top_k,
+      numel,
+      col0,
+      it);
 }
 
 // quantize_mmq_q8_1_d4 over the first row_count[0] rows only, the count read ON THE DEVICE (a compact

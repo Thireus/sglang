@@ -23,6 +23,13 @@ sizes in one call, a multi-route and a single-route group with the route split's
 alignment, graph replays at the decode batch sizes a server captures, IQ3_K and a group
 of two types, the multi-route kernel with an expert range and the fused SwiGLU-Q8's rows,
 and the multi-route template at a width off 256 values.
+
+TestColdCallOneLaunchGPU: one launch a projection for all the groups of a layer on
+the vector kernels' paths and on the staged MMQ (``select_group_fused``; IQ2_S +
+IQ3_KS, IQ3_KS + IQ2_KT + IQ1_KT and the four types together): the outputs and the rows
+of the routes are the one-type layers', the launch is taken where it is built and only
+there, and the poison, prefill plan and graph cases above run on it; the ops against
+the one-tensor ops, a block of routes with a hole among them.
 """
 
 import contextlib
@@ -35,11 +42,20 @@ import torch
 from sglang.kernels.ops.moe import gguf_moe_mmq as mmq_op
 from sglang.kernels.ops.moe.gguf_moe_cold_swiglu import gguf_moe_cold_swiglu_q8
 from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq
+from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
+    gguf_moe_mmq_staged,
+    gguf_moe_mmq_staged_fused,
+)
 from sglang.kernels.ops.moe.gguf_moe_vec import (
     gguf_moe_a8_vec,
     gguf_moe_a8_vec_quantize,
 )
+from sglang.kernels.ops.moe.gguf_moe_vec_fused import (
+    gguf_moe_vec_fused,
+    gguf_moe_vec_multi_fused,
+)
 from sglang.kernels.ops.moe.gguf_moe_vec_multi import gguf_moe_vec_multi
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import hotcold as moe_hc
 from sglang.srt.layers.quantization import hotcold as hc
 from sglang.srt.model_loader.hotcold_manifest import ColdGroupSlots
@@ -180,6 +196,11 @@ class TestColdCallGPU(CustomTestCase):
         return layer(x, w, ids, fold_into=fold_into)
 
     def _reference(self, layer, singles, x, ids, w):
+        merged = self._reference_rows(layer, singles, x, ids, w)
+        return hc._weight_and_sum(merged, w, ids, x.shape[0], TOP_K)
+
+    def _reference_rows(self, layer, singles, x, ids, w):
+        """Each route's row from the one-type layer of its group."""
         merged = None
         for g, single in zip(layer.groups, singles):
             local = torch.where((ids >= g.lo) & (ids < g.hi), ids - g.lo, -1).to(
@@ -198,7 +219,7 @@ class TestColdCallGPU(CustomTestCase):
             )
             mask = (local >= 0).view(-1, 1)
             merged = rows if merged is None else torch.where(mask, rows, merged)
-        return hc._weight_and_sum(merged, w, ids, x.shape[0], TOP_K)
+        return merged
 
     @torch.inference_mode()
     def _check(self, spec, skip_group=None, tokens_list=TOKENS):
@@ -432,6 +453,16 @@ class TestColdCallCasesGPU(TestColdCallGPU):
     )
     test_expert_range = test_graph_replay = None
 
+    POISON_SPECS = (
+        (("iq2s", IQ2_S, 10), ("iq3ks", IQ3_KS, 6), ("iq4ks", IQ4_KS, 6)),
+        (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
+    )
+    GRAPH_SPECS = ((("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8), ("iq4ks", IQ4_KS, 6)),)
+    PREFILL_SPECS = (
+        (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
+        (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8)),
+    )
+
     def _split(self, layer, topk, remaps, split_align):
         remap_hot, remap_cold = remaps
         block = layer.decode_align_block(topk.shape[0]) if split_align else 0
@@ -450,10 +481,7 @@ class TestColdCallCasesGPU(TestColdCallGPU):
         come filled with NaN; the outputs and the rows of the routes are the clean
         run's, and the outputs the one-type layers'. Every path: vector, multi-route
         with the decode pack, 16-route MMQ beside the staged kernel, the compact rows."""
-        for spec in (
-            (("iq2s", IQ2_S, 10), ("iq3ks", IQ3_KS, 6), ("iq4ks", IQ4_KS, 6)),
-            (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
-        ):
+        for spec in self.POISON_SPECS:
             layer = self._layer(spec)
             singles = [
                 one_type(g, *pair)
@@ -502,17 +530,14 @@ class TestColdCallCasesGPU(TestColdCallGPU):
         groups on the staged kernel with the compact rows and the counted input, each
         with its expert range, into one shared output (IQ2_S's own kernel beside a type
         on the template; two types on the template)."""
-        for spec in (
-            (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
-            (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8)),
-        ):
+        for spec in self.PREFILL_SPECS:
             sums = []
             with recorded_sums(sums, keep_rows=False):
                 layer = self._check(spec, tokens_list=(65, 150, 2048))
             for tokens in (65, 150, 2048):
                 self.assertEqual(
                     hc.select_cold_group_paths(tokens, layer.groups),
-                    (("staged", 64), ("staged", 64)),
+                    (("staged", 64),) * len(spec),
                 )
             # the layer's 12 calls (3 token counts, with and without the split's
             # grouping, plain and folded) all sum the compact rows; the other 3 sums
@@ -551,30 +576,32 @@ class TestColdCallCasesGPU(TestColdCallGPU):
         """Graph capture and replay of a layer of groups at the decode batch sizes a
         server captures (1, 2, 4, 8, 9), folded into the hot output with the route
         split's alignment, and a replay in which one group has no route."""
-        layer = self._layer(
-            (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8), ("iq4ks", IQ4_KS, 6))
-        )
-        middle = layer.groups[1]
-        for tokens in (1, 2, 4, 8, 9):
-            x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
-            out_buf = base.clone()
-            self._cold(layer, x, topk, w, remaps, out_buf.clone(), True)
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = self._cold(layer, x, topk, w, remaps, out_buf, True)
-            for skip in (None, (middle.lo, middle.hi)):
-                x2, topk2, w2, base2, *_ = self._inputs(tokens, layer.num_cold, skip)
-                x.copy_(x2)
-                topk.copy_(topk2)
-                w.copy_(w2)
-                out_buf.copy_(base2)
-                graph.replay()
-                eager = self._cold(layer, x, topk, w, remaps, base2.clone(), True)
-                self.assertTrue(
-                    torch.equal(out, eager), f"T={tokens} skip={skip}: replay"
-                )
-            del graph
+        for spec in self.GRAPH_SPECS:
+            layer = self._layer(spec)
+            middle = layer.groups[1]
+            for tokens in (1, 2, 4, 8, 9):
+                x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
+                out_buf = base.clone()
+                self._cold(layer, x, topk, w, remaps, out_buf.clone(), True)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out = self._cold(layer, x, topk, w, remaps, out_buf, True)
+                for skip in (None, (middle.lo, middle.hi)):
+                    x2, topk2, w2, base2, *_ = self._inputs(
+                        tokens, layer.num_cold, skip
+                    )
+                    x.copy_(x2)
+                    topk.copy_(topk2)
+                    w.copy_(w2)
+                    out_buf.copy_(base2)
+                    graph.replay()
+                    eager = self._cold(layer, x, topk, w, remaps, base2.clone(), True)
+                    self.assertTrue(
+                        torch.equal(out, eager),
+                        f"{[g[0] for g in spec]} T={tokens} skip={skip}: replay",
+                    )
+                del graph
 
     def test_iq3_k_and_a_group_of_two_types(self):
         """IQ3_K as a group type, and a group whose w13 and w2 types differ (IQ3_K
@@ -642,6 +669,249 @@ class TestColdCallCasesGPU(TestColdCallGPU):
         s, e, p = hc._mmq_align(ids, 4, experts)
         got = gguf_moe_vec_multi(x, w, s, e, p, Q4_0, n, TOP_K, tokens, 4)
         self.assertTrue(torch.equal(got, want))
+
+
+@contextlib.contextmanager
+def recorded_launches(store):
+    """Each projection the cold call makes for all its groups in one launch, as its
+    path ('vec', 'vecm' or 'staged')."""
+
+    def vector(path, *args, _real=hc._fused_project, **kwargs):
+        if path != "staged":  # the staged one is recorded below
+            store.append(path)
+        return _real(path, *args, **kwargs)
+
+    def staged(*args, _real=hc._mmq_staged_fused_project, **kwargs):
+        store.append("staged")
+        return _real(*args, **kwargs)
+
+    with (
+        patch.object(hc, "_fused_project", vector),
+        patch.object(hc, "_mmq_staged_fused_project", staged),
+    ):
+        yield
+
+
+P2S = (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8))
+P3 = (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8), ("iq1kt", IQ1_KT, 6))
+P4 = (
+    ("iq2s", IQ2_S, 8),
+    ("iq3ks", IQ3_KS, 6),
+    ("iq2kt", IQ2_KT, 6),
+    ("iq1kt", IQ1_KT, 4),
+)
+
+
+class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
+    """One launch a projection for all the cold groups of a layer, on the vector
+    kernels' paths and on the staged MMQ, for the types the fused kernels are built
+    for."""
+
+    test_two_block_sizes_in_one_call = None
+    test_multi_and_single_route_groups_aligned_by_the_split = None
+    test_iq3_k_and_a_group_of_two_types = None
+    test_multi_route_range_with_the_fused_q8_rows = None
+    test_multi_route_template_off_256 = None
+
+    # the poison run, the prefill plan and the graph replays of the class above
+    POISON_SPECS = (P2S, P3, P4)
+    GRAPH_SPECS = (P2S, P3, P4)
+    PREFILL_SPECS = (P2S, P3, P4)
+
+    @torch.inference_mode()
+    def test_rows_and_outputs(self):
+        """At every token count, with and without the route split's grouping, folded
+        and plain: the output and the rows of the cold routes are those of the
+        one-type layers. Both projections go in one launch: the one-route kernel at 1
+        and 2 tokens, the multi-route one from 3, the staged MMQ above the MMQ
+        threshold (the compact rows, and the dense layout with the compact rows off).
+        With the switch off every group launches its own, with the same bits."""
+        for spec in (P2S, P3, P4):
+            layer = self._layer(spec)
+            singles = [
+                one_type(g, *pair)
+                for g, pair in zip(layer.groups, layer.group_weights())
+            ]
+            for tokens in (1, 2, 3, 6, 18, 54, 64, 65, 150, 2048):
+                x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
+                _, ref_ids = moe_hc._split_kernel(topk, *remaps)
+                rows_want = self._reference_rows(layer, singles, x, ref_ids, w)
+                # the sum weights its rows in place: on a copy
+                want = hc._weight_and_sum(rows_want.clone(), w, ref_ids, tokens, TOP_K)
+                path = "vec" if tokens < 3 else "vecm" if tokens <= 64 else "staged"
+                for split_align, fold, one_launch, compact in (
+                    (s, f, o, c)
+                    for s in (False, True)
+                    for f in (False, True)
+                    for o in (True, False)
+                    for c in ((True, False) if path == "staged" else (True,))
+                ):
+                    ids, aligned = self._split(layer, topk, remaps, split_align)
+                    flat = ids.reshape(-1)
+                    label = (
+                        f"{[g[0] for g in spec]} T={tokens} {split_align} {fold} "
+                        f"{one_launch} {compact}"
+                    )
+                    launches, sums = [], []
+                    into = base.clone() if fold else None
+                    with (
+                        envs.SGLANG_HOTCOLD_GROUP_FUSED.override(one_launch),
+                        envs.SGLANG_HOTCOLD_PREFILL_COMPACT.override(compact),
+                        recorded_launches(launches),
+                        recorded_sums(sums),
+                    ):
+                        got = layer(x, w, ids, fold_into=into, aligned=aligned)
+                    expect = base.clone().add_(want) if fold else want
+                    self.assertTrue(torch.equal(got, expect), f"{label}: output")
+                    self.assertEqual(launches, [path, path] if one_launch else [])
+                    ((name, y),) = sums
+                    self.assertEqual(
+                        name == "_compact_weight_and_sum", path == "staged" and compact
+                    )
+                    if name != "_compact_weight_and_sum":
+                        self.assertTrue(
+                            torch.equal(y[flat >= 0], rows_want[flat >= 0]),
+                            f"{label}: route rows",
+                        )
+                print(f"one launch {[g[0] for g in spec]} T={tokens}: {path}: equal")
+
+    def test_a_one_group_layer_and_other_types_keep_their_launches(self):
+        """The one launch is for layers of several groups whose types the fused
+        kernels are built for, all on one of their paths; anything else keeps a launch
+        a group."""
+        vecm, vec, staged = ("vecm", 4), ("vec", 0), ("staged", 64)
+        self.assertEqual(hc.select_group_fused((vecm, vecm), (IQ2_S, IQ3_KS)), "vecm")
+        self.assertEqual(hc.select_group_fused((vec, vec, vec), (156, 153, 158)), "vec")
+        self.assertEqual(
+            hc.select_group_fused((staged, staged), (IQ2_S, IQ3_KS)), "staged"
+        )
+        self.assertIsNone(hc.select_group_fused((vecm,), (IQ2_S,)))
+        self.assertIsNone(hc.select_group_fused((vecm, vec), (IQ2_S, IQ3_KS)))
+        self.assertIsNone(hc.select_group_fused((vecm, vecm), (IQ2_S, IQ4_KS)))
+        self.assertIsNone(hc.select_group_fused((staged, staged), (IQ2_S, IQ3_K)))
+        self.assertIsNone(hc.select_group_fused((("mmq", 16),) * 2, (IQ2_S, IQ3_KS)))
+        self.assertIsNone(hc.select_group_fused((("wide", 64),) * 2, (IQ2_S, IQ3_KS)))
+        with envs.SGLANG_HOTCOLD_GROUP_FUSED.override(False):
+            self.assertIsNone(hc.select_group_fused((vecm, vecm), (IQ2_S, IQ3_KS)))
+            self.assertIsNone(hc.select_group_fused((staged, staged), (IQ2_S, IQ3_KS)))
+
+    @torch.inference_mode()
+    def test_ops_against_the_one_tensor_ops(self):
+        """The ops on three tensors that hold the experts 2 to 16 of 20: the rows of a
+        tensor's routes are the one-tensor op's on that tensor, the rows of the
+        experts below and above are not written; a negative route is written zero by
+        the one-route op; a block of routes with a hole in it gives the same rows."""
+        experts, tokens, first = 20, 7, 2
+        routes = tokens * TOP_K
+        types = (IQ3_KS, IQ2_S, IQ1_KT)
+        ranges = ((2, 7), (7, 12), (12, 17))
+        weights = [
+            packed_rows(t, (hi - lo, HIDDEN), INTER, self.gen)
+            for t, (lo, hi) in zip(types, ranges)
+        ]
+        ids = torch.randint(
+            -3, experts, (tokens, TOP_K), generator=self.gen, device="cuda"
+        )
+        flat = ids.clamp_min(-1).to(torch.int32).view(-1, 1).contiguous()
+        a = (
+            torch.randn(routes, INTER, generator=self.gen, device="cuda") * 2
+        ).bfloat16()
+        ids1 = flat.view(-1)
+        inside = (ids1 >= ranges[0][0]) & (ids1 < ranges[-1][1])
+
+        def untouched():
+            return torch.full((routes, HIDDEN), 7.0, device="cuda").bfloat16()
+
+        def written_by(sorted_ids):
+            written = torch.zeros_like(inside)
+            written[sorted_ids[(sorted_ids >= 0) & (sorted_ids < routes)].long()] = True
+            return written & inside
+
+        one = gguf_moe_vec_fused(
+            a,
+            weights,
+            types,
+            flat,
+            1,
+            HIDDEN,
+            routes,
+            first_expert=first,
+            out=untouched(),
+        )
+        want = untouched()
+        for w, t, r in zip(weights, types, ranges):
+            gguf_moe_a8_vec(a, w, flat, 1, t, HIDDEN, routes, expert_range=r, out=want)
+        self.assertTrue(torch.equal(one, want), "one-route op")
+        self.assertTrue(bool((one[ids1 < 0] == 0).all()))
+        self.assertTrue(bool((one[(ids1 >= 0) & ~inside] == 7.0).all()))
+        self.assertGreater(int(((ids1 >= 0) & ~inside).sum()), 0)
+
+        s, e, p = hc._mmq_align(flat, 4, experts)
+        holed = s.clone()
+        blocks = holed.view(-1, 4)
+        # a hole in every block of several routes: its first route becomes padding
+        several = (blocks[:, 1] >= 0) & (blocks[:, 1] < routes)
+        blocks[several, 0] = routes
+        self.assertGreater(int(several.sum()), 0)
+        for name, sorted_ids in (("aligned", s), ("with holes", holed)):
+            multi = gguf_moe_vec_multi_fused(
+                a,
+                weights,
+                types,
+                sorted_ids,
+                e,
+                p,
+                HIDDEN,
+                1,
+                routes,
+                4,
+                first_expert=first,
+                out=untouched(),
+            )
+            want = untouched()
+            for w, t, r in zip(weights, types, ranges):
+                gguf_moe_vec_multi(
+                    a,
+                    w,
+                    sorted_ids,
+                    e,
+                    p,
+                    t,
+                    HIDDEN,
+                    1,
+                    routes,
+                    4,
+                    expert_range=r,
+                    out=want,
+                )
+            self.assertTrue(torch.equal(multi, want), f"multi-route op, {name}")
+            written = written_by(sorted_ids)
+            self.assertTrue(bool((multi[~written] == 7.0).all()), name)
+            self.assertTrue(torch.equal(multi[written], one[written]), name)
+
+        # the staged MMQ: the dense output of its one-tensor launches
+        s, e, p = hc._mmq_align(flat, 64, experts)
+        staged = gguf_moe_mmq_staged_fused(
+            a,
+            weights,
+            types,
+            s,
+            e,
+            p,
+            HIDDEN,
+            1,
+            routes,
+            64,
+            first_expert=first,
+            out=untouched(),
+        )
+        want = untouched()
+        for w, t, r in zip(weights, types, ranges):
+            gguf_moe_mmq_staged(
+                a, w, s, e, p, t, HIDDEN, 1, routes, 64, expert_range=r, out=want
+            )
+        self.assertTrue(torch.equal(staged, want), "staged op")
+        self.assertTrue(bool((staged[~written_by(s)] == 7.0).all()), "staged op")
 
 
 if __name__ == "__main__":

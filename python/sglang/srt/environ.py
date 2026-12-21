@@ -2654,6 +2654,15 @@ class Envs:
     SGLANG_HOTCOLD_DECODE_ALIGN = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8 = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SUM_FOLD = EnvBool(True)
+    # A layer whose cold experts are in several groups of their own ggml types: on
+    # the vector kernels' paths and on the staged MMQ one launch makes a projection
+    # for all the groups (the kernel finds the group of a route, or of a block of
+    # routes, from its expert and runs the code of that group's type; one module a
+    # list of types: kernels/ops/moe/gguf_moe_vec_fused.py, gguf_moe_mmq_staged.py)
+    # instead of one launch a group, each walking the whole grid, and the staged
+    # path quantises its activations once. Same output bits. 0 = one launch a
+    # group. A one-type layer is not concerned.
+    SGLANG_HOTCOLD_GROUP_FUSED = EnvBool(True)
     # The multi-route kernel's lanes by batch size: "tokens:lanes,..." with
     # ascending token counts; a batch takes the lanes of the first entry whose token
     # count it does not exceed and VECM_LANES above the last. "" or "0": VECM_LANES
