@@ -1440,7 +1440,15 @@ class AnthropicServing:
         # the chat template hides them from the initial <tools> block and renders
         # them on demand when a tool_reference block names them.
         if anthropic_request.tools:
-            web_tool_config = _web_tool_config(anthropic_request)
+            # With no search provider configured the server cannot run its
+            # built-in web tools: they are skipped below with a log line, as
+            # any other server tool, instead of refusing the request.
+            web_tool_config = (
+                _web_tool_config(anthropic_request)
+                if getattr(self.openai_serving_chat, "web_search_backend", None)
+                is not None
+                else None
+            )
             if native and web_tool_config is not None:
                 raise ValueError(
                     "built-in web tools cannot be combined with tool_search or "

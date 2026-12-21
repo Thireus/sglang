@@ -1086,7 +1086,9 @@ class TestAnthropicServing(unittest.TestCase):
             }
         )
 
-        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        serving = self._serving()
+        serving.openai_serving_chat.web_search_backend = object()
+        chat_request = serving._convert_to_chat_completion_request(request)
 
         self.assertEqual(
             [tool.function.name for tool in chat_request.tools], ["web_search"]
@@ -2358,9 +2360,42 @@ class TestAnthropicServing(unittest.TestCase):
             [events[-2]["error"], events[-1]["type"]], [error, "message_stop"]
         )
 
-        # A server with no search provider rejects the request before any turn.
-        _, response, _ = self._web_messages([], configured=False, stream=False)
-        self.assertEqual(response.status_code, 400)
+    def test_web_tools_are_skipped_without_a_search_provider(self):
+        """With no search provider the built-in web tools are skipped with a log
+        line, as any other server tool, and the request is served without them."""
+        lookup = {
+            "name": "lookup",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+        request = self._anthropic_request(stream=False, tools=[*_WEB_TOOLS, lookup])
+        with self.assertLogs(
+            "sglang.srt.entrypoints.anthropic.serving", level="INFO"
+        ) as logs:
+            chat_request = self._serving()._convert_to_chat_completion_request(request)
+        self.assertEqual(
+            [tool.function.name for tool in chat_request.tools], ["lookup"]
+        )
+        self.assertIsNone(chat_request._web_tools)
+        skipped = [line for line in logs.output if "Skipping built-in" in line]
+        self.assertEqual(len(skipped), 2)
+
+        # Served as a plain completion: no web turn runs, nothing is refused.
+        chat = _FakeWebSearchChat([_web_turn(content="answer")], configured=False)
+        chat._convert_to_internal_request = lambda req, raw: (
+            SimpleNamespace(rid="r"),
+            req,
+        )
+        raw = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        response = asyncio.run(
+            AnthropicServing(chat).handle_messages(
+                self._anthropic_request(stream=False, tools=_WEB_TOOLS), raw
+            )
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(chat.turns_run, [])
+        self.assertEqual(
+            json.loads(response.body)["content"], [{"type": "text", "text": "answer"}]
+        )
 
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
