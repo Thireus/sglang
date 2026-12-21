@@ -2547,7 +2547,8 @@ class Envs:
     # between; 64 keeps every captured decode batch (54 tokens at most) on the
     # vector kernels, as the earlier kernels did.
     SGLANG_HOTCOLD_MMQ_MIN_TOKENS = EnvInt(64)
-    # The wide-block MMQ kernel (IQ2_S): up to this many routes of one expert per
+    # The wide-block MMQ kernel (IQ2_S and the other cold types of COLD_PATH_TYPES["wide"]
+    # in layers/quantization/hotcold.py): up to this many routes of one expert per
     # CTA (16, 32, 64 or 128) instead of 16, and only the groups of 8 columns that
     # hold a route are multiplied; 0 = the 16-route kernel. Same output bits. A CTA
     # unpacks its weight tile once whatever its fill: about 10 us per block of an

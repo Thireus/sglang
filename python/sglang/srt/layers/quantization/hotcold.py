@@ -105,6 +105,19 @@ _IQ2_S = 22
 _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
+# The cold types each specialised path serves; a group takes a path when both of its
+# types are in the set (cards 03 and 04 add theirs; cold_moe asks it per group).
+COLD_PATH_TYPES: Dict[str, frozenset] = {
+    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack (card 03)
+    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ (card 04)
+    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows (card 04)
+    "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
+}
+
+
+def cold_path_serves(path: str, w13_type: int, w2_type: int) -> bool:
+    """Whether the specialised path ``path`` is built for both cold types."""
+    return {int(w13_type), int(w2_type)} <= COLD_PATH_TYPES[path]
 
 
 def _cold_kernel_mode() -> str:
@@ -170,7 +183,9 @@ def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the wide-block MMQ kernel for this batch
     (SGLANG_HOTCOLD_MMQ_WIDE; IQ2_S only), or 0 for the 16-route kernel. Same bits
     either way; one answer per (tokens, types)."""
-    if _cold_kernel_mode() == "legacy" or {int(w13_type), int(w2_type)} != {_IQ2_S}:
+    if _cold_kernel_mode() == "legacy" or not cold_path_serves(
+        "wide", w13_type, w2_type
+    ):
         return 0
     wide = envs.SGLANG_HOTCOLD_MMQ_WIDE.get()
     if wide <= 0:
@@ -186,7 +201,9 @@ def select_mmq_staged(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the staged MMQ kernel for this batch
     (SGLANG_HOTCOLD_MMQ_STAGED; IQ2_S only), or 0 for the wide-block or 16-route
     kernel. Same bits either way; one answer per (tokens, types)."""
-    if _cold_kernel_mode() == "legacy" or {int(w13_type), int(w2_type)} != {_IQ2_S}:
+    if _cold_kernel_mode() == "legacy" or not cold_path_serves(
+        "staged", w13_type, w2_type
+    ):
         return 0
     staged = envs.SGLANG_HOTCOLD_MMQ_STAGED.get()
     if staged <= 0:
@@ -206,6 +223,7 @@ def select_prefill_float(tokens: int, w13_type: int, w2_type: int) -> bool:
     the activations); one answer per (tokens, types)."""
     return (
         bool(envs.SGLANG_HOTCOLD_PREFILL_FLOAT.get())
+        and cold_path_serves("f16_staged", w13_type, w2_type)
         and select_mmq_staged(tokens, w13_type, w2_type) > 0
     )
 
@@ -1495,19 +1513,22 @@ class ColdGGUFExperts(nn.Module):
                 _jit_gguf_moe_f16_staged_module,
             )
 
-            _jit_gguf_moe_f16_staged_module(torch.bfloat16, _IQ2_S, staged)
+            for t in types:
+                _jit_gguf_moe_f16_staged_module(torch.bfloat16, t, staged)
         elif staged:
             from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
                 _jit_gguf_moe_mmq_staged_module,
             )
 
-            _jit_gguf_moe_mmq_staged_module(torch.bfloat16, _IQ2_S, staged)
+            for t in types:
+                _jit_gguf_moe_mmq_staged_module(torch.bfloat16, t, staged)
         elif wide:
             from sglang.kernels.ops.moe.gguf_moe_mmq_wide import (
                 _jit_gguf_moe_mmq_wide_module,
             )
 
-            _jit_gguf_moe_mmq_wide_module(torch.bfloat16, _IQ2_S, wide, True)
+            for t in types:
+                _jit_gguf_moe_mmq_wide_module(torch.bfloat16, t, wide, True)
         elif mmq:
             from sglang.kernels.ops.moe.gguf_moe_mmq import _jit_gguf_moe_mmq_module
 
