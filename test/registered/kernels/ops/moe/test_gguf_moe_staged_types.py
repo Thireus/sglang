@@ -1,11 +1,17 @@
-"""The wide-block and staged MoE MMQ kernels for the cold types beyond IQ2_S, bit for bit.
+"""The wide-block and staged MoE MMQ kernels for every type of the MoE MMQ kernel, bit for bit.
 
 * ``gguf_moe_mmq_wide`` (16 / 32 / 64 / 128 routes of one expert per CTA) against
-  ``gguf_moe_mmq`` in blocks of 16 for every type of ``GGUF_MOE_MMQ_WIDE_TYPES``: the
-  type's own tile loader and product per element, so the output must be equal.
+  ``gguf_moe_mmq`` in blocks of 16: the type's own tile loader and product per element,
+  so the output must be equal.
 * ``gguf_moe_mmq_staged`` (32 / 64 routes, the packed rows staged through shared memory)
-  against the same reference for every type of ``GGUF_MOE_MMQ_STAGED_TYPES``, on the dense
-  layout, the compact output (``sorted_rows``) and the counted input (``row_count``).
+  against the same reference, on the dense layout, the compact output (``sorted_rows``)
+  and the counted input (``row_count``).
+* Both for every type of ``GGUF_MOE_MMQ_WIDE_TYPES`` and ``GGUF_MOE_MMQ_STAGED_TYPES``
+  (the 41 of the MoE MMQ kernel) at a small expert shape, the types most used in
+  published recipes first; at DeepSeek-V4.1 expert shapes for the types of
+  ``WIDE_FULL`` and ``STAGED_FULL``: one of each staged product (a scale a 32 values, a
+  scale a 16 values, the two with a min) and of each staging form (two staged tiles a
+  CTA, one at 64 routes only, one at both block sizes).
 * The expert range of a layer whose cold experts come in several types
   (``expert_range``): the rows of the routes inside the range equal the one-type call's,
   no other row of the caller's buffer is written.
@@ -17,8 +23,8 @@
 * The staged module a layer builds at load (``check_kernels``) is the one its first
   prefill calls: no module load in service.
 
-Random packed rows with finite scales at DeepSeek-V4.1 expert shapes, 65, 150 and 2048
-tokens; a small shape whose row count is not a multiple of 128.
+Random packed rows with finite scales; 65, 150 and 2048 tokens at the DeepSeek-V4.1
+shapes; small shapes whose row count is and is not a multiple of 128.
 """
 
 import os
@@ -27,7 +33,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq, gguf_moe_mmq_row_bytes
+from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq
 from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
     GGUF_MOE_MMQ_STAGED_TYPES,
     gguf_moe_mmq_staged,
@@ -43,21 +49,21 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
 )
 from sglang.srt.layers.quantization import hotcold as hc
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.gguf_kernel_rows import RECIPE_ORDER, kernel_rows
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=240, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, TOP_K, EXPERTS = 5120, 2304, 6, 48
 IQ2_S, Q4_0, Q4_K, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT = 22, 2, 12, 138, 153, 156, 158
-# where the scales sit: (offset in the row header, numpy-style dtype) or a half every
-# `step` bytes of the blocks at the given offsets
-ROW_SCALE = {IQ3_KS: torch.float16, IQ2_KT: torch.float32, IQ1_KT: torch.float32}
-BLOCK_SCALES = {
-    IQ2_S: (82, (0,)),
-    IQ3_K: (110, (0,)),
-    Q4_0: (18, (0,)),
-    Q4_K: (144, (0, 2)),
-}
+Q8_0, Q2_K, IQ5_K, IQ4_KS = 8, 10, 140, 144
+# The types compared at the DeepSeek-V4.1 shapes (every type runs the small shapes).
+WIDE_FULL = (IQ2_S, Q4_0, Q4_K, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT)
+# Staged: the template's four products and three staging forms. Two staged tiles a CTA
+# at both block sizes: IQ2_S, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT and Q2_K (a scale and a min
+# a 16 values); two at 32 routes, one at 64: Q4_0, IQ4_KS and Q4_K (a scale and a min a
+# 32 values, the activation sums); one at both: Q8_0 and IQ5_K.
+STAGED_FULL = (IQ2_S, Q4_0, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT, Q2_K, IQ4_KS, Q4_K, Q8_0, IQ5_K)  # fmt: skip
 TOKENS = (65, 150, 2048)
 SWITCHES = (
     "SGLANG_HOTCOLD_COLD_KERNEL",
@@ -85,36 +91,8 @@ def _bits(a, b):
 
 
 def _rows(qtype, shape, k, gen):
-    """Random packed rows uint8 [*shape, row_bytes]: random bytes (every code, sub-block
-    scale and sign occurs) with a finite scale of random size and sign in each scale field."""
-    rb = gguf_moe_mmq_row_bytes(qtype, k)
-    n = shape[0] * shape[1]
-    raw = torch.randint(
-        0, 256, (n, rb), dtype=torch.uint8, device="cuda", generator=gen
-    )
-
-    def scale(count):
-        u = torch.rand(count, generator=gen, device="cuda")
-        d = torch.exp(-9.2 + 2.3 * u)  # 1e-4 .. 1e-3
-        return d * (
-            1 - 2 * (torch.rand(count, generator=gen, device="cuda") < 0.5).float()
-        )
-
-    if qtype in ROW_SCALE:
-        dtype = ROW_SCALE[qtype]
-        size = torch.empty((), dtype=dtype).element_size()
-        raw[:, :size] = scale(n).to(dtype).view(torch.uint8).view(n, size)
-    else:
-        step, offsets = BLOCK_SCALES[qtype]
-        blocks = raw.view(n, rb // step, step)
-        for o in offsets:
-            blocks[:, :, o : o + 2] = (
-                scale(n * (rb // step))
-                .to(torch.float16)
-                .view(torch.uint8)
-                .view(n, rb // step, 2)
-            )
-    return raw.view(*shape, rb)
+    """Random valid packed rows uint8 [*shape, row_bytes] of any type of the kernels."""
+    return kernel_rows(qtype, shape, k, gen)
 
 
 def _route_cases(tokens, experts, gen):
@@ -189,7 +167,7 @@ class _Counts:
 class TestGgufMoeMmqWideTypes(CustomTestCase):
     @torch.inference_mode()
     def test_equals_the_16_route_kernel(self):
-        for qtype in GGUF_MOE_MMQ_WIDE_TYPES:
+        for qtype in WIDE_FULL:
             gen = torch.Generator(device="cuda").manual_seed(4100 + qtype)
             counts = _Counts(f"wide type {qtype}")
             for proj, w, k, n, top_k in _projections(qtype, gen):
@@ -212,7 +190,7 @@ class TestGgufMoeMmqWideTypes(CustomTestCase):
     def test_rows_off_the_tile_and_fp16(self):
         # 200 rows: the second tile of 128 rows ends after 72 (need_check); float16 activations
         counts = _Counts("wide, 200 rows and fp16")
-        for qtype in GGUF_MOE_MMQ_WIDE_TYPES:
+        for qtype in WIDE_FULL:
             gen = torch.Generator(device="cuda").manual_seed(4200 + qtype)
             w = _rows(qtype, (8, 200), INTER, gen)
             for tokens in (65, 150):
@@ -297,7 +275,8 @@ class TestGgufMoeMmqWideTypes(CustomTestCase):
 class TestGgufMoeMmqStagedTypes(CustomTestCase):
     @torch.inference_mode()
     def test_equals_the_16_route_kernel(self):
-        for qtype, blocks in GGUF_MOE_MMQ_STAGED_TYPES.items():
+        for qtype in STAGED_FULL:
+            blocks = gguf_moe_mmq_staged_blocks(qtype)
             gen = torch.Generator(device="cuda").manual_seed(5100 + qtype)
             counts = _Counts(f"staged type {qtype}")
             for proj, w, k, n, top_k in _projections(qtype, gen):
@@ -339,7 +318,8 @@ class TestGgufMoeMmqStagedTypes(CustomTestCase):
         # 200 rows: the second tile ends after 72 rows; 9 QK_K blocks of an odd byte count a row
         # for most types (every staged row offset occurs); float16 activations
         counts = _Counts("staged, 200 rows and fp16")
-        for qtype, blocks in GGUF_MOE_MMQ_STAGED_TYPES.items():
+        for qtype in STAGED_FULL:
+            blocks = gguf_moe_mmq_staged_blocks(qtype)
             gen = torch.Generator(device="cuda").manual_seed(5200 + qtype)
             w = _rows(qtype, (8, 200), INTER, gen)
             for tokens in (65, 150):
@@ -368,9 +348,9 @@ class TestGgufMoeMmqStagedTypes(CustomTestCase):
         # the compact prefill rows: gate/up writes one row per active route (sorted_rows), the down
         # projection reads those rows only and quantises them by a count read on the device
         counts = _Counts("staged, compact rows")
-        for qtype, blocks in GGUF_MOE_MMQ_STAGED_TYPES.items():
+        for qtype in STAGED_FULL:
             gen = torch.Generator(device="cuda").manual_seed(5300 + qtype)
-            wide = blocks[-1]
+            wide = gguf_moe_mmq_staged_blocks(qtype)[-1]
             for proj, w, k, n, top_k in _projections(qtype, gen):
                 for tokens in (65, 2048):
                     ids = _route_cases(tokens, EXPERTS, gen)["86 % inactive"]
@@ -423,7 +403,7 @@ class TestGgufMoeMmqStagedTypes(CustomTestCase):
                         )
                         counts.add(ref)
                 del w
-        counts.done(self, 6 * len(GGUF_MOE_MMQ_STAGED_TYPES))
+        counts.done(self, 6 * len(STAGED_FULL))
 
     @torch.inference_mode()
     def test_the_expert_range_of_a_group(self):
@@ -534,13 +514,104 @@ class TestGgufMoeMmqStagedTypes(CustomTestCase):
             self.assertTrue(_bits(y[:cold], ref_y[active]))
 
     def test_the_layer_tables(self):
-        # one block size a layer: a type the cold tier stages is built for both block sizes
-        for qtype in hc.COLD_PATH_TYPES["staged"]:
+        # one block size a layer: every type is built for both block sizes
+        self.assertEqual(len(GGUF_MOE_MMQ_STAGED_TYPES), 41)
+        self.assertEqual(set(GGUF_MOE_MMQ_STAGED_TYPES), set(GGUF_MOE_MMQ_WIDE_TYPES))
+        self.assertEqual(set(GGUF_MOE_MMQ_STAGED_TYPES), set(RECIPE_ORDER))
+        for qtype in GGUF_MOE_MMQ_STAGED_TYPES:
             self.assertEqual(gguf_moe_mmq_staged_blocks(qtype), (32, 64), qtype)
         self.assertLessEqual(hc.COLD_PATH_TYPES["wide"], set(GGUF_MOE_MMQ_WIDE_TYPES))
-        self.assertEqual(
-            gguf_moe_mmq_staged_blocks(Q4_K), ()
-        )  # its product reads the sums
+        self.assertLessEqual(
+            hc.COLD_PATH_TYPES["staged"], set(GGUF_MOE_MMQ_STAGED_TYPES)
+        )
+        self.assertEqual(gguf_moe_mmq_staged_blocks(1), ())  # F16: not a type of it
+
+
+class TestGgufMoeMmqEveryType(CustomTestCase):
+    """Every type of the MoE MMQ kernel on the wide-block and the staged kernel, at a
+    small expert shape: gate/up on 200 rows (a tile that ends after 72 rows) of three
+    256-value steps, down on 256 rows of two steps; the dense layout, the compact output
+    and the counted input (whose quantisation has a form of its own for the types whose
+    product reads the activation sums)."""
+
+    EXPERTS = 8
+    # (name, rows N, values K, top-k of the op)
+    PROJECTIONS = (("w13", 200, 768, TOP_K), ("w2", 256, 512, 1))
+
+    @torch.inference_mode()
+    def test_every_type_at_a_small_shape(self):
+        for qtype in RECIPE_ORDER:
+            gen = torch.Generator(device="cuda").manual_seed(6100 + qtype)
+            compared = 0
+            with self.subTest(type=qtype):
+                for proj, n, k, top_k in self.PROJECTIONS:
+                    w = _rows(qtype, (self.EXPERTS, n), k, gen)
+                    for tokens in (65, 300):
+                        for label, ids in _route_cases(
+                            tokens, self.EXPERTS, gen
+                        ).items():
+                            msg = f"type {qtype} {proj} T={tokens} {label}"
+                            x, pids, rows = _inputs(top_k, ids, k, gen)
+                            ref = _mmq16(x, w, pids, qtype, n, top_k, rows)
+                            self.assertTrue(bool(ref.isfinite().all()), msg)
+                            got = _wide(x, w, pids, qtype, n, top_k, rows, 64)
+                            self.assertTrue(_bits(got, ref), f"{msg} wide=64")
+                            for wide in gguf_moe_mmq_staged_blocks(qtype):
+                                got = _staged(x, w, pids, qtype, n, top_k, rows, wide)
+                                self.assertTrue(_bits(got, ref), f"{msg} staged={wide}")
+                                compared += 1
+                                if label == "all active":
+                                    continue
+                                # the compact output, and (down) the counted input
+                                active = pids.reshape(-1) >= 0
+                                s, e, ntp = _align(pids, wide, self.EXPERTS)
+                                _, sorted_rows, count = hc._compact_row_map(
+                                    pids, s, ntp
+                                )
+                                cold = int(count)
+                                got = gguf_moe_mmq_staged(
+                                    x,
+                                    w,
+                                    s,
+                                    e,
+                                    ntp,
+                                    qtype,
+                                    n,
+                                    top_k,
+                                    rows,
+                                    wide,
+                                    zero_init=False,
+                                    sorted_rows=sorted_rows,
+                                    out_rows=pids.numel(),
+                                )
+                                self.assertTrue(
+                                    _bits(got[:cold], ref[active]),
+                                    f"{msg} staged={wide} compact output",
+                                )
+                                if top_k != 1:
+                                    continue
+                                a = torch.full_like(x, float("nan"))
+                                a[:cold] = x[active]
+                                got = gguf_moe_mmq_staged(
+                                    a,
+                                    w,
+                                    sorted_rows,
+                                    e,
+                                    ntp,
+                                    qtype,
+                                    n,
+                                    1,
+                                    rows,
+                                    wide,
+                                    zero_init=False,
+                                    row_count=count,
+                                )
+                                self.assertTrue(
+                                    _bits(got[:cold], ref[active]),
+                                    f"{msg} staged={wide} counted input",
+                                )
+                    del w
+                print(f"mmq type {qtype}: {compared} staged cases equal", flush=True)
 
 
 class TestColdMoePathsOfTheTypes(CustomTestCase):
