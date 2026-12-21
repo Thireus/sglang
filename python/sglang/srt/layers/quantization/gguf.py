@@ -296,10 +296,10 @@ def native_vec_max_rows(qweight_type: int) -> int:
 
 @functools.lru_cache(maxsize=None)
 def _mma_capable() -> bool:
-    """Whether the GPU runs the int8 tensor-core kernels: compute capability 8.0 or
-    newer. Below it their int8 mma.sync traps (gguf_mma/mma.cuh), and a type keeps
-    the kernels it had. Asked at the first call, not at import: a host without a
-    GPU imports this module too."""
+    """Whether the GPU runs the int8 tensor-core kernels (mma.sync, cp.async):
+    compute capability 8.0 or newer. Below it their device code traps or does not
+    build, and a type keeps the kernels it had. Asked at the first call, not at
+    import: a host without a GPU imports this module too."""
     if not _is_cuda:
         return False
     major, minor = get_device_capability()
@@ -318,13 +318,13 @@ _NATIVE_DENSE_MMQ_MIN_ROWS: dict = {}
 # m16n8k16 products a 32 values where the other types do one m16n8k32 (ik_llama.cpp
 # re-rounds these weights into the block-32 tile instead; this kernel keeps them
 # exact). Dequantise and a bf16 matmul pass it at these row counts over the four
-# dense matrices of a Qwen3.8-27B layer (RTX PRO 6000 Blackwell; IQ4_K: 512 rows
-# 1.70 against 1.76 ms, 1024 rows 3.34 against 2.88 ms).
+# dense matrices of a Qwen3.8-27B layer (RTX PRO 6000 Blackwell; IQ4_K: 768 rows
+# 2.30 against 2.39 ms, 1024 rows 3.06 against 2.89 ms).
 _NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {
-    137: 768,
-    138: 512,
-    139: 512,
-    140: 384,
+    137: 1024,
+    138: 768,
+    139: 768,
+    140: 512,
     141: 512,
 }
 
