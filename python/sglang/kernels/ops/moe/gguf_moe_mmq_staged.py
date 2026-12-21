@@ -1,4 +1,4 @@
-"""Staged GGUF MoE int8 tensor-core matmul (MMQ) for IQ2_S experts.
+"""Staged GGUF MoE int8 tensor-core matmul (MMQ) for packed GGUF experts.
 
 Same result as ``gguf_moe_mmq`` and ``gguf_moe_mmq_wide`` (the same tile values,
 products and float expression per element; the output bits are equal). What
@@ -12,11 +12,17 @@ the unpack), and keeps the activations of all the block's columns in shared
 memory; a multiprocessor unpacks and multiplies one tile while the next one's
 bytes are on their way from memory.
 The routing comes from ``moe_align_block_size(ids, wide, E, pad_expert_ids=True)``.
+
+IQ2_S runs the kernel written for it (its unpack reads the staged rows and the
+grid table in shared memory). The other types of ``GGUF_MOE_MMQ_STAGED_TYPES`` run
+one template: the packed rows staged the same way, then the type's own tile loader
+of ``gguf_moe_mmq`` on the staged copy (its tables stay where they are) and the
+type's product; ``generic=True`` runs IQ2_S on that template too.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -26,22 +32,40 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-GGUF_MOE_MMQ_STAGED_TYPES = (22,)
 GGUF_MOE_MMQ_STAGED_BLOCKS = (32, 64)
 GGUF_MOE_MMQ_STAGED_DEFAULT_BLOCK = 64
+# type -> the routes of one expert per CTA its staged kernel is built for: what fits the
+# shared memory of one CTA (two staged tiles of packed rows, the activations of the block
+# and the unpacked tile; the kernel asserts the total at its build).
+GGUF_MOE_MMQ_STAGED_TYPES = {
+    22: (32, 64),  # IQ2_S
+    2: (32,),  # Q4_0: 144 bytes a step
+    138: (32, 64),  # IQ3_K
+    153: (32, 64),  # IQ2_KT
+    156: (32, 64),  # IQ3_KS
+    158: (32, 64),  # IQ1_KT
+}
+
+
+def gguf_moe_mmq_staged_blocks(quant_type: int) -> Tuple[int, ...]:
+    """The block sizes the staged kernel is built for with this type; () for none."""
+    return GGUF_MOE_MMQ_STAGED_TYPES.get(int(quant_type), ())
 
 
 @cache_once
 def _jit_gguf_moe_mmq_staged_module(
-    dtype: torch.dtype, quant_type: int, wide: int
+    dtype: torch.dtype, quant_type: int, wide: int, generic: bool = False
 ) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if quant_type not in GGUF_MOE_MMQ_STAGED_TYPES:
         raise ValueError(f"Unsupported GGUF staged MMQ quantization type: {quant_type}")
-    if wide not in GGUF_MOE_MMQ_STAGED_BLOCKS:
-        raise ValueError(f"Unsupported GGUF staged MMQ block size: {wide}")
-    args = make_cpp_args(dtype, quant_type, wide)
+    if wide not in GGUF_MOE_MMQ_STAGED_TYPES[quant_type]:
+        raise ValueError(
+            f"Unsupported GGUF staged MMQ block size for type {quant_type}: {wide}"
+        )
+    # one build a type: only IQ2_S has a kernel of its own beside the template
+    args = make_cpp_args(dtype, quant_type, wide, bool(generic) or quant_type != 22)
     return load_jit(
         "gguf_moe_mmq_staged",
         *args,
@@ -70,8 +94,12 @@ def gguf_moe_mmq_staged(
     sorted_rows: Optional[torch.Tensor] = None,
     out_rows: Optional[int] = None,
     row_count: Optional[torch.Tensor] = None,
+    *,
+    expert_range: Optional[Tuple[int, int]] = None,
+    out: Optional[torch.Tensor] = None,
+    generic: bool = False,
 ) -> torch.Tensor:
-    """Project aligned routes through packed IQ2_S experts; inactive routes stay zero.
+    """Project aligned routes through packed GGUF experts; inactive routes stay zero.
 
     The arguments are those of ``gguf_moe_mmq_wide``: ``input`` [tokens, K] (gate/up)
     or [tokens * top_k, K] with top_k=1 (down), ``weight`` uint8 [E, row, row_bytes]
@@ -89,16 +117,32 @@ def gguf_moe_mmq_staged(
     first ``row_count[0]`` rows of ``input`` hold activations, in a buffer of
     ``tokens`` rows. The activation quantisation covers those rows and reads the
     count on the device; no id may point past them.
+
+    ``expert_range`` (lo, hi): ``weight`` holds the experts lo .. hi - 1 of the
+    routing (one group of a layer whose experts come in several types), expert
+    ``e`` at index ``e - lo``; the blocks of the other experts are skipped on the
+    device. None is (0, weight.shape[0]). ``out``: the caller's output buffer (the
+    one shared by a layer's groups); the rows of this call's routes are written
+    into it and it is neither allocated nor filled here. ``generic``: IQ2_S on the
+    template of the other types (the same bits; for tests and measurements).
     """
     k = input.shape[1]
     alloc = torch.zeros if zero_init else torch.empty
-    module = _jit_gguf_moe_mmq_staged_module(input.dtype, int(type), int(wide))
+    module = _jit_gguf_moe_mmq_staged_module(
+        input.dtype, int(type), int(wide), bool(generic)
+    )
+    lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
+    lo, hi = int(lo), int(hi)
     if row_count is not None:
         if sorted_rows is not None:
             raise ValueError(
                 "row_count is for a compact input: its sorted ids are the rows already"
             )
-        output = alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+        output = (
+            alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+            if out is None
+            else out
+        )
         quantized_input = torch.empty(
             (k // 128, tokens, 36), dtype=torch.int32, device=input.device
         )
@@ -114,10 +158,16 @@ def gguf_moe_mmq_staged(
             top_k,
             row,
             tokens,
+            lo,
+            hi,
         )
         return output
     if sorted_rows is None:
-        output = alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+        output = (
+            alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+            if out is None
+            else out
+        )
         quantized_input = torch.empty(
             (k // 128, tokens, 36), dtype=torch.int32, device=input.device
         )
@@ -132,11 +182,17 @@ def gguf_moe_mmq_staged(
             top_k,
             row,
             tokens,
+            lo,
+            hi,
         )
         return output
     if out_rows is None:
         raise ValueError("sorted_rows needs out_rows")
-    output = alloc((int(out_rows), row), dtype=input.dtype, device=input.device)
+    output = (
+        alloc((int(out_rows), row), dtype=input.dtype, device=input.device)
+        if out is None
+        else out
+    )
     quantized_input = torch.empty(
         (k // 128, tokens, 36), dtype=torch.int32, device=input.device
     )
@@ -152,5 +208,7 @@ def gguf_moe_mmq_staged(
         top_k,
         row,
         tokens,
+        lo,
+        hi,
     )
     return output

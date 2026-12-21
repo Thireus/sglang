@@ -110,7 +110,7 @@ _MMQ_STAGED_BLOCKS = (32, 64)
 COLD_PATH_TYPES: Dict[str, frozenset] = {
     "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack (card 03)
     "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ (card 04)
-    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows (card 04)
+    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows (card 04)
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
 }
 

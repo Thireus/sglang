@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
-// Host entry of the staged GGUF MoE int8 tensor-core matmul (IQ2_S): the wide-block kernel's result
-// (same bits) with the packed rows copied asynchronously one tile ahead and the activations staged through
-// shared memory, one CTA of 16 warps per multiprocessor. Device code: sgl_kernel/quantization/gguf_mma/mmq_staged.cuh.
+// Host entry of the staged GGUF MoE int8 tensor-core matmul: the wide-block kernel's result (same bits)
+// with the packed rows copied asynchronously one tile ahead and the activations staged through shared
+// memory, one CTA of 16 warps per multiprocessor. IQ2_S has a kernel of its own; the other types (and
+// IQ2_S with kGeneric) run one template on the type's tile loader and product.
+// Device code: sgl_kernel/quantization/gguf_mma/mmq_staged.cuh.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -23,7 +25,9 @@ namespace gguf_mmq_staged_detail {
 // row_count != nullptr (int32 [1] on the device): only the first row_count[0] rows of the input hold
 // activations (a compact input in a buffer sized for every route); the activation quantisation runs
 // over those rows and reads the count on the device. The routes must not point past them.
-template <typename scalar_t, int kQuantType, int kWide>
+// [expert_lo, expert_hi): the experts `weight` holds (expert e at index e - expert_lo); a block of
+// another expert is skipped on the device. (0, the expert count) is a one-type layer.
+template <typename scalar_t, int kQuantType, int kWide, bool kGeneric>
 void launch(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
@@ -36,9 +40,19 @@ void launch(
     const tvm::ffi::TensorView* row_count,
     int64_t top_k,
     int64_t row,
-    int64_t tokens) {
+    int64_t tokens,
+    int64_t expert_lo,
+    int64_t expert_hi) {
   using namespace host;
-  static_assert(kQuantType == GGML_TYPE_IQ2_S_ID, "the staged MMQ kernel serves IQ2_S (22) only");
+  using Traits = gguf_mma::MmqTraits<kQuantType>;
+  // IQ2_S's own kernel, or the template on the type's loader and product
+  constexpr bool kOwnBody = kQuantType == GGML_TYPE_IQ2_S_ID && !kGeneric;
+  static_assert(
+      kOwnBody || gguf_mma::mmq_product<kQuantType>() != gguf_mma::MmqProduct::kOther,
+      "the staged MMQ kernel has no product for this type (a type whose product reads the activation sums, Q2_K)");
+  static_assert(
+      kOwnBody || gguf_mma::mmq_staged_types_fits<kQuantType, kWide>(),
+      "two staged tiles of this type do not fit the shared memory of one CTA with this many routes");
   constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
   CHECK_HOST(tokens >= 0 && tokens <= kMaxIndex && top_k > 0 && top_k <= kMaxIndex);
   CHECK_HOST(row > 0 && row <= kMaxIndex);
@@ -54,15 +68,22 @@ void launch(
   TensorMatcher({tokens, columns}).with_dtype<scalar_t>().template with_device<kDLGPU>(device).verify(input);
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k % QK_K == 0 && k <= kMaxIndex);
-  // The kernel copies each 82-byte row block out of the aligned 16-byte vectors that hold it: with the tensor's
+  // The kernel copies each row block out of the aligned 16-byte vectors that hold it: with the tensor's
   // first byte on a 16-byte boundary and every expert a multiple of 16 bytes, no vector it copies leaves the
   // tensor (a row may start anywhere on an even byte: IQ2_S rows of 2,304 values are 738 bytes).
-  TensorMatcher({experts, row, row_bytes}).with_dtype<uint8_t>().with_device(device).ensure_alignment(2).verify(weight);
+  TensorMatcher({experts, row, row_bytes})
+      .with_dtype<uint8_t>()
+      .with_device(device)
+      .ensure_alignment(Traits::kAlignment)
+      .verify(weight);
   CHECK_HOST(reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 16 == 0)
       << "the packed experts must start on a 16-byte boundary";
-  CHECK_HOST(row_bytes.unwrap() == k / QK_K * static_cast<int64_t>(sizeof(block_iq2_s)))
-      << "GGUF MMQ row size differs from ggml_row_size for IQ2_S";
+  CHECK_HOST(row_bytes.unwrap() == Traits::kRowMeta + k / QK_K * Traits::kBlockBytes)
+      << "GGUF MMQ row size differs from ggml_row_size for type " << kQuantType;
+  CHECK_HOST(row_bytes.unwrap() % Traits::kAlignment == 0);
   CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxIndex);
+  CHECK_HOST(expert_lo >= 0 && expert_lo < expert_hi && expert_hi <= kMaxIndex);
+  CHECK_HOST(expert_hi - expert_lo == experts.unwrap()) << "the expert range is not the weight's expert count";
   CHECK_HOST(row * row_bytes.unwrap() <= kMaxIndex) << "one expert row block must be addressable with int32 offsets";
   CHECK_HOST(row * row_bytes.unwrap() % 16 == 0) << "one expert must be a multiple of 16 bytes";
   TensorMatcher({padded}).with_dtype<int32_t>().with_device(device).verify(sorted_token_ids);
@@ -105,45 +126,63 @@ void launch(
   }
   CHECK_CUDA(cudaGetLastError());
 
-  constexpr int kSharedBytes = gguf_mma::mmq_staged_shared_words<kWide>() * sizeof(int);
   const bool need_check = row % gguf_mma::kMmqY != 0;
-  auto kernel = need_check ? gguf_mma::gguf_moe_mmq_staged_iq2_s_kernel<scalar_t, kWide, true>
-                           : gguf_mma::gguf_moe_mmq_staged_iq2_s_kernel<scalar_t, kWide, false>;
-  CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
   const dim3 grid(
       static_cast<unsigned>(blocks.unwrap()), static_cast<unsigned>((row + gguf_mma::kMmqY - 1) / gguf_mma::kMmqY), 1);
   const dim3 block(gguf_mma::kWarpSize, gguf_mma::kStWarps, 1);
-  kernel<<<grid, block, kSharedBytes, stream>>>(
-      static_cast<const char*>(weight.data_ptr()),
-      static_cast<const int*>(quantized_input.data_ptr()),
-      static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
-      sorted_rows == nullptr ? nullptr : static_cast<const int32_t*>(sorted_rows->data_ptr()),
-      static_cast<const int32_t*>(expert_ids.data_ptr()),
-      static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
-      static_cast<scalar_t*>(output.data_ptr()),
-      static_cast<int>(k),
-      static_cast<int>(row),
-      static_cast<int>(row_bytes.unwrap()),
-      static_cast<int64_t>(row) * row_bytes.unwrap(),
-      static_cast<int>(tokens),
-      static_cast<int>(top_k),
-      static_cast<int>(tokens * top_k),
-      static_cast<int>(experts.unwrap()));
-  CHECK_CUDA(cudaGetLastError());
+  // one launch for both kernels: the same arguments in the same order
+  auto run = [&](auto kernel, const int shared_bytes) {
+    CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    kernel<<<grid, block, shared_bytes, stream>>>(
+        static_cast<const char*>(weight.data_ptr()),
+        static_cast<const int*>(quantized_input.data_ptr()),
+        static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+        sorted_rows == nullptr ? nullptr : static_cast<const int32_t*>(sorted_rows->data_ptr()),
+        static_cast<const int32_t*>(expert_ids.data_ptr()),
+        static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+        static_cast<scalar_t*>(output.data_ptr()),
+        static_cast<int>(k),
+        static_cast<int>(row),
+        static_cast<int>(row_bytes.unwrap()),
+        static_cast<int64_t>(row) * row_bytes.unwrap(),
+        static_cast<int>(tokens),
+        static_cast<int>(top_k),
+        static_cast<int>(tokens * top_k),
+        static_cast<int>(expert_lo),
+        static_cast<int>(expert_hi));
+    CHECK_CUDA(cudaGetLastError());
+  };
+  if constexpr (kOwnBody) {
+    constexpr int kSharedBytes = gguf_mma::mmq_staged_shared_words<kWide>() * sizeof(int);
+    if (need_check) {
+      run(gguf_mma::gguf_moe_mmq_staged_iq2_s_kernel<scalar_t, kWide, true>, kSharedBytes);
+    } else {
+      run(gguf_mma::gguf_moe_mmq_staged_iq2_s_kernel<scalar_t, kWide, false>, kSharedBytes);
+    }
+  } else {
+    constexpr int kSharedBytes = gguf_mma::mmq_staged_types_shared_words<kQuantType, kWide>() * sizeof(int);
+    if (need_check) {
+      run(gguf_mma::gguf_moe_mmq_staged_kernel<scalar_t, kQuantType, kWide, true>, kSharedBytes);
+    } else {
+      run(gguf_mma::gguf_moe_mmq_staged_kernel<scalar_t, kQuantType, kWide, false>, kSharedBytes);
+    }
+  }
 }
 
 }  // namespace gguf_mmq_staged_detail
 
-/// \brief Project the routes of `moe_align_block_size` through packed IQ2_S experts with int8 MMA.
+/// \brief Project the routes of `moe_align_block_size` through packed GGUF experts with int8 MMA.
 /// \param input Activations [tokens, K]; route s reads row s / top_k (top_k = 1 for the down projection).
-/// \param weight Packed experts [E, N, K / 256 * 82].
+/// \param weight Packed experts [E, N, row_bytes], row_bytes = row header + K / 256 * block bytes.
 /// \param sorted_token_ids Route ids grouped per expert in blocks of kWide; ids >= tokens * top_k pad.
 /// \param expert_ids Expert of each block; negative blocks are skipped. Its size bounds the grid.
 /// \param num_tokens_post_padded int32[>=1]; blocks at or past it are skipped on the device.
 /// \param output [tokens * top_k, N]; only the rows of valid routes are written (a caller that reads the
 ///        others zero-fills it first).
 /// \param quantized_input Private scratch, int32 [K / 128, tokens, 36].
-template <typename scalar_t, int kQuantType, int kWide>
+/// \param expert_lo, expert_hi The experts `weight` holds: expert e sits at index e - expert_lo and a
+///        block of an expert outside the range is skipped (0 and E for a layer of one type).
+template <typename scalar_t, int kQuantType, int kWide, bool kGeneric>
 void gguf_moe_mmq_staged(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
@@ -154,8 +193,10 @@ void gguf_moe_mmq_staged(
     tvm::ffi::TensorView quantized_input,
     int64_t top_k,
     int64_t row,
-    int64_t tokens) {
-  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide>(
+    int64_t tokens,
+    int64_t expert_lo,
+    int64_t expert_hi) {
+  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide, kGeneric>(
       input,
       weight,
       sorted_token_ids,
@@ -167,13 +208,15 @@ void gguf_moe_mmq_staged(
       nullptr,
       top_k,
       row,
-      tokens);
+      tokens,
+      expert_lo,
+      expert_hi);
 }
 
 /// \brief The same projection into a compact output: sorted column c is written to row sorted_rows[c].
 /// \param sorted_rows int32, aligned with sorted_token_ids; read for the valid routes only.
 /// \param output [rows, N] for any row count; the caller sizes it for the rows it mapped.
-template <typename scalar_t, int kQuantType, int kWide>
+template <typename scalar_t, int kQuantType, int kWide, bool kGeneric>
 void gguf_moe_mmq_staged_rows(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
@@ -185,8 +228,10 @@ void gguf_moe_mmq_staged_rows(
     tvm::ffi::TensorView quantized_input,
     int64_t top_k,
     int64_t row,
-    int64_t tokens) {
-  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide>(
+    int64_t tokens,
+    int64_t expert_lo,
+    int64_t expert_hi) {
+  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide, kGeneric>(
       input,
       weight,
       sorted_token_ids,
@@ -198,7 +243,9 @@ void gguf_moe_mmq_staged_rows(
       nullptr,
       top_k,
       row,
-      tokens);
+      tokens,
+      expert_lo,
+      expert_hi);
 }
 
 /// \brief The projection of a compact input: only the first row_count[0] rows of `input` hold activations.
@@ -206,7 +253,7 @@ void gguf_moe_mmq_staged_rows(
 /// \param sorted_token_ids The input (and output) row of each sorted column; an id outside [0, tokens) pads.
 /// \param row_count int32 [1] on the device: the rows the activation quantisation covers; every valid id is below it.
 /// \param output [tokens, N]; only the rows of valid ids are written.
-template <typename scalar_t, int kQuantType, int kWide>
+template <typename scalar_t, int kQuantType, int kWide, bool kGeneric>
 void gguf_moe_mmq_staged_counted(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
@@ -218,8 +265,10 @@ void gguf_moe_mmq_staged_counted(
     tvm::ffi::TensorView row_count,
     int64_t top_k,
     int64_t row,
-    int64_t tokens) {
-  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide>(
+    int64_t tokens,
+    int64_t expert_lo,
+    int64_t expert_hi) {
+  gguf_mmq_staged_detail::launch<scalar_t, kQuantType, kWide, kGeneric>(
       input,
       weight,
       sorted_token_ids,
@@ -231,7 +280,9 @@ void gguf_moe_mmq_staged_counted(
       &row_count,
       top_k,
       row,
-      tokens);
+      tokens,
+      expert_lo,
+      expert_hi);
 }
 
 }  // namespace sglang
