@@ -228,11 +228,11 @@ class TestColdCallGPU(CustomTestCase):
     def test_iq2s_iq3ks(self):
         layer = self._check((("iq2s", IQ2_S, 14), ("iq3ks", IQ3_KS, 6)))
         self.assertEqual(
-            hc.select_cold_group_paths(6, layer.groups), (("vecm", 4), ("vec", 0))
+            hc.select_cold_group_paths(6, layer.groups), (("vecm", 4), ("vecm", 4))
         )
         self.assertEqual(
             hc.select_cold_group_paths(150, layer.groups),
-            (("staged", 64), ("mmq", 16)),
+            (("staged", 64), ("staged", 64)),
         )
         self.assertEqual(layer.decode_align_block(6), 4)
 
@@ -243,14 +243,15 @@ class TestColdCallGPU(CustomTestCase):
         self._check((("iq3ks", IQ3_KS, 8), ("q40", Q4_0, 6)))
 
     def test_iq2s_after_another_type(self):
-        # IQ2_S's fast paths take no expert range yet: off slot 0 the layer runs its
-        # groups one after the other where IQ2_S takes one of them
+        # every fast path takes the expert range: IQ2_S keeps its kernels off slot 0
         layer = self._check((("iq3ks", IQ3_KS, 6), ("iq2s", IQ2_S, 10)))
         self.assertEqual(
             hc.select_cold_group_paths(1, layer.groups), (("vec", 0), ("vec", 0))
         )
-        self.assertIsNone(hc.select_cold_group_paths(6, layer.groups))
-        self.assertEqual(layer.decode_align_block(6), 0)
+        self.assertEqual(
+            hc.select_cold_group_paths(6, layer.groups), (("vecm", 4), ("vecm", 4))
+        )
+        self.assertEqual(layer.decode_align_block(6), 4)
 
     def test_group_without_routes(self):
         self._check(

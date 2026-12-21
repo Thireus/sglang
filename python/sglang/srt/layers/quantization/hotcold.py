@@ -1188,7 +1188,7 @@ class _SlotOffsetCollector:
 # (expert_range, out). A group whose slots start above 0 runs on these only; the first
 # group (slots from 0) may take any path, its kernel's own expert count being the end
 # of its range.
-_RANGE_PATHS = frozenset({"vec", "mmq"})
+_RANGE_PATHS = frozenset({"vec", "vecm", "mmq", "wide", "staged"})
 
 
 def _group_path(tokens: int, w13_type: int, w2_type: int, kernel=None) -> tuple:
