@@ -3,6 +3,7 @@
 # Adapted from: https://github.com/vllm-project/vllm/blob/ab3e80042eac24dd362408e6d63ad98768046359/vllm/model_executor/layers/quantization/gguf.py
 from __future__ import annotations
 
+import functools
 import logging
 import warnings
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -31,7 +32,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import get_device_capability, is_cuda, is_hip, is_musa, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -56,8 +57,13 @@ if _is_cuda:
 
     from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
     from sglang.kernels.ops.moe.gguf_moe_mmq import (
+        GGUF_MOE_MMQ_CLASSIC_TYPES,
         GGUF_MOE_MMQ_TYPES,
         _jit_gguf_moe_mmq_module,
+        gguf_mmq_matmul,
+        gguf_mmq_matmul_prepare,
+        gguf_mmq_matmul_serves,
+        gguf_mmq_matmul_serves_weight,
         gguf_moe_mmq,
         gguf_moe_mmq_block_size,
     )
@@ -71,14 +77,20 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
+        gguf_vec_rows_matmul,
+        gguf_vec_rows_prepare,
+        gguf_vec_rows_serves,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
     from sglang.kernels.ops.quantization.gguf_dequantize import (
+        GGUF_DEQUANTIZE_CLASSIC_TYPES,
         GGUF_DEQUANTIZE_TYPES,
         gguf_dequantize,
         gguf_dequantize_columns,
         gguf_dequantize_matmul,
         gguf_dequantize_reserve,
+        gguf_dequantize_scratch_holds,
+        gguf_dequantize_scratch_values,
         gguf_dequantize_warmup,
     )
 elif _is_musa:
@@ -246,22 +258,361 @@ def native_mmq_types() -> frozenset:
     return native_vec_types() & _MMQ_IK_TYPES
 
 
-# A dense layer's row limit for the types whose packed rows are long enough that one
-# dequantise and a dense matmul win before the common limit: IQ5_K and IQ6_K (176 and
-# 212 bytes a 256 values) cross over near 10 rows of input on a 5120 x 5120 matrix
-# (RTX 5090), IQ5_KS (168 bytes) near 12. Used while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
-# is not set.
-_NATIVE_VEC_DEFAULT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
+# A dense layer's row limit of the vector kernel while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
+# is not set. The dense vector kernel takes the rows of a batch in one pass over the
+# packed matrix and costs more with every row; the batched MMQ kernel unpacks the
+# matrix once a tile of rows and costs about the same from 1 to 12 rows.
+# Over the quantised matmuls of a Qwen3.8-27B decode step (merged layers, RTX 5090,
+# 17 types) a type keeps the vector kernel up to the row count where the step is the
+# shortest with every large matrix (gate and up, QKV, output, down, LM head) on one
+# kernel: IQ4_KS, all on the vector kernel against the large ones batched, 5 rows
+# 10.7 against 11.0 ms a step, 6 rows 12.5 against 11.1 ms.
+# A type not measured takes the common value.
+_NATIVE_VEC_BEFORE_MMQ_MAX_ROWS = 2
+_NATIVE_VEC_DEFAULT_MAX_ROWS = {
+    133: 6,
+    137: 3,
+    138: 3,
+    139: 5,
+    140: 3,
+    141: 3,
+    144: 5,
+    145: 2,
+    146: 4,
+    151: 6,
+    152: 4,
+    153: 4,
+    154: 4,
+    155: 4,
+    156: 3,
+    157: 3,
+    158: 4,
+}
+# A small matrix keeps the vector kernel further on every type, up to the rows of the
+# first size here that holds it: the batched kernel's call costs 7 to 9 us on a 96 x
+# 5120 matrix and 8 to 11 us on a 1024 x 5120 one. One matrix at a time (17 types, RTX
+# 5090), the calls of all types take the least time with the vector kernel up to 12
+# rows on 96 x 5120 (the batched kernel is the faster from 9 or 10 rows only on IQ2_K,
+# IQ3_K, IQ2_KS and IQ3_KS) and up to 8 on 1024 x 5120 (from 7 or 8 on the same four;
+# the vector kernel's ninth row starts a second pass). From 2048 x 5120 on the batched
+# kernel passes it near the type's own limit (from 3 rows on IQ2_KS).
+_NATIVE_VEC_SMALL_MAX_ROWS = ((96 * 5120, 12), (1024 * 5120, 8))
+# The same limit where dequantise-and-multiply follows the vector kernel (a type off
+# the batched kernel): the types whose packed rows are long enough that one
+# dequantise and a dense matmul win before the common limit, IQ5_K and IQ6_K (176 and
+# 212 bytes a 256 values, near 10 rows of input on a 5120 x 5120 matrix, RTX 5090)
+# and IQ5_KS (168 bytes, near 12).
+_NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
 
 
-def native_vec_max_rows(qweight_type: int) -> int:
+def native_vec_max_rows(
+    qweight_type: int, rows: Optional[int] = None, columns: Optional[int] = None
+) -> int:
     """Rows of input up to which a dense layer of this ik type runs the vector
     kernel: SGLANG_GGUF_NATIVE_VEC_MAX_ROWS when it is set (one limit for every
-    type), else the type's own default."""
+    type), else the type's own default, which depends on what takes the rows above:
+    the batched MMQ kernel or dequantise-and-multiply. ``rows`` and ``columns`` are
+    the matrix's, when the caller has it: before the batched kernel a small matrix
+    keeps the vector kernel further."""
     limit = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
     if limit.is_set():
         return limit.get()
-    return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+    if (
+        qweight_type in native_dense_mmq_types()
+        and native_dense_mmq_max_rows(qweight_type) > 0
+    ):
+        before_mmq = _NATIVE_VEC_DEFAULT_MAX_ROWS.get(
+            int(qweight_type), _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS
+        )
+        if rows is not None and columns is not None:
+            for weights, small in _NATIVE_VEC_SMALL_MAX_ROWS:
+                if rows * columns <= weights:
+                    return max(before_mmq, small)
+        return before_mmq
+    return _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(int(qweight_type), limit.get())
+
+
+@functools.lru_cache(maxsize=None)
+def _mma_capable() -> bool:
+    """Whether the GPU runs the int8 tensor-core kernels (mma.sync, cp.async):
+    compute capability 8.0 or newer. Below it their device code traps or does not
+    build, and a type keeps the kernels it had. Asked at the first call, not at
+    import: a host without a GPU imports this module too."""
+    if not _is_cuda:
+        return False
+    major, minor = get_device_capability()
+    return major is not None and (major, minor) >= (8, 0)
+
+
+# The types a dense layer may run on the batched MMQ kernel: the kernel's own table
+# says which (a type gains the route with its entry there), the switch which are in use.
+_MMQ_DENSE_TYPES = frozenset(GGUF_MOE_MMQ_TYPES) if _is_cuda else frozenset()
+# The first row count of that route for a type with no vector kernel of the kind
+# above (such a type keeps its other paths below it), and the last one per type
+# where it is not SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS. A type with a vector kernel
+# takes MMQ from the row after the vector kernel's limit.
+_NATIVE_DENSE_MMQ_MIN_ROWS: dict = {}
+# The K family multiplies blocks of 16 values with a scale of their own: two
+# m16n8k16 products a 32 values where the other types do one m16n8k32 (ik_llama.cpp
+# re-rounds these weights into the block-32 tile instead; this kernel keeps them
+# exact). Dequantise and a bf16 matmul pass it at these row counts over the four
+# dense matrices of a Qwen3.8-27B layer (RTX PRO 6000 Blackwell; IQ4_K: 768 rows
+# 2.30 against 2.39 ms, 1024 rows 3.06 against 2.89 ms).
+_NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {
+    137: 1024,
+    138: 768,
+    139: 768,
+    140: 512,
+    141: 512,
+}
+
+
+def native_dense_mmq_types() -> frozenset:
+    """The types the batched MMQ kernel serves in a dense layer now
+    (SGLANG_GGUF_NATIVE_TYPES), none on a GPU older than sm_80."""
+    if not _MMQ_DENSE_TYPES or not _mma_capable():
+        return frozenset()
+    # imported here: the loader package imports this one
+    from sglang.srt.model_loader.gguf_ik.types import native_served_ids
+
+    return native_served_ids() & _MMQ_DENSE_TYPES
+
+
+def native_dense_mmq_max_rows(qweight_type: int) -> int:
+    """Rows of input up to which a dense layer of this type runs the batched MMQ
+    kernel: SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS when it is set (one limit for every
+    type, 0 keeps every type off it), else the type's own default."""
+    limit = envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS
+    if limit.is_set():
+        return limit.get()
+    return _NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+
+
+def native_dense_route(
+    x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
+) -> Optional[str]:
+    """The kernel a dense layer multiplies this call with straight from the packed
+    rows: "vec" (the vector kernel, up to the type's row limit), "mmq" (the batched
+    MMQ kernel, from there to its own limit), or None: the type's other paths. A
+    type is on a route when the route's kernel has it in its table, the switch
+    keeps it and the kernel takes the shapes. A classic type past its limit on the
+    batched kernel is "dequant": the matrix dequantised into the shared scratch and
+    multiplied in the activations' dtype, when the scratch (reserved at load) holds
+    the whole matrix, else it stays "mmq"; with a limit below its first row (0: the
+    batched kernel off) it keeps the earlier kernels."""
+    rows = x.shape[0]
+    if qweight_type in native_vec_types():
+        limit = native_vec_max_rows(qweight_type, qweight.shape[0], x.shape[1])
+        if (
+            rows > native_vec_max_rows(qweight_type)
+            and not envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.is_set()
+            and not gguf_mmq_matmul_serves(x, qweight, qweight_type)
+        ):
+            # a matrix the batched kernel refuses: dequantise-and-multiply follows
+            # the vector kernel, which keeps its limit before that path (a small
+            # matrix too: its larger limit holds only before the batched kernel)
+            limit = _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(
+                int(qweight_type), envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
+            )
+        if rows <= limit and gguf_a8_vec_matmul_serves(x, qweight, qweight_type):
+            return "vec"
+    if (
+        qweight_type in native_dense_mmq_types()
+        and _NATIVE_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 1) <= rows
+        and rows <= native_dense_mmq_max_rows(qweight_type)
+        and gguf_mmq_matmul_serves(x, qweight, qweight_type)
+    ):
+        return "mmq"
+    first = _CLASSIC_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 2)
+    if (
+        rows >= first
+        and qweight_type in classic_mmq_types()
+        and gguf_mmq_matmul_serves(x, qweight, qweight_type)
+    ):
+        # a classic type: the batched kernel reads the packed matrix once where the
+        # vector kernel, which keeps one row of input, reads it once a row; past the
+        # type's limit a dequantise and a matmul in the activations' dtype are faster
+        limit = classic_dense_mmq_max_rows(qweight_type)
+        if limit < first:
+            # the batched kernel off for the type: the earlier kernels, not a
+            # dequantise of the whole matrix at every batch
+            return None
+        if rows <= limit or not _classic_scratch_holds(x, qweight, qweight_type):
+            # a matrix the shared scratch does not hold whole stays on the batched
+            # kernel, which takes any batch: this route never allocates
+            return "mmq"
+        return "dequant"
+    return None
+
+
+def native_kernels_cover(qweight: torch.Tensor, qweight_type: int) -> bool:
+    """Whether every batch of a dense layer of this packed matrix runs a matmul
+    kernel of its own: the batched MMQ kernel takes the matrix and has no row limit,
+    and the vector kernel takes the rows below its first. Such a matrix is never
+    dequantised whole, so it needs no scratch."""
+    if qweight_type not in native_dense_mmq_types():
+        return False
+    if (
+        native_dense_mmq_max_rows(qweight_type)
+        < envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.default
+    ):
+        return False
+    first = _NATIVE_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 1)
+    if first > 1 and not (
+        qweight_type in native_vec_types()
+        and native_vec_max_rows(qweight_type) >= first - 1
+    ):
+        return False
+    return gguf_mmq_matmul_serves_weight(qweight, qweight_type)
+
+
+# ggml's classic types on the int8 tensor-core MoE kernel: an all-GGUF MoE layer above
+# 64 tokens runs the GGUF MoE MMQ kernel where the earlier build ran the dp4a kernel
+# (tiles of 4 tokens) for the standard and K types and the vector kernel for the
+# i-quants. Experts of whole 256-value steps only. IQ2_S, whose tiles that kernel had
+# already, is one of them.
+_CLASSIC_MMQ_TYPES = (
+    (frozenset(GGUF_MOE_MMQ_CLASSIC_TYPES) | {int(WeightType.IQ2_S)}) & MMVQ_QUANT_TYPES
+    if _is_cuda
+    else frozenset()
+)
+_CLASSIC_MMQ_MODES = ("mma", "legacy")
+
+
+def classic_mmq_types() -> frozenset:
+    """The classic types the int8 tensor-core kernels serve now: every one of them,
+    or none with SGLANG_GGUF_CLASSIC_MMQ=legacy or SGLANG_GGUF_NATIVE_TYPES=none, and
+    none on a GPU older than sm_80."""
+    if not _CLASSIC_MMQ_TYPES or not _mma_capable():
+        return frozenset()
+    mode = (envs.SGLANG_GGUF_CLASSIC_MMQ.get() or "mma").strip().lower()
+    if mode not in _CLASSIC_MMQ_MODES:
+        raise ValueError(
+            f"SGLANG_GGUF_CLASSIC_MMQ={mode!r}: one of {', '.join(_CLASSIC_MMQ_MODES)}"
+        )
+    native = (envs.SGLANG_GGUF_NATIVE_TYPES.get() or "").strip().lower()
+    if mode == "legacy" or native == "none":
+        return frozenset()
+    return _CLASSIC_MMQ_TYPES
+
+
+# Rows of input up to which a dense layer of a classic type runs the batched MMQ
+# kernel. Above, the matrix is dequantised once and multiplied in the activations'
+# dtype: the int8 products cost the same a row at every batch size, the dequantise
+# is paid once a call.
+# Measured with the matrix shapes of a 27B dense model, both routes replayed in
+# alternation, a layer's time: on an RTX 5090 the batched kernel is the faster one
+# up to 8192 rows for every type but Q2_K (at 8192 rows the dequantise route takes
+# 1.01 (IQ2_XS, IQ1_M) to 1.54 (IQ4_XS) of its time), and Q2_K crosses at about 700
+# rows; on an RTX PRO 6000 Blackwell the two routes cross at 400 rows (Q2_K) to 3200
+# (IQ1_S), at about 4096 for Q4_0 and IQ4_NL, and not within 4096 rows for IQ4_XS.
+# A type has a limit only where the dequantise route is the faster one on both, at
+# the larger of the two crossovers. A type that is not named has no limit of its
+# own: it dequantises only under SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS, and at the
+# default its layers reserve no scratch.
+_CLASSIC_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {
+    int(WeightType.Q2_K): 640,
+}
+
+
+def classic_dense_mmq_max_rows(qweight_type: int) -> int:
+    """Rows of input up to which a dense layer of a classic type runs the batched MMQ
+    kernel: SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS when it is set (one limit for every
+    type), else the type's own default."""
+    limit = envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS
+    if limit.is_set():
+        return limit.get()
+    return _CLASSIC_DENSE_MMQ_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+
+
+def _classic_dequant_limit(qweight_type: int) -> bool:
+    """Whether a dense layer of this classic type dequantises past its rows on the
+    batched kernel: the tensor-core kernels serve it and its limit there is a row
+    count from its first row on (not 0, not unset)."""
+    if qweight_type not in classic_mmq_types():
+        return False
+    limit = classic_dense_mmq_max_rows(qweight_type)
+    return (
+        _CLASSIC_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 2)
+        <= limit
+        < envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.default
+    )
+
+
+def _classic_dequant_fits(
+    qweight_type: int, rows: int, row_bytes: int, dtype: torch.dtype
+) -> bool:
+    """Whether the shared scratch can hold a classic matrix of ``rows`` packed rows of
+    ``row_bytes`` whole (SGLANG_GGUF_DEQUANT_SCRATCH_MB) and its rows are whole steps
+    of 256 values (the batched kernel's)."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    if rows <= 0 or row_bytes % type_size:
+        return False
+    columns = row_bytes // type_size * block_size
+    return (
+        columns % 256 == 0
+        and gguf_dequantize_scratch_values(rows, columns, dtype) == rows * columns
+    )
+
+
+def _classic_scratch_holds(
+    x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
+) -> bool:
+    """Whether the shared scratch of the call's device and dtype holds the whole
+    dense matrix of this classic type."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    columns = qweight.shape[1] // type_size * block_size
+    return gguf_dequantize_scratch_holds(
+        qweight.device, x.dtype, qweight.shape[0] * columns
+    )
+
+
+def _classic_whole_steps(qweight: torch.Tensor, qweight_type: int) -> bool:
+    """Whether packed rows of a classic type are whole steps of 256 values."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    return (qweight.shape[-1] // type_size * block_size) % 256 == 0
+
+
+def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -> bool:
+    """Whether the MoE MMQ kernel takes experts [E, rows, row_bytes] of a classic type
+    for ``routes`` (tokens x top_k) routes: rows of whole 256-value steps, and the
+    sizes its launcher's int32 offsets hold (gguf_moe_mmq.cuh: an expert's rows x row
+    bytes, routes x rows)."""
+    rows, row_bytes = qweight.shape[-2], qweight.shape[-1]
+    limit = 2**31 - 1
+    return (
+        _classic_whole_steps(qweight, qweight_type)
+        and rows * row_bytes <= limit
+        and routes <= limit // rows
+    )
+
+
+# A dense layer of a classic type takes the batched MMQ kernel from this many rows of
+# input (2 where a type is not named), the dense vector kernel below. The vector
+# kernel's time grows with the rows, the batched kernel's stays flat up to 16 rows: over
+# the matrices of a 27B dense layer (ffn up, ffn down and attention gate weighted 2, 1
+# and 1.3; RTX 5090, CUDA graph replays) the vector kernel is not slower up to 1 row for
+# IQ2_XXS, IQ2_XS, IQ4_NL and IQ4_XS, 2 for Q3_K to Q6_K and IQ3_XXS, 3 for Q4_0, Q8_0,
+# Q2_K, IQ1_S, IQ3_S, IQ2_S and IQ1_M, and 4 for Q4_1, Q5_0 and Q5_1. A standard or K
+# type stops at 3 all the same: the vector branch takes at most 2 rows of a matrix of
+# more than 5120 rows (mmvq_safe in fused_mul_mat_gguf).
+_CLASSIC_DENSE_MMQ_MIN_ROWS = {
+    int(WeightType.Q4_0): 3,
+    int(WeightType.Q4_1): 3,
+    int(WeightType.Q5_0): 3,
+    int(WeightType.Q5_1): 3,
+    int(WeightType.Q8_0): 3,
+    int(WeightType.Q2_K): 3,
+    int(WeightType.Q3_K): 3,
+    int(WeightType.Q4_K): 3,
+    int(WeightType.Q5_K): 3,
+    int(WeightType.Q6_K): 3,
+    int(WeightType.IQ3_XXS): 3,
+    int(WeightType.IQ1_S): 4,
+    int(WeightType.IQ3_S): 4,
+    int(WeightType.IQ2_S): 4,
+    int(WeightType.IQ1_M): 4,
+}
 
 
 def ggml_moe_get_block_size(qweight_type: int) -> int:
@@ -299,9 +650,30 @@ def fused_mul_mat_gguf(
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
         return x @ qweight.T
+    if x.dim() != 2:
+        # the kernels take a batch of rows: a 3-D input is multiplied as its rows
+        y = fused_mul_mat_gguf(x.reshape(-1, x.shape[-1]), qweight, qweight_type)
+        return y.view(*x.shape[:-1], y.shape[-1])
+    route = native_dense_route(x, qweight, qweight_type) if _is_cuda else None
+    if route == "vec":
+        # a type with a vector kernel, at a decode-size batch: multiplied straight
+        # from the packed rows
+        y = gguf_a8_vec_matmul(x, qweight, qweight_type)
+    elif route == "mmq":
+        # past the vector kernel's rows: the batched MMQ kernel, the weights
+        # unpacked once a tile of input rows and never dequantised whole
+        y = gguf_mmq_matmul(x, qweight, qweight_type)
+    elif route == "dequant":
+        # a classic type past its rows on the batched kernel: dequantised into the
+        # shared scratch, which holds the whole matrix (native_dense_route)
+        y = gguf_dequantize_matmul(x, qweight, qweight_type)
     # enable MMVQ in contiguous batching with batch_size=1
-    if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
-        y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+    elif x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
+        if _is_cuda and gguf_vec_rows_serves(x, qweight, qweight_type):
+            # the dense vector kernel: one pass over the packed weights for the rows
+            y = gguf_vec_rows_matmul(x, qweight, qweight_type)
+        else:
+            y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants)
     elif qweight_type in MMQ_QUANT_TYPES:
         y = ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
@@ -310,18 +682,9 @@ def fused_mul_mat_gguf(
         weight = dequantize_gguf_weight(qweight, qweight_type, x.dtype)
         y = x @ weight.T
     elif qweight_type in JIT_DEQUANT_TYPES:
-        if (
-            qweight_type in native_vec_types()
-            and x.shape[0] <= native_vec_max_rows(qweight_type)
-            and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
-        ):
-            # an ik type with a vector kernel, at a decode-size batch: multiplied
-            # straight from the packed rows
-            y = gguf_a8_vec_matmul(x, qweight, qweight_type)
-        else:
-            # ik types without a matmul kernel, and the batches and shapes theirs
-            # does not take: dequantize into the shared scratch
-            y = gguf_dequantize_matmul(x, qweight, qweight_type)
+        # ik types without a matmul kernel, and the batches and shapes theirs
+        # does not take: dequantize into the shared scratch
+        y = gguf_dequantize_matmul(x, qweight, qweight_type)
     else:
         # Raise an error if the quantization type is not supported.
         # Might be useful if llama.cpp adds a new quantization type.
@@ -389,12 +752,28 @@ def fused_moe_gguf(
         if part:
             native_vec, native_mmq = native_vec - part, native_mmq - part
     moe_vec = MMVQ_QUANT_TYPES | native_vec if native_vec else MMVQ_QUANT_TYPES
+    # the classic types on the same MoE MMQ kernel (experts of whole 256-value steps
+    # within the launcher's int32 bounds); both projections run on one kernel, so a
+    # type serves only when every projection of that type does: an expert width of
+    # 1408 keeps the earlier kernels
+    classic_mmq = classic_mmq_types()
+    if classic_mmq and x.shape[0] > MOE_MMQ_MIN_TOKENS:
+        pairs = ((qweight_type, w1), (qweight_type2, w2))
+        routes = x.shape[0] * topk_ids.shape[1]
+        part = {
+            t
+            for t, w in pairs
+            if t in classic_mmq and not _classic_mmq_serves(w, t, routes)
+        }
+        classic_mmq = frozenset(t for t, _ in pairs if t in classic_mmq) - part
+        native_mmq = native_mmq | classic_mmq
     out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
     if (
         qweight_type2 in MMQ_QUANT_TYPES
         and qweight_type in MMQ_QUANT_TYPES
         and x.shape[0] > 64
+        and not (qweight_type in native_mmq and qweight_type2 in native_mmq)
     ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
@@ -440,7 +819,7 @@ def fused_moe_gguf(
         and qweight_type in native_mmq
         and qweight_type2 in native_mmq
     ):
-        # ik types with a MoE MMQ kernel of their own (kernels/ops/moe/gguf_moe_mmq.py)
+        # types with a MoE MMQ kernel of their own (kernels/ops/moe/gguf_moe_mmq.py)
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
@@ -589,6 +968,44 @@ def apply_gguf_embedding(
         raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
 
 
+def _merged_ik_type(layer: torch.nn.Module) -> Optional[int]:
+    """The ik type of a merged layer (QKV, gate and up, ...) whose shards can be
+    multiplied as one matrix, else None.
+
+    That holds when every shard has the same ik type and its packed rows fill the
+    padded width (no padding bytes), and the shards lie in their output order
+    without a gap: the padded matrix is then a valid packed matrix of that type,
+    and each of its output rows is the same dot product as in the shard's own
+    call. Mixed types keep one call a shard, and so does a classic type while the
+    tensor-core kernels do not serve it (SGLANG_GGUF_CLASSIC_MMQ=legacy, a GPU
+    older than sm_80).
+    """
+    qweight = layer.qweight
+    offsets = getattr(qweight, "shard_offset_map", None)
+    shard_types = getattr(layer.qweight_type, "shard_weight_type", {})
+    shard_id = getattr(qweight, "shard_id", None)
+    if not offsets or not shard_id or isinstance(qweight, UninitializedParameter):
+        return None
+    types = {shard_types.get(idx) for idx in shard_id}
+    if len(types) != 1:
+        return None
+    qweight_type = next(iter(types))
+    if (
+        qweight_type not in JIT_DEQUANT_TYPES
+        and qweight_type not in classic_mmq_types()
+    ):
+        return None
+    cursor = 0
+    for idx in _ordered_gguf_shard_ids(shard_id):
+        start, end, size = offsets[idx]
+        if start != cursor or size != qweight.shape[1]:
+            return None
+        cursor = end
+    if cursor != qweight.shape[0]:
+        return None
+    return int(qweight_type)
+
+
 class GGUFLinearMethod(LinearMethodBase):
     """Linear method for GGUF.
 
@@ -659,6 +1076,7 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        layer.gguf_merged_type = _merged_ik_type(layer)
         self._prepare_jit_dequant(layer)
 
     def _prepare_jit_dequant(self, layer: torch.nn.Module):
@@ -678,16 +1096,67 @@ class GGUFLinearMethod(LinearMethodBase):
             tensors = [
                 (layer.qweight_type.weight_type, qweight.shape[0], qweight.shape[-1])
             ]
+        merged = getattr(layer, "gguf_merged_type", None)
+        if merged is not None:
+            # multiplied in one call (apply): the scratch holds the whole matrix
+            tensors.append((merged, qweight.shape[0], qweight.shape[-1]))
+        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
+        if _is_cuda:
+            # the dense vector kernel a decode-size batch runs on, of the ik types on
+            # their kernels and of ggml's own types: the first forward compiles nothing
+            types = {int(t[0]) for t in tensors}
+            gguf_vec_rows_prepare(
+                dtype, types & (native_vec_types() | MMVQ_QUANT_TYPES)
+            )
+        # the batched MMQ kernel of the classic types a larger batch runs on
+        for qweight_type in sorted({int(t[0]) for t in tensors} & classic_mmq_types()):
+            gguf_mmq_matmul_prepare(dtype, qweight_type)
+        # Past its limit there a classic type dequantises into the shared scratch: a
+        # linear layer's matrix that the scratch can hold whole sizes it now, before
+        # any graph capture, so that the call allocates nothing. An embedding table
+        # reserves nothing (an output head past its limit keeps the batched kernel
+        # unless the scratch already holds it), nor does a matrix larger than
+        # SGLANG_GGUF_DEQUANT_SCRATCH_MB.
+        # (a merged layer multiplies its whole matrix in one call: that one only)
+        classic = [
+            t
+            for t in (tensors[-1:] if merged is not None else tensors)
+            if t[0] not in JIT_DEQUANT_TYPES and _classic_dequant_limit(t[0])
+        ]
+        if classic:
+            gguf_dequantize_warmup(
+                dtype,
+                {t[0] for t in classic} & set(GGUF_DEQUANTIZE_CLASSIC_TYPES),
+            )
+        if not isinstance(self, GGUFEmbeddingMethod):
+            for qweight_type, rows, row_bytes in classic:
+                if _classic_dequant_fits(qweight_type, rows, row_bytes, dtype):
+                    gguf_dequantize_reserve(
+                        qweight.device,
+                        dtype,
+                        rows,
+                        gguf_dequantize_columns(qweight_type, row_bytes),
+                    )
         tensors = [t for t in tensors if t[0] in JIT_DEQUANT_TYPES]
         if not tensors:
             return
-        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
         gguf_dequantize_warmup(dtype, [t[0] for t in tensors])
         # the vector kernel of the types that have one: a decode batch compiles nothing
         for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):
             _jit_gguf_moe_vec_module(dtype, int(qweight_type))
-        # An embedding table is sized too: a tied output head multiplies with it.
+        # and the batched MMQ kernel of the types a larger batch runs on
+        for qweight_type in sorted({t[0] for t in tensors} & native_dense_mmq_types()):
+            if native_dense_mmq_max_rows(qweight_type) > 0:
+                gguf_mmq_matmul_prepare(dtype, int(qweight_type))
+        # An embedding table is sized too: a tied output head multiplies with it. A
+        # matrix whose every batch runs a kernel of its own is never dequantised
+        # whole: it reserves nothing (a call the kernels refuse sizes the scratch
+        # then).
         for qweight_type, rows, row_bytes in tensors:
+            if row_bytes == qweight.shape[-1] and native_kernels_cover(
+                qweight, qweight_type
+            ):
+                continue
             gguf_dequantize_reserve(
                 qweight.device,
                 dtype,
@@ -747,7 +1216,12 @@ class GGUFLinearMethod(LinearMethodBase):
             x = x.index_select(-1, input_index)
         shard_id = layer.qweight.shard_id
 
-        if shard_id:
+        merged_type = getattr(layer, "gguf_merged_type", None)
+        if merged_type is not None:
+            # shards of one ik type, each the padded width: the packed matrix is
+            # one matrix of that type, and one call gives the concatenated output
+            out = fused_mul_mat_gguf(x, layer.qweight, merged_type)
+        elif shard_id:
             # dequantize shard weights respectively
             shard_id = _ordered_gguf_shard_ids(shard_id)
             qweight = layer.qweight
@@ -843,22 +1317,44 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Build the MoE kernels of the layer's ik types that have them, before any
-        forward or graph capture (the classic types' kernels build at first use)."""
+        """Build the MoE kernels of the layer's types that have them, before any
+        forward or graph capture: the ik types' vector and MMQ kernels, and the MMQ
+        kernel of the classic types the tensor-core kernels serve when every
+        projection of the layer runs on it (the classic types' vector kernels build
+        at first use)."""
         types = set()
-        for name in ("w13_qweight_type", "w2_qweight_type"):
-            param = getattr(layer, name, None)
+        weights = []
+        for name in ("w13", "w2"):
+            param = getattr(layer, f"{name}_qweight_type", None)
             if param is not None:
-                types.add(int(getattr(param, "weight_type", 0)))
+                qweight_type = int(getattr(param, "weight_type", 0))
+                types.add(qweight_type)
+                weights.append((qweight_type, getattr(layer, f"{name}_qweight", None)))
         qweight = getattr(layer, "w13_qweight", None)
         if qweight is None or isinstance(qweight, UninitializedParameter):
             return
-        if not qweight.is_cuda or not types & native_vec_types():
+        if not qweight.is_cuda:
             return
         dtype = torch.bfloat16
         for qweight_type in sorted(types & native_vec_types()):
             _jit_gguf_moe_vec_module(dtype, qweight_type)
-        if types <= native_mmq_types():
+        # above 64 tokens the layer runs the MoE MMQ kernel when every projection's
+        # type has one there: an ik type, or a classic type with experts of whole
+        # 256-value steps
+        classic = classic_mmq_types()
+        if classic and types & classic:
+            classic = frozenset(
+                t
+                for t in types & classic
+                if all(
+                    w is not None
+                    and not isinstance(w, UninitializedParameter)
+                    and _classic_whole_steps(w, t)
+                    for u, w in weights
+                    if u == t
+                )
+            )
+        if types and types <= native_mmq_types() | classic:
             for qweight_type in sorted(types):
                 _jit_gguf_moe_mmq_module(
                     dtype, qweight_type, gguf_moe_mmq_block_size(qweight_type)

@@ -20,16 +20,23 @@ quantize_q8_1(const scalar_t* __restrict__ x, void* __restrict__ vy, const int k
 
   const float xi = ix < kx ? static_cast<float>(x[iy * kx + ix]) : 0.0f;
   float amax = fabsf(xi);
-  float sum = xi;
 
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1) {
     amax = fmaxf(amax, SGLANG_SHFL_XOR_SYNC_WIDTH(uint32_t(-1), amax, mask, 32));
-    sum += SGLANG_SHFL_XOR_SYNC_WIDTH(uint32_t(-1), sum, mask, 32);
   }
 
   const float d = amax / 127;
   const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+  // The block's sum as the dot products use it, against products of the 8-bit values: d times
+  // the sum of those values (as ik_llama.cpp's quantize_q8_1, ggml-cuda/quantize.cu), not the
+  // sum of the activations before rounding.
+  float sum = q;
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    sum += SGLANG_SHFL_XOR_SYNC_WIDTH(uint32_t(-1), sum, mask, 32);
+  }
 
   y[ib].qs[iqs] = q;
 
@@ -38,7 +45,7 @@ quantize_q8_1(const scalar_t* __restrict__ x, void* __restrict__ vy, const int k
   }
 
   y[ib].ds.x = __float2half(d);
-  y[ib].ds.y = __float2half(sum);
+  y[ib].ds.y = __float2half(d * sum);
 }
 
 template <typename scalar_t>

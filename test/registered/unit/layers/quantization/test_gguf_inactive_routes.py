@@ -1,13 +1,17 @@
 """GGUF expert kernels drop inactive routes during padded graph replay."""
 
+import os
 import unittest
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
-from gguf import GGMLQuantizationType, dequantize, quantize
+from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, dequantize, quantize
 
+from sglang.kernels.ops.moe import gguf_moe_vec
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
@@ -68,6 +72,18 @@ class TestGgufInactiveRoutes(CustomTestCase):
         return packed, dense
 
     @staticmethod
+    def _padded_weight(rng, shape, quant_type):
+        # The dp4a kernel reads Q4_0 rows in steps of 256 values, so past the end of a
+        # row off that step: into the next row, and after the last row past the
+        # tensor. SGLang's MoE parameters have no padded tail (ggml's tensors do), so
+        # main's dp4a path reads past the last expert's last row there too. Zeros
+        # past the end here keep that read finite.
+        qweight = quantize(rng.normal(0, 0.03, shape).astype(np.float32), quant_type)
+        storage = torch.zeros(qweight.size + 256, dtype=torch.uint8, device="cuda")
+        storage[: qweight.size].copy_(torch.from_numpy(qweight.reshape(-1).copy()))
+        return storage[: qweight.size].view(qweight.shape)
+
+    @staticmethod
     def _method(packed, quant_type, *, global_experts=4):
         method = GGUFMoEMethod(GGUFConfig())
         layer = torch.nn.Module()
@@ -96,9 +112,14 @@ class TestGgufInactiveRoutes(CustomTestCase):
         return method, layer, StandardDispatcher(config)
 
     @staticmethod
-    def _q8_1_matmul(inputs, weight, packed_weight, quant_type):
+    def _q8_1_matmul(inputs, weight, packed_weight, quant_type, input_sum=True):
         # GGUF GEMMs quantize each 32 input values to Q8_1, including an FP16
         # scale and input sum. CUDA roundf rounds halfway values away from zero.
+        # input_sum=False: the block sum is the scale times the sum of the codes
+        # (this tree's quantize_q8_1, up to the half it is stored in) or the int8
+        # tensor-core MoE kernel applies Q4_0's zero point to the 8-bit values it
+        # multiplies; input_sum=True: a prebuilt library from before this tree's
+        # quantize_q8_1.cuh, which stores the sum of the inputs before rounding.
         blocks = inputs.float().unflatten(-1, (-1, 32))
         amax = blocks.abs().amax(dim=-1, keepdim=True)
         # A scalar divisor lets PyTorch multiply by its rounded reciprocal,
@@ -110,7 +131,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
         result = torch.einsum(
             "...bi,...nbi->...n", quantized, weight.unflatten(-1, (-1, 32))
         )
-        if quant_type == GGMLQuantizationType.Q4_0:
+        if input_sum and quant_type == GGMLQuantizationType.Q4_0:
             # Q4_0 subtracts its zero point using the original FP16 input sum,
             # rather than summing the dequantized Q8_1 codes.
             weight_scale = (
@@ -125,14 +146,16 @@ class TestGgufInactiveRoutes(CustomTestCase):
         return result.to(inputs.dtype)
 
     @classmethod
-    def _reference(cls, hidden, logits, dense, packed, quant_type):
+    def _reference(cls, hidden, logits, dense, packed, quant_type, input_sum=True):
         weights, ids = logits.float().softmax(dim=-1).topk(2, dim=-1)
         projected = cls._q8_1_matmul(
-            hidden.unsqueeze(1), dense[0][ids], packed[0][ids], quant_type
+            hidden.unsqueeze(1), dense[0][ids], packed[0][ids], quant_type, input_sum
         )
         gate, up = projected.float().chunk(2, dim=-1)
         activated = (torch.nn.functional.silu(gate) * up).to(hidden.dtype)
-        down = cls._q8_1_matmul(activated, dense[1][ids], packed[1][ids], quant_type)
+        down = cls._q8_1_matmul(
+            activated, dense[1][ids], packed[1][ids], quant_type, input_sum
+        )
         weighted = (down.float() * weights.unsqueeze(-1)).to(hidden.dtype)
         return weighted.sum(dim=1).float()
 
@@ -145,13 +168,22 @@ class TestGgufInactiveRoutes(CustomTestCase):
     @torch.inference_mode()
     def test_padded_graph_replay_matches_unpadded_experts(self):
         """Changing the live count must zero dropped GGUF routes on every replay."""
-        for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
-            packed, dense = self._weights(quant_type)
-            for tokens, partial in ((64, 48), (65, 48), (96, 71)):
-                with self.subTest(quant_type=quant_type, tokens=tokens):
-                    self._check_graph(packed, dense, quant_type, tokens, partial)
+        # above 64 tokens: the int8 tensor-core MoE kernel ("mma"), or the dp4a
+        # kernel with SGLANG_GGUF_CLASSIC_MMQ=legacy
+        for mode in ("mma", "legacy"):
+            for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
+                packed, dense = self._weights(quant_type)
+                for tokens, partial in ((64, 48), (65, 48), (96, 71)):
+                    with (
+                        self.subTest(mode=mode, quant_type=quant_type, tokens=tokens),
+                        envs.SGLANG_GGUF_CLASSIC_MMQ.override(mode),
+                        envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+                    ):
+                        self._check_graph(
+                            packed, dense, quant_type, tokens, partial, mode
+                        )
 
-    def _check_graph(self, packed, dense, quant_type, tokens, partial):
+    def _check_graph(self, packed, dense, quant_type, tokens, partial, mode):
         method, layer, dispatcher = self._method(packed, quant_type)
         topk = TopK(
             top_k=2, layer_id=0, renormalize=False, allow_routed_experts_capture=False
@@ -188,13 +220,15 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 return dispatcher.combine(combined), routes.topk_ids
 
         native_outputs = []
-        native_mmq = gguf_runtime.ggml_moe_a8
+        # the tensor-core kernel takes its block size last, the dp4a kernel's is 4
+        provider_name = "gguf_moe_mmq" if mode == "mma" else "ggml_moe_a8"
+        native_mmq = getattr(gguf_runtime, provider_name)
 
         def record_mmq_outputs(*args, **kwargs):
             if not torch.cuda.is_current_stream_capturing():
                 # Fail before native dispatch if a slack block can index expert E.
                 self.assertTrue(bool((args[3] < args[1].shape[0]).all()))
-                used_blocks = args[4].item() // 4
+                used_blocks = args[4].item() // (args[9] if mode == "mma" else 4)
                 self.assertTrue(bool((args[3][used_blocks:] == -1).all()))
             result = native_mmq(*args, **kwargs)
             if torch.cuda.is_current_stream_capturing():
@@ -204,7 +238,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
         # Observe the real provider's returned buffers without replacing its
         # computation. Poisoning them makes a skipped MMQ store deterministic.
         observe_mmq = (
-            patch.object(gguf_runtime, "ggml_moe_a8", record_mmq_outputs)
+            patch.object(gguf_runtime, provider_name, record_mmq_outputs)
             if tokens > 64
             else nullcontext()
         )
@@ -234,8 +268,19 @@ class TestGgufInactiveRoutes(CustomTestCase):
             self.assertTrue((ids[live:] == -1).all().item())
             self.assertEqual(torch.count_nonzero(output[live:]).item(), 0)
             if live:
+                # up to 64 tokens the vector kernel of this tree runs, above them the
+                # tensor-core kernel (mma) or the prebuilt library's MMQ kernel
+                # (legacy), whose block sum is this tree's only when the library is
+                # built from it (SGLANG_TEST_GGUF_AOT_Q8=1)
                 expected = self._reference(
-                    base_hidden[:live], base_logits[:live], dense, packed, quant_type
+                    base_hidden[:live],
+                    base_logits[:live],
+                    dense,
+                    packed,
+                    quant_type,
+                    input_sum=tokens > 64
+                    and mode == "legacy"
+                    and not os.environ.get("SGLANG_TEST_GGUF_AOT_Q8"),
                 )
                 self.assertGreater(expected.abs().max().item(), 1e-3)
                 torch.testing.assert_close(
@@ -318,6 +363,237 @@ class TestGgufInactiveRoutes(CustomTestCase):
         self.assertLessEqual(peak, budget)
 
     @torch.inference_mode()
+    def test_experts_off_the_256_step_keep_the_dp4a_kernel(self):
+        """Above 64 tokens a classic type runs the tensor-core MoE kernel only when
+        every projection of that type is whole steps of 256 values: an expert width
+        (128, 1408) or a hidden size off that step keeps the dp4a kernel."""
+        rng = np.random.default_rng(1408)
+        generator = torch.Generator(device="cuda").manual_seed(1408)
+        experts, top_k = 4, 2
+
+        def observe(name, calls):
+            kernel = getattr(gguf_runtime, name)
+
+            def call(*args, **kwargs):
+                calls.append(name)
+                return kernel(*args, **kwargs)
+
+            return patch.object(gguf_runtime, name, call)
+
+        for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
+            for hidden, width in ((256, 128), (256, 1408), (1408, 256), (256, 512)):
+                whole = hidden % 256 == 0 and width % 256 == 0
+                shapes = ((experts, 2 * width, hidden), (experts, hidden, width))
+                packed = [self._padded_weight(rng, s, quant_type) for s in shapes]
+                for tokens in (65, 300):
+                    with self.subTest(
+                        quant_type=quant_type, hidden=hidden, width=width, tokens=tokens
+                    ):
+                        x = torch.randn(
+                            tokens, hidden, generator=generator, device="cuda"
+                        ).half()
+                        scores = torch.rand(
+                            tokens, experts, generator=generator, device="cuda"
+                        )
+                        ids = scores.argsort(dim=1)[:, :top_k].to(torch.int32)
+                        weights = torch.rand(
+                            tokens, top_k, generator=generator, device="cuda"
+                        )
+                        args = (x, *packed, weights, ids.contiguous())
+                        calls = []
+                        with (
+                            envs.SGLANG_GGUF_CLASSIC_MMQ.override("mma"),
+                            envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+                            observe("ggml_moe_a8", calls),
+                            observe("gguf_moe_mmq", calls),
+                        ):
+                            got = fused_moe_gguf(*args, quant_type, quant_type, "silu")
+                        kernel = "gguf_moe_mmq" if whole else "ggml_moe_a8"
+                        self.assertEqual(calls, [kernel, kernel])
+                        self.assertTrue(torch.isfinite(got).all().item())
+                        self.assertGreater(got.abs().max().item(), 1e-3)
+                        if whole:
+                            continue
+                        # the earlier kernel's own bits
+                        with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                            legacy = fused_moe_gguf(
+                                *args, quant_type, quant_type, "silu"
+                            )
+                        torch.testing.assert_close(got, legacy, rtol=0, atol=0)
+
+    def test_classic_mmq_admission_holds_the_launchers_int32_bounds(self):
+        """The tensor-core MoE launcher refuses routes x rows, or an expert's rows x
+        row bytes, past int32 offsets; the admission refuses the same shapes, so such
+        a layer keeps the earlier kernels instead of raising."""
+        quant_type = int(GGMLQuantizationType.Q4_0)
+        # 4096 rows of 256 values (8 blocks of 18 bytes)
+        w = torch.empty((1, 4096, 144), dtype=torch.uint8)
+        limit = (2**31 - 1) // 4096
+        self.assertTrue(gguf_runtime._classic_mmq_serves(w, quant_type, limit))
+        self.assertFalse(gguf_runtime._classic_mmq_serves(w, quant_type, limit + 1))
+        tall = torch.empty((1, 1, 144), dtype=torch.uint8)
+        tall = tall.expand(1, (2**31 - 1) // 144 + 1, 144)
+        self.assertFalse(gguf_runtime._classic_mmq_serves(tall, quant_type, 1))
+        self.assertTrue(gguf_runtime._classic_mmq_serves(tall[:, :-1], quant_type, 1))
+
+    def test_classic_types_keep_the_dp4a_kernel_below_sm80(self):
+        """Below compute capability 8.0 the int8 tensor-core code traps or does not
+        build: a classic MoE layer above 64 tokens keeps the dp4a kernel and its bits,
+        and a dense layer never takes the batched MMQ kernel."""
+        rng = np.random.default_rng(80)
+        generator = torch.Generator(device="cuda").manual_seed(80)
+        experts, top_k, tokens = 4, 2, 96
+        quant_type = GGMLQuantizationType.Q4_0
+        shapes = ((experts, 512, 256), (experts, 256, 256))
+        packed = [self._padded_weight(rng, s, quant_type) for s in shapes]
+        x = torch.randn(tokens, 256, generator=generator, device="cuda").half()
+        scores = torch.rand(tokens, experts, generator=generator, device="cuda")
+        ids = scores.argsort(dim=1)[:, :top_k].to(torch.int32).contiguous()
+        weights = torch.rand(tokens, top_k, generator=generator, device="cuda")
+        args = (x, *packed, weights, ids, quant_type, quant_type, "silu")
+        dense = self._padded_weight(rng, (256, 256), quant_type)
+        xd = torch.randn(20, 256, generator=generator, device="cuda").half()
+        calls = []
+
+        def observe(name):
+            kernel = getattr(gguf_runtime, name)
+
+            def call(*a, **k):
+                calls.append(name)
+                return kernel(*a, **k)
+
+            return patch.object(gguf_runtime, name, call)
+
+        self.addCleanup(gguf_runtime._mma_capable.cache_clear)
+        gguf_runtime._mma_capable.cache_clear()
+        with (
+            patch.object(gguf_runtime, "get_device_capability", return_value=(7, 5)),
+            envs.SGLANG_GGUF_CLASSIC_MMQ.override("mma"),
+            envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+            observe("ggml_moe_a8"),
+            observe("gguf_moe_mmq"),
+        ):
+            self.assertEqual(gguf_runtime.classic_mmq_types(), frozenset())
+            got = fused_moe_gguf(*args)
+            for rows in (3, 20):
+                route = gguf_runtime.native_dense_route(xd[:rows], dense, quant_type)
+                self.assertIsNone(route)
+        self.assertEqual(calls, ["ggml_moe_a8", "ggml_moe_a8"])
+        gguf_runtime._mma_capable.cache_clear()
+        with (
+            envs.SGLANG_GGUF_CLASSIC_MMQ.override("mma"),
+            envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+        ):
+            self.assertEqual(
+                gguf_runtime.native_dense_route(xd, dense, quant_type), "mmq"
+            )
+        with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+            legacy = fused_moe_gguf(*args)
+        torch.testing.assert_close(got, legacy, rtol=0, atol=0)
+
+    def test_dense_vector_kernel_is_built_at_load(self):
+        """A dense layer builds the dense vector kernel of its type when its weights
+        are loaded, so its first decode-size batch compiles nothing; with
+        SGLANG_GGUF_VEC_ROWS_PER_PASS=0 that kernel is off and nothing is built."""
+        dtype = torch.bfloat16
+        method = gguf_runtime.GGUFLinearMethod(GGUFConfig())
+        method.params_dtype = dtype
+        # one packed row of two blocks: Q4_K (ggml) and IQ4_KS (ik, a 4-byte row header)
+        for quant_type, row_bytes in ((12, 2 * 144), (144, 4 + 2 * 136)):
+            layer = SimpleNamespace(
+                qweight=torch.zeros((4, row_bytes), dtype=torch.uint8),
+                qweight_type=SimpleNamespace(weight_type=quant_type),
+            )
+            asked = []
+            with (
+                envs.SGLANG_GGUF_NATIVE_TYPES.override("all"),
+                patch.object(gguf_runtime, "gguf_mmq_matmul_prepare"),
+                patch.object(gguf_runtime, "gguf_dequantize_warmup"),
+                patch.object(gguf_runtime, "gguf_dequantize_reserve"),
+                patch.object(gguf_runtime, "_jit_gguf_moe_vec_module"),
+                patch.object(
+                    gguf_runtime,
+                    "gguf_vec_rows_prepare",
+                    lambda d, types: asked.append((d, {int(t) for t in types})),
+                ),
+            ):
+                method._prepare_jit_dequant(layer)
+            self.assertEqual(asked, [(dtype, {quant_type})], quant_type)
+        built = []
+        with (
+            envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(16),
+            patch.object(
+                gguf_moe_vec,
+                "_jit_gguf_vec_rows_module",
+                lambda d, t: built.append((d, t)),
+            ),
+        ):
+            # a type of neither table (F16) is left out
+            gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144, 1})
+            self.assertEqual(sorted(built), [(dtype, 12), (dtype, 144)])
+            gguf_moe_vec.gguf_vec_rows_prepare(torch.float64, {12})
+            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+                gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144})
+            self.assertEqual(len(built), 2)
+
+    def test_moe_mmq_kernel_of_classic_types_is_built_at_load(self):
+        """A MoE layer of classic types builds the tensor-core MMQ kernel of its types
+        when its weights are loaded, so its first batch above 64 tokens compiles
+        nothing: only when every projection runs on it (experts of whole 256-value
+        steps) and not with SGLANG_GGUF_CLASSIC_MMQ=legacy or
+        SGLANG_GGUF_NATIVE_TYPES=none."""
+        method = gguf_runtime.GGUFMoEMethod(GGUFConfig())
+
+        def layer(w13_type, w13_values, w2_type, w2_values):
+            def experts(quant_type, rows, values):
+                block_size, type_size = GGML_QUANT_SIZES[quant_type]
+                row_bytes = values // block_size * type_size
+                return torch.zeros(
+                    (2, rows, row_bytes), dtype=torch.uint8, device="cuda"
+                )
+
+            return SimpleNamespace(
+                w13_qweight=experts(w13_type, 512, w13_values),
+                w13_qweight_type=SimpleNamespace(weight_type=int(w13_type)),
+                w2_qweight=experts(w2_type, w13_values, w2_values),
+                w2_qweight_type=SimpleNamespace(weight_type=int(w2_type)),
+            )
+
+        Q = GGMLQuantizationType
+        cases = (
+            ("mma", layer(Q.Q4_K, 256, Q.Q4_K, 256), {12}),
+            ("mma", layer(Q.Q4_K, 512, Q.Q6_K, 256), {12, 14}),
+            ("mma", layer(Q.IQ2_S, 256, Q.IQ2_S, 512), {22}),
+            # a projection of 288 values a row keeps the earlier kernels
+            ("mma", layer(Q.Q4_0, 256, Q.Q4_0, 288), set()),
+            ("mma", layer(Q.Q4_K, 256, Q.Q4_0, 288), set()),
+            ("legacy", layer(Q.Q4_K, 256, Q.Q4_K, 256), set()),
+            ("none", layer(Q.Q4_K, 256, Q.Q4_K, 256), set()),
+        )
+        for mode, moe_layer, expected in cases:
+            built = []
+            with (
+                envs.SGLANG_GGUF_CLASSIC_MMQ.override(
+                    "legacy" if mode == "legacy" else "mma"
+                ),
+                envs.SGLANG_GGUF_NATIVE_TYPES.override(
+                    "none" if mode == "none" else "all"
+                ),
+                patch.object(
+                    gguf_runtime,
+                    "_jit_gguf_moe_mmq_module",
+                    lambda d, t, b: built.append((d, t, b)),
+                ),
+            ):
+                method.process_weights_after_loading(moe_layer)
+            self.assertEqual({t for _, t, _ in built}, expected, (mode, expected))
+            for dtype, quant_type, block in built:
+                self.assertEqual(dtype, torch.bfloat16)
+                self.assertEqual(
+                    block, gguf_runtime.gguf_moe_mmq_block_size(quant_type)
+                )
+
+    @torch.inference_mode()
     def test_nonlocal_routes_preserve_local_contributions(self):
         """A nonlocal slot must not erase the same token's valid expert result."""
         packed, dense = self._weights(GGMLQuantizationType.Q4_0)
@@ -351,6 +627,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 dense[0][expert],
                 packed[0][expert],
                 GGMLQuantizationType.Q4_0,
+                input_sum=False,
             )
             gate, up = projected.float().chunk(2)
             activated = (torch.nn.functional.silu(gate) * up).half()
@@ -361,6 +638,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                         dense[1][expert],
                         packed[1][expert],
                         GGMLQuantizationType.Q4_0,
+                        input_sum=False,
                     ).float()
                     * scale
                 )
@@ -404,9 +682,18 @@ class TestGgufInactiveRoutes(CustomTestCase):
             self.assertEqual(routes.data_ptr(), ids.data_ptr())
             return actual_vector(inputs, weights, routes, *args)
 
+        # Q4_0 adds a product of the Q8_1 block sum, which the prebuilt library writes
+        # with its own copy of quantize_q8_1.cuh: it gives this tree's bits only when it
+        # is built from this tree (SGLANG_TEST_GGUF_AOT_Q8=1). Without that the clamped
+        # reference of Q4_0 runs this tree's kernel; Q8_0 reads no sum.
+        own_library = bool(os.environ.get("SGLANG_TEST_GGUF_AOT_Q8"))
         for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
             packed, _ = self._weights(quant_type)
-            with patch.object(gguf_runtime, "ggml_moe_a8_vec", legacy_vector):
+            reads_sum = quant_type == GGMLQuantizationType.Q4_0
+            reference = (
+                actual_vector if reads_sum and not own_library else legacy_vector
+            )
+            with patch.object(gguf_runtime, "ggml_moe_a8_vec", reference):
                 expected = fused_moe_gguf(
                     hidden.nan_to_num(),
                     *packed,
@@ -527,6 +814,9 @@ class TestGgufInactiveRoutes(CustomTestCase):
                                     return native(projection_input, *args, **kwargs)
 
                                 with (
+                                    # the tensor-core MoE kernel is CUDA's only: on
+                                    # MUSA the classic types keep the dp4a kernel
+                                    envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"),
                                     patch.object(gguf_runtime, "_is_cuda", False),
                                     patch.object(gguf_runtime, "_is_musa", True),
                                     patch.object(

@@ -2464,6 +2464,18 @@ class Envs:
     # two projections took 1.63 ms at 1 row, 0.48 ms at 8 (RTX 5090, IQ2_S). The
     # output does not depend on it (bit-identical at 1, 2, 4, 8, 16 and 32).
     SGLANG_GGUF_MOE_VEC_ROWS_PER_BLOCK = EnvInt(8)
+    # GGUF model path: rows of input a dense matrix's vector kernel multiplies in one
+    # pass over the packed weights (decode-size batches; 1..16). A row's output does
+    # not depend on it. 0 = the MoE vector kernel with every row its own route, one
+    # pass over the weights a row, as before.
+    SGLANG_GGUF_VEC_ROWS_PER_PASS = EnvInt(16)
+    # GGUF model path: warps that share one weight row in that kernel. 0 = by the
+    # call: a matrix of up to 2**24 weights at every batch size, and one row of input
+    # on a matrix of long packed rows (4 bits a value and up), take a thread a run of values (the
+    # same products added in another order, as ik_llama.cpp's vector kernels do with
+    # their four warps a row); every other call takes one warp a weight row. 1 = one
+    # warp at every batch size: the MoE vector kernel's sums bit for bit.
+    SGLANG_GGUF_VEC_ROW_WARPS = EnvInt(0)
     # GGUF model path: the quant types served by dequantising on the GPU at every
     # call and multiplying dense (kernels/ops/quantization/gguf_dequantize.py), for
     # want of a matmul kernel of their own: Q6_0, Q8_KV, Q8_K_R8, IQ1_BN, IQ2_BN,
@@ -2497,11 +2509,38 @@ class Envs:
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
-    # input and dequantise-and-multiply above: the vector kernel costs a pass over
-    # the packed matrix a row, the dequantise path one pass and a dense matmul.
-    # While this is not set, IQ5_K and IQ6_K stop at 8 rows: their longer rows cross
-    # over earlier. Set, it is the one limit of every type.
+    # input: the vector kernel takes the rows in one pass over the packed matrix and
+    # costs more with every row. While this is not set, a type that the batched MMQ
+    # kernel takes above stops at its own limit, 2 to 6 rows (a small matrix at 8 or
+    # 12), and a type that dequantises above at this default (8 for IQ5_K, IQ6_K and
+    # IQ5_KS). Set, it is the one limit of every type.
     SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
+    # Past that limit a dense layer of a type of the GGUF MMQ kernel runs the batched
+    # form of that kernel (int8 tensor cores, straight from the packed rows) up to
+    # this many rows of input, and dequantises and multiplies above; 0: never. While
+    # this is not set, a type may have a limit of its own: the K family (blocks of 16
+    # values with their own scale) stops at 512 to 1024 rows. The classic types on that
+    # kernel (SGLANG_GGUF_CLASSIC_MMQ) follow this setting too, and Q2_K has a default
+    # of its own (640 rows); at 0 (or below a type's first row on it) they keep the
+    # earlier kernels.
+    SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS = EnvInt(1 << 30)
+    # That kernel spreads a call over the device with stream-k (equal ranges of the
+    # work, one a multiprocessor) where plain tiling (a CTA a tile) would leave
+    # multiprocessors idle: a decode batch of 16 to 64 rows on a low matrix. A tile
+    # that a range border cuts is then the fp32 sum of its parts, so the last bits of
+    # such a call depend on its shape and on the device's multiprocessor count; 0
+    # keeps plain tiling everywhere, whose bits depend on neither.
+    SGLANG_GGUF_DENSE_MMQ_STREAM_K = EnvBool(True)
+    # ggml's classic types (Q4_0 to Q8_0, Q2_K to Q6_K and the i-quants) above the
+    # vector kernel's rows: "mma" runs the int8 tensor-core kernels (a dense layer
+    # from two rows of input: the batched MMQ kernel; an all-GGUF MoE layer above 64
+    # tokens: the MoE MMQ kernel; kernels/ops/moe/gguf_moe_mmq.py), "legacy" the
+    # earlier ones (the dp4a kernels in tiles of 4 rows of input for the standard
+    # and K types, a dequantise of the whole matrix or the vector kernel for the
+    # i-quants). SGLANG_GGUF_NATIVE_TYPES=none is "legacy" too. The tensor-core
+    # kernels apply a type's offset to the 8-bit activations they multiply, the
+    # dp4a kernels to the unrounded ones, so the two do not give the same bits.
+    SGLANG_GGUF_CLASSIC_MMQ = EnvStr("mma")
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in
