@@ -259,22 +259,39 @@ def native_mmq_types() -> frozenset:
     return native_vec_types() & _MMQ_IK_TYPES
 
 
-# A dense layer's row limit for the types whose packed rows are long enough that one
-# dequantise and a dense matmul win before the common limit: IQ5_K and IQ6_K (176 and
-# 212 bytes a 256 values) cross over near 10 rows of input on a 5120 x 5120 matrix
-# (RTX 5090), IQ5_KS (168 bytes) near 12. Used while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
-# is not set.
-_NATIVE_VEC_DEFAULT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
+# A dense layer's row limit of the vector kernel while SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
+# is not set. The vector kernel reads the packed matrix once a row of input, the
+# batched MMQ kernel unpacks it once a tile of rows: over the four dense matrices of
+# a Qwen3.8-27B layer the batched kernel is the faster from 3 rows of input on, from
+# 2 rows on IQ5_K, IQ6_K, IQ5_KS, IQ4_KT, Q6_0 and Q8_KV and from 4 on IQ2_K (RTX
+# PRO 6000 Blackwell; IQ4_KS, a layer: 4 rows 0.20 against 0.17 ms, 16 rows 0.71
+# against 0.17 ms).
+_NATIVE_VEC_BEFORE_MMQ_MAX_ROWS = 2
+_NATIVE_VEC_DEFAULT_MAX_ROWS = {133: 1, 137: 3, 140: 1, 141: 1, 151: 1, 152: 1, 155: 1}
+# The same limit where dequantise-and-multiply follows the vector kernel (a type off
+# the batched kernel): the types whose packed rows are long enough that one
+# dequantise and a dense matmul win before the common limit, IQ5_K and IQ6_K (176 and
+# 212 bytes a 256 values, near 10 rows of input on a 5120 x 5120 matrix, RTX 5090)
+# and IQ5_KS (168 bytes, near 12).
+_NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS = {140: 8, 141: 8, 152: 8}
 
 
 def native_vec_max_rows(qweight_type: int) -> int:
     """Rows of input up to which a dense layer of this ik type runs the vector
     kernel: SGLANG_GGUF_NATIVE_VEC_MAX_ROWS when it is set (one limit for every
-    type), else the type's own default."""
+    type), else the type's own default, which depends on what takes the rows above:
+    the batched MMQ kernel or dequantise-and-multiply."""
     limit = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS
     if limit.is_set():
         return limit.get()
-    return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(int(qweight_type), limit.get())
+    if (
+        qweight_type in native_dense_mmq_types()
+        and native_dense_mmq_max_rows(qweight_type) > 0
+    ):
+        return _NATIVE_VEC_DEFAULT_MAX_ROWS.get(
+            int(qweight_type), _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS
+        )
+    return _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(int(qweight_type), limit.get())
 
 
 @functools.lru_cache(maxsize=None)
@@ -297,7 +314,19 @@ _MMQ_DENSE_TYPES = frozenset(GGUF_MOE_MMQ_TYPES) if _is_cuda else frozenset()
 # where it is not SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS. A type with a vector kernel
 # takes MMQ from the row after the vector kernel's limit.
 _NATIVE_DENSE_MMQ_MIN_ROWS: dict = {}
-_NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {}
+# The K family multiplies blocks of 16 values with a scale of their own: two
+# m16n8k16 products a 32 values where the other types do one m16n8k32 (ik_llama.cpp
+# re-rounds these weights into the block-32 tile instead; this kernel keeps them
+# exact). Dequantise and a bf16 matmul pass it at these row counts over the four
+# dense matrices of a Qwen3.8-27B layer (RTX PRO 6000 Blackwell; IQ4_K: 512 rows
+# 1.70 against 1.76 ms, 1024 rows 3.34 against 2.88 ms).
+_NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {
+    137: 768,
+    138: 512,
+    139: 512,
+    140: 384,
+    141: 512,
+}
 
 
 def native_dense_mmq_types() -> frozenset:
@@ -330,12 +359,20 @@ def native_dense_route(
     type is on a route when the route's kernel has it in its table, the switch
     keeps it and the kernel takes the shapes."""
     rows = x.shape[0]
-    if (
-        qweight_type in native_vec_types()
-        and rows <= native_vec_max_rows(qweight_type)
-        and gguf_a8_vec_matmul_serves(x, qweight, qweight_type)
-    ):
-        return "vec"
+    if qweight_type in native_vec_types():
+        limit = native_vec_max_rows(qweight_type)
+        if (
+            rows > limit
+            and not envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.is_set()
+            and not gguf_mmq_matmul_serves(x, qweight, qweight_type)
+        ):
+            # a matrix the batched kernel refuses: dequantise-and-multiply follows
+            # the vector kernel, which keeps its limit before that path
+            limit = _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(
+                int(qweight_type), envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
+            )
+        if rows <= limit and gguf_a8_vec_matmul_serves(x, qweight, qweight_type):
+            return "vec"
     if (
         qweight_type in native_dense_mmq_types()
         and _NATIVE_DENSE_MMQ_MIN_ROWS.get(int(qweight_type), 1) <= rows

@@ -756,10 +756,14 @@ class TestGgufMoeIkNative(CustomTestCase):
             name = T.by_id(qtype).name
             self.assertIn(qtype, layer.native_vec_types())
             self.assertIn(qtype, layer.native_mmq_types())
-            # the type's own row limit while the variable is not set (IQ5_K, IQ6_K and
-            # IQ5_KS stop at 8 rows); set, the variable is the limit of every type
+            # the type's own row limit while the variable is not set: 2 rows before the
+            # batched MMQ kernel (1 for the types of the table); where
+            # dequantise-and-multiply follows, the earlier ones (IQ5_K, IQ6_K and IQ5_KS
+            # stop at 8 rows); set, the variable is the limit of every type
             limit = layer.native_vec_max_rows(qtype)
-            self.assertEqual(limit, 8 if qtype in (140, 141, 152) else common)
+            self.assertEqual(limit, layer._NATIVE_VEC_DEFAULT_MAX_ROWS.get(qtype, 2))
+            self.assertIn(limit, (1, 2, 3))
+            earlier = 8 if qtype in (140, 141, 152) else common
             with envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.override(12):
                 self.assertEqual(layer.native_vec_max_rows(qtype), 12)
             w = packed_rows(qtype, (256,), HIDDEN, gen)
@@ -782,9 +786,10 @@ class TestGgufMoeIkNative(CustomTestCase):
                     gguf_mmq_matmul(above, w, qtype),
                 )
             )
-            for cap in (limit + 1, limit, 0):
+            for cap in (limit + 1, limit):
                 with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(cap):
                     self.assertEqual(layer.native_dense_mmq_max_rows(qtype), cap)
+                    self.assertEqual(layer.native_vec_max_rows(qtype), limit)
                     served = gguf_mmq_matmul if cap > limit else gguf_dequantize_matmul
                     self.assertTrue(
                         torch.equal(
@@ -792,6 +797,36 @@ class TestGgufMoeIkNative(CustomTestCase):
                             served(above, w, qtype),
                         )
                     )
+            # the batched kernel off: the vector kernel up to its earlier limit, then
+            # dequantise-and-multiply
+            with envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.override(0):
+                self.assertEqual(layer.native_vec_max_rows(qtype), earlier)
+                big = torch.randn(earlier + 1, HIDDEN, generator=gen, device="cuda")
+                big = big.bfloat16()
+                for rows, served in (
+                    (above, gguf_a8_vec_matmul),
+                    (big[:earlier].contiguous(), gguf_a8_vec_matmul),
+                    (big, gguf_dequantize_matmul),
+                ):
+                    self.assertTrue(
+                        torch.equal(
+                            layer.fused_mul_mat_gguf(rows, w, qtype),
+                            served(rows, w, qtype),
+                        )
+                    )
+            # a row limit of the type's own on the batched kernel (the K family)
+            own = layer._NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS.get(qtype)
+            self.assertEqual(
+                layer.native_dense_mmq_max_rows(qtype),
+                own or envs.SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS.default,
+            )
+            if own:
+                big = torch.randn(own + 1, HIDDEN, generator=gen, device="cuda")
+                big = big.bfloat16()
+                self.assertEqual(
+                    layer.native_dense_route(big[:own].contiguous(), w, qtype), "mmq"
+                )
+                self.assertIsNone(layer.native_dense_route(big, w, qtype))
             # a GGUF linear layer of the type: the load hook builds the kernel, a decode
             # batch runs it
             from sglang.srt.layers.linear import ReplicatedLinear
@@ -1280,6 +1315,33 @@ class TestGgufMoeIkNative(CustomTestCase):
         )
         self.assertFalse(gguf_mmq_matmul_serves(x, tall, qtype))
         self.assertTrue(gguf_mmq_matmul_serves(x, tall[: 65535 * 128], qtype))
+
+    @torch.inference_mode()
+    def test_vector_limit_of_a_matrix_the_batched_kernel_refuses(self):
+        """A matrix the batched kernel refuses keeps the vector kernel up to the limit
+        it has before dequantise-and-multiply (16 rows, 8 for IQ5_K, IQ6_K and
+        IQ5_KS), not the one it has before the batched kernel."""
+        from unittest import mock
+
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(173)
+        common = envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.get()
+        for qtype in TYPES:
+            w = packed_rows(qtype, (256,), HIDDEN, gen)
+            x = torch.randn(common + 1, HIDDEN, generator=gen, device="cuda")
+            x = x.bfloat16()
+            limit = layer.native_vec_max_rows(qtype)
+            earlier = layer._NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(qtype, common)
+            self.assertEqual(layer.native_dense_route(x[: limit + 1], w, qtype), "mmq")
+            with mock.patch.object(layer, "gguf_mmq_matmul_serves", return_value=False):
+                for tokens in range(1, common + 2):
+                    want = "vec" if tokens <= earlier else None
+                    self.assertEqual(
+                        layer.native_dense_route(x[:tokens], w, qtype),
+                        want,
+                        f"{T.by_id(qtype).name} T={tokens}",
+                    )
 
 
 if __name__ == "__main__":
