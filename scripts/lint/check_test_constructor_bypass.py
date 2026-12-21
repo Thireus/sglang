@@ -5,7 +5,9 @@ Pre-commit hook: a change may not add `.__new__(...)` calls to tests.
 `Scheduler.__new__(Scheduler)` plus hand-set attributes copies a production
 object without its `__init__`, and every new constructor field breaks the copy.
 Totals over the touched files are compared, so moves and file splits stay
-neutral.
+neutral. In CI a merge on the change's own first-parent line (a sync of
+upstream main into a fork) is a baseline too: the touched files' total in that
+merge's tree, so the calls the merge brings are not counted as new.
 """
 
 from __future__ import annotations
@@ -43,6 +45,27 @@ def find_base(in_ci: bool) -> str | None:
         merging = ["MERGE_HEAD"] if has_commit("MERGE_HEAD") else []
         result = git("merge-base", "HEAD", *mains, *merging)
     return result.stdout.decode().strip() if result.returncode == 0 else None
+
+
+def merges_on_line(base: str) -> list[str]:
+    """In CI, the merges on the change's own first-parent line (a sync of upstream
+    main into a fork is one): the calls such a merge's tree has came in with it."""
+    head = git("rev-parse", "-q", "--verify", "HEAD^2^{commit}")
+    if head.returncode != 0:
+        return []
+    tip = head.stdout.decode().strip()
+    merges = git("rev-list", "--first-parent", "--merges", f"{base}..{tip}")
+    return merges.stdout.decode().split()
+
+
+def calls_at(commit: str, path: str) -> int:
+    source = git("show", f"{commit}:{path}")
+    if source.returncode != 0:
+        return 0
+    try:
+        return len(dunder_new_call_lines(source.stdout, path))
+    except SyntaxError:
+        return 0  # An unparsable file counts as none: stricter, never looser.
 
 
 def dunder_new_call_lines(source: bytes, name: str) -> list[int]:
@@ -102,14 +125,12 @@ def main() -> int:
     # Old escape sequences in some tests are not this check's business.
     warnings.simplefilter("ignore", SyntaxWarning)
     old_paths, new_paths = changed_files(base)
-    before = 0
-    for path in old_paths:
-        try:
-            before += len(
-                dunder_new_call_lines(git("show", f"{base}:{path}").stdout, path)
-            )
-        except SyntaxError:
-            pass  # An unparsable base counts as none: stricter, never looser.
+    before = sum(calls_at(base, path) for path in old_paths)
+    # the touched files as a merge on the change's line left them: calls a merge
+    # of main brings are not the change's own; what comes after it still counts
+    paths = sorted({*old_paths, *new_paths})
+    for merge in merges_on_line(base) if in_ci else []:
+        before = max(before, sum(calls_at(merge, path) for path in paths))
     after = 0
     sites = []
     for path in new_paths:
