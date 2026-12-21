@@ -966,6 +966,60 @@ class TestGgufInactiveRoutes(CustomTestCase):
             [weighted_outputs[1], weighted_outputs[1], weighted_outputs[4]],
         )
 
+    @torch.inference_mode()
+    def test_vector_branch_of_ggml_types_chunks_routes_past_the_grid(self):
+        """The vector kernel puts the routes on the CUDA z-grid (at most 65535). A
+        layer of ggml's i-quants alone (no MMQ of their own) reaches it at every
+        size when the classic MoE MMQ does not serve it: a prefill of 8192 tokens
+        at top-8 is 65536 routes and runs in parts, each token's bits those of a
+        call of its own part."""
+        generator = torch.Generator(device="cuda").manual_seed(8192)
+        experts, top_k, tokens, hidden, width = 16, 8, 8192, 256, 256
+        # block scales that keep the fp16 outputs in range (IQ4_XS adds a 6-bit
+        # scale a 32-value group)
+        scales = {GGMLQuantizationType.IQ4_NL: 1e-3, GGMLQuantizationType.IQ4_XS: 1e-4}
+        for quant_type, scale in scales.items():
+            block, size = GGML_QUANT_SIZES[quant_type]
+            packed = []
+            for rows, cols in ((2 * width, hidden), (hidden, width)):
+                data = torch.randint(
+                    0,
+                    256,
+                    (experts, rows, cols // block, size),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.uint8,
+                )
+                # a finite block scale (both types start with an fp16 one)
+                data[..., :2] = (
+                    torch.tensor([scale], dtype=torch.float16).view(torch.uint8).cuda()
+                )
+                packed.append(data.flatten(2).contiguous())
+            x = torch.randn(tokens, hidden, generator=generator, device="cuda").half()
+            scores = torch.rand(tokens, experts, generator=generator, device="cuda")
+            ids = scores.argsort(dim=1)[:, :top_k].to(torch.int32).contiguous()
+            weights = torch.rand(tokens, top_k, generator=generator, device="cuda")
+            with (
+                self.subTest(quant_type=quant_type),
+                envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"),
+            ):
+                got = fused_moe_gguf(
+                    x, *packed, weights, ids, quant_type, quant_type, "silu"
+                )
+                self.assertTrue(torch.isfinite(got).all().item())
+                self.assertGreater(got.abs().max().item(), 1e-3)
+                for part in (slice(0, 96), slice(tokens - 96, tokens)):
+                    alone = fused_moe_gguf(
+                        x[part],
+                        *packed,
+                        weights[part],
+                        ids[part].contiguous(),
+                        quant_type,
+                        quant_type,
+                        "silu",
+                    )
+                    torch.testing.assert_close(got[part], alone, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,8 @@ elif _is_musa:
     from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
 
     _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
+    # the routes of one vector call are its z-grid there too
+    GGUF_MOE_VEC_MAX_ROUTES = 65535
 elif _is_npu:
     from gguf import dequantize as gguf_dequantize
 
@@ -874,9 +876,9 @@ def fused_moe_gguf(
         else:
             # Older vector kernels form weight addresses before checking -1.
             safe_ids = topk_ids.clamp_min(0)
-        if native_vec and num_tokens * top_k > GGUF_MOE_VEC_MAX_ROUTES:
-            # past the kernel's grid (a prefill of an ik type next to a type
-            # without MMQ): runs of tokens
+        if num_tokens * top_k > GGUF_MOE_VEC_MAX_ROUTES:
+            # past the kernel's grid (a prefill that no MMQ kernel serves: an ik
+            # type next to a type without MMQ, ggml's i-quants alone): runs of tokens
             step = GGUF_MOE_VEC_MAX_ROUTES // top_k
             parts = []
             for start in range(0, num_tokens, step):
