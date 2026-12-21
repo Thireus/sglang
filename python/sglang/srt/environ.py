@@ -2342,6 +2342,18 @@ class Envs:
     # two projections took 1.63 ms at 1 row, 0.48 ms at 8 (RTX 5090, IQ2_S). The
     # output does not depend on it (bit-identical at 1, 2, 4, 8, 16 and 32).
     SGLANG_GGUF_MOE_VEC_ROWS_PER_BLOCK = EnvInt(8)
+    # GGUF model path: rows of input a dense matrix's vector kernel multiplies in one
+    # pass over the packed weights (decode-size batches; 1..16). A row's output does
+    # not depend on it. 0 = the MoE vector kernel with every row its own route, one
+    # pass over the weights a row, as before.
+    SGLANG_GGUF_VEC_ROWS_PER_PASS = EnvInt(16)
+    # GGUF model path: warps that share one weight row in that kernel. 0 = by the
+    # call: a matrix of up to 2**24 weights at every batch size, and one row of input
+    # on a matrix of long packed rows (4 bits a value and up), take a thread a run of values (the
+    # same products added in another order, as ik_llama.cpp's vector kernels do with
+    # their four warps a row); every other call takes one warp a weight row. 1 = one
+    # warp at every batch size: the MoE vector kernel's sums bit for bit.
+    SGLANG_GGUF_VEC_ROW_WARPS = EnvInt(0)
     # GGUF model path: the quant types served by dequantising on the GPU at every
     # call and multiplying dense (kernels/ops/quantization/gguf_dequantize.py), for
     # want of a matmul kernel of their own: Q6_0, Q8_KV, Q8_K_R8, IQ1_BN, IQ2_BN,
