@@ -110,7 +110,9 @@ _MMQ_STAGED_BLOCKS = (32, 64)
 # The cold types each specialised path serves; a group takes a path when both of its
 # types are in the set (cold_moe asks it per group).
 COLD_PATH_TYPES: Dict[str, frozenset] = {
-    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack
+    "vecm": frozenset(
+        {2, 22, 138, 153, 156, 158}
+    ),  # multi-route vector kernel and its decode pack
     "wide": frozenset({22}),  # wide-block MoE MMQ
     "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
@@ -144,9 +146,10 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
     choice never looks at the routes: a captured graph has no data-dependent branch.
 
     auto: MMQ above SGLANG_HOTCOLD_MMQ_MIN_TOKENS tokens when it is built for the
-    types; up to that many tokens, for IQ2_S, the multi-route vector kernel from
-    SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens (SGLANG_HOTCOLD_VEC_MULTI=0 turns it
-    off), else the vector kernel. legacy: the earlier kernels (the vector
+    types; up to that many tokens, for the types of COLD_PATH_TYPES["vecm"], the
+    multi-route vector kernel from SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens
+    (SGLANG_HOTCOLD_VEC_MULTI=0 turns it off), else the vector kernel. legacy:
+    the earlier kernels (the vector
     kernel at one row per CTA, MMQ in blocks of 16). dequant, whatever the mode:
     SGLANG_GGUF_NATIVE_TYPES leaves out one of the layer's types (dequantise and
     multiply expert by expert, eager only)."""

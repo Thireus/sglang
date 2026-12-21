@@ -84,7 +84,7 @@ static __device__ __forceinline__ void moe_vec_multi_iq2_s_routes(
 }
 
 // grid (ceil(nrows / blockDim.y), lanes), block (32, rows per CTA).
-// vx: packed experts [E][nrows][ncols / 256] block_iq2_s; vy: q8_1 rows of token_stride ints;
+// vx: packed experts [expert_hi - expert_lo][nrows][ncols / 256] block_iq2_s; vy: q8_1 rows of token_stride ints;
 // dst: [numel, nrows]. sorted_ids / expert_ids / num_post_padded come from moe_align_block_size
 // with block size kRoutes: a sorted id s < numel is route s, its activation row is s / top_k
 // (top_k = 1 for the down projection); s >= numel pads. The CTA of lane y walks the blocks y,
@@ -93,6 +93,8 @@ static __device__ __forceinline__ void moe_vec_multi_iq2_s_routes(
 // the blocks in use are consecutive, so the lanes share them evenly).
 // A block's routes come first and its padding last: with kPrefix the block runs the code built
 // for its route count; without it (or for a block with a hole) each route is tested in the loops.
+// A block whose expert is outside [expert_lo, expert_hi) is skipped (the experts of another
+// weight tensor of the layer); inside it the weights are those of expert - expert_lo.
 template <typename scalar_t, int kRoutes, bool kPrefix>
 static __global__ void moe_vec_multi_iq2_s(
     const void* __restrict__ vx,
@@ -106,7 +108,8 @@ static __global__ void moe_vec_multi_iq2_s(
     const int token_stride,
     const int top_k,
     const int numel,
-    const int num_experts,
+    const int expert_lo,
+    const int expert_hi,
     const int max_blocks) {
   static_assert(kRoutes == 2 || kRoutes == 4 || kRoutes == 8, "2, 4 or 8 routes a block");
   const int row = blockIdx.x * blockDim.y + threadIdx.y;
@@ -118,12 +121,12 @@ static __global__ void moe_vec_multi_iq2_s(
 
   for (int jb = blockIdx.y; jb < num_blocks; jb += gridDim.y) {
     const int expert = expert_ids[jb];
-    if (expert < 0 || expert >= num_experts) {
+    if (expert < expert_lo || expert >= expert_hi) {
       continue;
     }
     const int32_t* sids = sorted_ids + jb * kRoutes;
-    const block_iq2_s* x =
-        ((const block_iq2_s*)vx) + (int64_t)expert * nrows * blocks_per_row + (int64_t)row * blocks_per_row;
+    const block_iq2_s* x = ((const block_iq2_s*)vx) + (int64_t)(expert - expert_lo) * nrows * blocks_per_row +
+                           (int64_t)row * blocks_per_row;
 
     int valid = 0;   // routes of the block
     int prefix = 0;  // leading routes of the block

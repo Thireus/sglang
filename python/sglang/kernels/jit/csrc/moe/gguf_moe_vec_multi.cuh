@@ -20,9 +20,10 @@ namespace sglang {
 
 /// \brief Quantize input rows to Q8_1 and project the routes of `moe_align_block_size`, one expert block per CTA.
 /// \param input Activations [tokens, K]; route s reads row s / top_k (top_k = 1 for the down projection).
-/// \param weight Packed IQ2_S experts [E, row, K / 256 * 82].
+/// \param weight Packed IQ2_S experts [expert_hi - expert_lo, row, K / 256 * 82].
 /// \param sorted_token_ids Route ids grouped per expert in blocks of kRoutes; ids >= tokens * top_k pad.
-/// \param expert_ids Expert of each block; negative blocks are skipped. Its size bounds the blocks read.
+/// \param expert_ids Expert of each block; a block whose expert is outside [expert_lo, expert_hi) is skipped
+///        (negative: no expert). Its size bounds the blocks read.
 /// \param num_tokens_post_padded int32[>=1]; blocks at or past it are skipped on the device.
 /// \param lanes CTAs per row group: each walks every lanes-th block (1..65535).
 /// \param output [tokens * top_k, row]; only the rows of valid routes are written (a caller that reads the
@@ -30,6 +31,8 @@ namespace sglang {
 /// \param quantized_input Private Q8_1 scratch, int32 [tokens, padded K / 32 * 9] (the vector op's format).
 /// \param prequantized Non-zero: quantized_input already holds the Q8_1 blocks of every row a route reads
 ///        (gguf_moe_cold_swiglu_q8 wrote them); the quantisation launch is skipped and input is not read.
+/// \param expert_lo, expert_hi The experts `weight` holds, as expert_ids numbers them: expert e reads
+///        weight[e - expert_lo]. (0, E) for a weight that holds every expert of the routing.
 template <typename scalar_t, int kQuantType, int kRoutes, int kRows, bool kPrefix>
 void gguf_moe_vec_multi(
     tvm::ffi::TensorView input,
@@ -43,7 +46,9 @@ void gguf_moe_vec_multi(
     int64_t row,
     int64_t tokens,
     int64_t lanes,
-    int64_t prequantized) {
+    int64_t prequantized,
+    int64_t expert_lo,
+    int64_t expert_hi) {
   using namespace host;
   static_assert(kQuantType == 22, "the multi-route vector kernel serves IQ2_S (22) only");
   static_assert(kRoutes >= 1 && kRoutes <= 16 && kRows >= 1 && kRows <= 32);
@@ -67,6 +72,11 @@ void gguf_moe_vec_multi(
       .ensure_alignment(2)
       .verify(weight);
   CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxIndex / row / (k / QK_K));
+  CHECK_HOST(expert_lo >= 0 && expert_lo < expert_hi && expert_hi <= kMaxIndex)
+      << "GGUF multi-route vector expert range [" << expert_lo << ", " << expert_hi << ")";
+  CHECK_HOST(expert_hi - expert_lo == experts.unwrap())
+      << "GGUF multi-route vector expert range [" << expert_lo << ", " << expert_hi << ") for a weight of "
+      << experts.unwrap() << " experts";
   TensorMatcher({padded}).with_dtype<int32_t>().with_device(device).verify(sorted_token_ids);
   TensorMatcher({blocks}).with_dtype<int32_t>().with_device(device).verify(expert_ids);
   CHECK_HOST(blocks.unwrap() <= (padded.unwrap() + kRoutes - 1) / kRoutes);
@@ -104,7 +114,8 @@ void gguf_moe_vec_multi(
       static_cast<int>(padded_k / 32 * 9),
       static_cast<int>(top_k),
       static_cast<int>(tokens * top_k),
-      static_cast<int>(experts.unwrap()),
+      static_cast<int>(expert_lo),
+      static_cast<int>(expert_hi),
       static_cast<int>(blocks.unwrap()));
   CHECK_CUDA(cudaGetLastError());
 }
