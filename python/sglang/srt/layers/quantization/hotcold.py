@@ -45,8 +45,31 @@ logger = logging.getLogger(__name__)
 # The vector kernel's grid limit: tokens * top_k <= 65535 (gguf_moe_vec.cuh).
 VEC_MAX_ROWS = 65535
 
-# check_kernels logs the cold tier's kernels once a process.
+# check_kernels logs the cold tier's kernels once a process (a cold group's: once a
+# process a type pair).
 _KERNELS_LOGGED = False
+_GROUP_KERNELS_LOGGED: set = set()
+
+
+def _first_kernels_log(group: Optional[str], w13_type: int, w2_type: int) -> bool:
+    """Whether check_kernels logs its line now (and records that it did)."""
+    global _KERNELS_LOGGED
+    if group is None:
+        if _KERNELS_LOGGED:
+            return False
+        _KERNELS_LOGGED = True
+        return True
+    key = (int(w13_type), int(w2_type))
+    if key in _GROUP_KERNELS_LOGGED:
+        return False
+    _GROUP_KERNELS_LOGGED.add(key)
+    return True
+
+
+def _kernels_log_label(group: Optional[str], w13_type: int, w2_type: int) -> str:
+    if group is None:
+        return "hot/cold cold tier"
+    return f"hot/cold cold group types {w13_type}/{w2_type}"
 
 
 def _mmq_types():
@@ -766,6 +789,14 @@ def _weight_and_sum(y, topk_weights, ids, tokens, top_k):
     return out
 
 
+def _reference_weight_and_sum(y, topk_weights, cold_ids, tokens, top_k):
+    """The CPU path's route weights and sum over top-k (negative ids add 0)."""
+    valid = (cold_ids >= 0).reshape(-1, 1)
+    weights = topk_weights.reshape(-1, 1).float().masked_fill(~valid, 0.0)
+    y = (y.float() * weights).to(y.dtype).masked_fill(~valid, 0)
+    return y.view(tokens, top_k, -1).float().sum(dim=1).to(y.dtype)
+
+
 def _reference_project(x, dequantized, ids, top_k, rows):
     """[tokens * top_k, rows] in x's dtype; zero for negative ids."""
     flat = ids.reshape(-1).long()
@@ -795,6 +826,7 @@ def cold_moe(
     kernel: Optional[str] = None,
     fold_into: Optional[torch.Tensor] = None,
     aligned: Optional[tuple] = None,
+    rows_only: bool = False,
 ) -> torch.Tensor:
     """Sum over the cold routes of ``topk_weights * expert(x)``; [tokens, hidden].
 
@@ -804,11 +836,17 @@ def cold_moe(
     ``aligned`` (block, sorted_ids, expert_ids, num_post_padded): the cold routes
     already grouped per expert by the layer's route split (``select_decode_align``);
     the multi-route vector kernel takes it when the block is its own, and nothing
-    else reads it."""
+    else reads it.
+
+    ``rows_only`` (cold_moe_groups): each route's projected row before the route
+    weights, [tokens * top_k, hidden] in the dense layout (no compact rows); the
+    rows of the routes with a negative id are undefined."""
     tokens, hidden = x.shape
     top_k = cold_ids.shape[1]
     inter2 = w13_qweight.shape[1]
     if tokens == 0:
+        if rows_only:
+            return x.new_zeros((0, w2_qweight.shape[1]))
         if fold_into is not None:
             return fold_into
         return x.new_zeros((0, w2_qweight.shape[1]))
@@ -823,10 +861,9 @@ def cold_moe(
         if collector is not None:
             collector.accumulate(layer_id, x, a, cold_ids)
         y = _reference_project(a, w2_f, cold_ids, 1, w2_qweight.shape[1])
-        valid = (cold_ids >= 0).reshape(-1, 1)
-        weights = topk_weights.reshape(-1, 1).float().masked_fill(~valid, 0.0)
-        y = (y.float() * weights).to(x.dtype).masked_fill(~valid, 0)
-        out = y.view(tokens, top_k, -1).float().sum(dim=1).to(x.dtype)
+        if rows_only:
+            return y
+        out = _reference_weight_and_sum(y, topk_weights, cold_ids, tokens, top_k)
         return out if fold_into is None else fold_into.add_(out)
 
     ids = (
@@ -866,7 +903,7 @@ def cold_moe(
                 project = (
                     _f16_staged_project  # not the int8 kernels' bits: behind its switch
                 )
-            elif block:
+            elif block and not rows_only:
                 # the int8 staged kernel: the one whose activation quantisation takes a device count
                 compact = select_prefill_compact(x, top_k, collector, swiglu_limit)
             if block == 0:
@@ -1015,6 +1052,8 @@ def cold_moe(
                 )
             )
         y = parts[0] if len(parts) == 1 else torch.cat(parts)
+    if rows_only:
+        return y
     if kernel in ("vec", "vecm") and select_decode_sum_fold(y, top_k, fold_into):
         # Decode pack: route weights, the sum over top-k and the add into the hot
         # tier's output in one launch that reads the rows of the cold routes only,
@@ -1024,8 +1063,124 @@ def cold_moe(
     return out if fold_into is None else fold_into.add_(out)
 
 
+class _SlotOffsetCollector:
+    """The imatrix collector seen from one cold group: the group's local slot ids
+    become the layer's slots (group-major: local + lo) before they are counted."""
+
+    def __init__(self, collector: HotColdImatrixCollector, lo: int):
+        self.collector, self.lo = collector, lo
+
+    def accumulate(self, layer_id, x, a, ids):
+        slots = torch.where(ids >= 0, ids + self.lo, torch.full_like(ids, -1))
+        self.collector.accumulate(layer_id, x, a, slots)
+
+
+def cold_moe_groups(
+    x: torch.Tensor,
+    groups: tuple,
+    weights: tuple,
+    slot_tables: tuple,
+    topk_weights: torch.Tensor,
+    cold_ids: torch.Tensor,
+    swiglu_limit: Optional[float],
+    *,
+    layer_id: int = -1,
+    reference_weights: Optional[tuple] = None,
+    collector: Optional[HotColdImatrixCollector] = None,
+    use_kernels: Optional[bool] = None,
+    kernel: Optional[str] = None,
+    fold_into: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """cold_moe for a layer whose cold experts are in several groups of their own
+    ggml types (``groups``: ColdGroupSlots, contiguous slot ranges; ``weights``: each
+    group's (w13_qweight, w2_qweight); ``slot_tables``: each group's int32
+    [num_cold + 1] table from ``cold_ids + 1`` to the group's local slot, -1 outside).
+
+    Each group runs cold_moe on its own routes (the others at -1), on the kernels of
+    its types as a one-type layer chooses them, up to the projected rows; the rows of
+    its routes are written into one shared buffer and the route weights and the sum
+    over top-k run once over all routes, as in a one-type layer. A route's row is
+    bit for bit the one a one-type layer of its group's type gives, and the sum is
+    that layer's sum. The group loop is fixed at load: nothing is read on the host,
+    so the call can be captured in a CUDA graph."""
+    tokens = x.shape[0]
+    top_k = cold_ids.shape[1]
+    hidden = weights[0][1].shape[1]
+    if tokens == 0:
+        if fold_into is not None:
+            return fold_into
+        return x.new_zeros((0, hidden))
+    if use_kernels is None:
+        use_kernels = x.is_cuda
+    if use_kernels:
+        ids = (
+            cold_ids
+            if cold_ids.dtype == torch.int32
+            else cold_ids.clamp_min(-1).to(torch.int32)
+        ).contiguous()
+    else:
+        ids = cold_ids
+    index = (ids + 1).reshape(-1)
+    y = None
+    kernels = []
+    for i, group in enumerate(groups):
+        ids_g = slot_tables[i].index_select(0, index).view(ids.shape)
+        if ids_g.dtype != ids.dtype:
+            ids_g = ids_g.to(ids.dtype)
+        chosen = None
+        if use_kernels:
+            chosen = (
+                kernel
+                if kernel is not None
+                else select_cold_kernel(tokens, group.w13_type, group.w2_type)
+            )
+        kernels.append(chosen)
+        w13, w2 = weights[i]
+        y_g = cold_moe(
+            x,
+            w13,
+            w2,
+            topk_weights,
+            ids_g,
+            group.w13_type,
+            group.w2_type,
+            swiglu_limit,
+            layer_id=layer_id,
+            reference_weights=None
+            if reference_weights is None
+            else reference_weights[i],
+            collector=(
+                None if collector is None else _SlotOffsetCollector(collector, group.lo)
+            ),
+            use_kernels=use_kernels,
+            kernel=chosen,
+            rows_only=True,
+        )
+        if y is None:
+            # the first group's buffer is the shared one: the other groups write the
+            # rows of their routes into it
+            y = y_g
+        else:
+            torch.where((ids_g >= 0).view(-1, 1), y_g, y, out=y)
+    if not use_kernels:
+        out = _reference_weight_and_sum(y, topk_weights, ids, tokens, top_k)
+        return out if fold_into is None else fold_into.add_(out)
+    if all(k in ("vec", "vecm") for k in kernels) and select_decode_sum_fold(
+        y, top_k, fold_into
+    ):
+        return _dense_sum_fold(y, topk_weights, ids, fold_into)
+    out = _weight_and_sum(y, topk_weights, ids, tokens, top_k)
+    return out if fold_into is None else fold_into.add_(out)
+
+
 class ColdGGUFExperts(nn.Module):
-    """The cold experts of one layer, packed ggml rows by slot."""
+    """The cold experts of one layer, packed ggml rows by slot.
+
+    ``groups`` (a format 2 layer with several cold groups: ColdGroupSlots, the
+    contiguous slot ranges of hotcold_manifest.groups_of): one parameter pair a
+    group, ``w13_qweight_<group>`` / ``w2_qweight_<group>``, each of its own type,
+    and the forward runs cold_moe_groups. Without it (or with one group) the layer
+    is the one-type layer it always was: ``w13_qweight`` / ``w2_qweight``."""
 
     def __init__(
         self,
@@ -1033,19 +1188,26 @@ class ColdGGUFExperts(nn.Module):
         num_cold: int,
         hidden_size: int,
         intermediate_size: int,
-        w13_type: int,
-        w2_type: int,
+        w13_type: Optional[int],
+        w2_type: Optional[int],
         swiglu_limit: Optional[float],
         layer_id: int,
+        groups: Optional[tuple] = None,
     ):
         super().__init__()
         self.num_cold = num_cold
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
-        self.w13_type = int(w13_type)
-        self.w2_type = int(w2_type)
         self.swiglu_limit = swiglu_limit
         self.layer_id = layer_id
+        self.groups = None
+        if groups is not None and len(groups) > 1:
+            self._init_groups(tuple(groups))
+            return
+        if groups is not None:
+            w13_type, w2_type = groups[0].w13_type, groups[0].w2_type
+        self.w13_type = int(w13_type)
+        self.w2_type = int(w2_type)
         self.w13_qweight = Parameter(
             torch.empty(
                 num_cold,
@@ -1069,6 +1231,84 @@ class ColdGGUFExperts(nn.Module):
         self._reference = None
         self._loaded = {"w13": set(), "w2": False}
 
+    def _init_groups(self, groups: tuple) -> None:
+        lo = 0
+        for g in groups:
+            if g.lo != lo or g.hi <= g.lo:
+                raise ValueError(
+                    f"hot/cold layer {self.layer_id}: cold groups must be contiguous "
+                    f"non-empty slot ranges from 0, got {[(g.name, g.lo, g.hi) for g in groups]}"
+                )
+            lo = g.hi
+        if lo != self.num_cold:
+            raise ValueError(
+                f"hot/cold layer {self.layer_id}: the cold groups cover {lo} slots of "
+                f"{self.num_cold}"
+            )
+        self.groups = groups
+        self.w13_type = self.w2_type = None
+        for g in groups:
+            w13 = Parameter(
+                torch.empty(
+                    g.count,
+                    2 * self.intermediate_size,
+                    cold_row_bytes(g.w13_type, self.hidden_size),
+                    dtype=torch.uint8,
+                ),
+                requires_grad=False,
+            )
+            w2 = Parameter(
+                torch.empty(
+                    g.count,
+                    self.hidden_size,
+                    cold_row_bytes(g.w2_type, self.intermediate_size),
+                    dtype=torch.uint8,
+                ),
+                requires_grad=False,
+            )
+            self.register_parameter(f"w13_qweight_{g.name}", w13)
+            self.register_parameter(f"w2_qweight_{g.name}", w2)
+            for p in (w13, w2):
+                p.weight_loader = self.weight_loader
+            # cold slot + 1 -> the group's own slot, -1 for a slot of another group
+            # and for the padded or hot route (entry 0)
+            table = torch.full((self.num_cold + 1,), -1, dtype=torch.int32)
+            table[g.lo + 1 : g.hi + 1] = torch.arange(g.count, dtype=torch.int32)
+            self.register_buffer(f"slot_table_{g.name}", table, persistent=False)
+        self._reference = None
+        self._loaded = {g.name: {"w13": set(), "w2": False} for g in groups}
+
+    def group_weights(self) -> tuple:
+        """((w13, w2), ...) a group, in group order (a one-type layer: one pair)."""
+        if self.groups is None:
+            return ((self.w13_qweight, self.w2_qweight),)
+        return tuple(
+            (
+                getattr(self, f"w13_qweight_{g.name}"),
+                getattr(self, f"w2_qweight_{g.name}"),
+            )
+            for g in self.groups
+        )
+
+    def qweights(self) -> list:
+        """Every cold parameter: [w13, w2] of a one-type layer, else a pair a group."""
+        return [p for pair in self.group_weights() for p in pair]
+
+    def _param_role(self, param: Parameter):
+        """(projection pair, group name or None, w13 type, w2 type) of a parameter."""
+        if self.groups is None:
+            if param is self.w13_qweight:
+                return "w13", None, self.w13_type, self.w2_type
+            if param is self.w2_qweight:
+                return "w2", None, self.w13_type, self.w2_type
+            return None, None, None, None
+        for g, (w13, w2) in zip(self.groups, self.group_weights()):
+            if param is w13:
+                return "w13", g.name, g.w13_type, g.w2_type
+            if param is w2:
+                return "w2", g.name, g.w13_type, g.w2_type
+        return None, None, None, None
+
     def weight_loader(
         self, param: Parameter, loaded: torch.Tensor, shard_id: Optional[int]
     ) -> None:
@@ -1077,36 +1317,66 @@ class ColdGGUFExperts(nn.Module):
                 f"cold tensor dtype {loaded.dtype}, expected uint8 (layer {self.layer_id})"
             )
         inter = self.intermediate_size
-        if param is self.w13_qweight:
+        role, group, w13_type, w2_type = self._param_role(param)
+        loaded_of = self._loaded if group is None else self._loaded[group]
+        if role == "w13":
             if shard_id not in (0, 1):
                 raise ValueError(
                     f"w13 shard id must be 0 (gate) or 1 (up), got {shard_id}"
                 )
             target = param.data[:, shard_id * inter : (shard_id + 1) * inter]
-            self._loaded["w13"].add(shard_id)
-        elif param is self.w2_qweight:
+            loaded_of["w13"].add(shard_id)
+        elif role == "w2":
             target = param.data
-            self._loaded["w2"] = True
+            loaded_of["w2"] = True
         else:
             raise ValueError("not a cold parameter of this layer")
         if tuple(loaded.shape) != tuple(target.shape):
             raise ValueError(
                 f"cold tensor of layer {self.layer_id} has shape {tuple(loaded.shape)}, "
-                f"expected {tuple(target.shape)} (ggml types {self.w13_type}/{self.w2_type})"
+                f"expected {tuple(target.shape)} (ggml types {w13_type}/{w2_type})"
+                + ("" if group is None else f", cold group {group}")
             )
         target.copy_(loaded)
         self._reference = None
 
     def check_kernels(self) -> None:
         """At load on CUDA: build the kernels this layer will run (the JIT compiles
-        here instead of at the first request) and refuse a type they lack."""
+        here instead of at the first request) and refuse a type they lack. A layer
+        of several cold groups builds every group's."""
+        if self.groups is not None:
+            for g, pair in zip(self.groups, self.group_weights()):
+                if not pair[0].is_cuda:
+                    return
+                self._check_kernels_of(
+                    g.w13_type, g.w2_type, g.count, pair, group=g.name
+                )
+            return
         if not self.w13_qweight.is_cuda:
             return
+        self._check_kernels_of(
+            self.w13_type,
+            self.w2_type,
+            self.num_cold,
+            (self.w13_qweight, self.w2_qweight),
+        )
+
+    def _check_kernels_of(
+        self,
+        w13_type: int,
+        w2_type: int,
+        num_cold: int,
+        pair: tuple,
+        group: Optional[str] = None,
+    ) -> None:
+        """check_kernels for one type pair: a one-type layer, or one cold group
+        (``group``: its kernels log once a process a type pair, on a line of their
+        own; the route split never groups a cold group's routes)."""
         from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
 
-        types = sorted({self.w13_type, self.w2_type})
-        if select_cold_kernel(0, self.w13_type, self.w2_type) == "dequant":
-            self._check_dequant_kernels(types)
+        types = sorted({w13_type, w2_type})
+        if select_cold_kernel(0, w13_type, w2_type) == "dequant":
+            self._check_dequant_kernels(types, w13_type, w2_type, pair, group)
             return
         for t in types:
             try:
@@ -1150,9 +1420,8 @@ class ColdGGUFExperts(nn.Module):
                 multi
                 and mode != "legacy"
                 and envs.SGLANG_HOTCOLD_DECODE_ALIGN.get()
-                and _split_align_serves(
-                    self.num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
-                )
+                and group is None
+                and _split_align_serves(num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get())
             ):
                 pack.append("cold routes grouped in the split")
         if (
@@ -1177,13 +1446,9 @@ class ColdGGUFExperts(nn.Module):
             pack.append("sum folded into the hot output")
         mmq = mode not in ("vec", "vecm") and set(types) <= _mmq_types()
         # one answer per types: the token count does not enter
-        staged = select_mmq_staged(0, self.w13_type, self.w2_type) if mmq else 0
-        wide = (
-            select_mmq_wide(0, self.w13_type, self.w2_type) if mmq and not staged else 0
-        )
-        half_float = bool(staged) and select_prefill_float(
-            0, self.w13_type, self.w2_type
-        )
+        staged = select_mmq_staged(0, w13_type, w2_type) if mmq else 0
+        wide = select_mmq_wide(0, w13_type, w2_type) if mmq and not staged else 0
+        half_float = bool(staged) and select_prefill_float(0, w13_type, w2_type)
         # the compact rows run on the int8 staged kernel and the clamped SwiGLU (cold_moe)
         compact = (
             bool(staged)
@@ -1233,9 +1498,7 @@ class ColdGGUFExperts(nn.Module):
             for t in types:
                 for block in sorted(blocks):
                     _jit_gguf_moe_mmq_module(torch.bfloat16, t, block)
-        global _KERNELS_LOGGED
-        if not _KERNELS_LOGGED:
-            _KERNELS_LOGGED = True
+        if _first_kernels_log(group, w13_type, w2_type):
             if multi:
                 decode = (
                     f"multi-route vector kernel ({envs.SGLANG_HOTCOLD_VECM_ROUTES.get()} routes a block, "
@@ -1272,8 +1535,9 @@ class ColdGGUFExperts(nn.Module):
                 build += ", half-float products"
             # The line keeps its first three fields (the boot proof reads them); the rest names the builds.
             logger.info(
-                "hot/cold cold tier: kernel mode %s, vector kernel built for ggml type %s, "
+                "%s: kernel mode %s, vector kernel built for ggml type %s, "
                 "MMQ %s; decode: %s",
+                _kernels_log_label(group, w13_type, w2_type),
                 mode,
                 "/".join(str(t) for t in types),
                 (
@@ -1284,7 +1548,9 @@ class ColdGGUFExperts(nn.Module):
                 decode,
             )
 
-    def _check_dequant_kernels(self, types) -> None:
+    def _check_dequant_kernels(
+        self, types, w13_type, w2_type, pair, group: Optional[str] = None
+    ) -> None:
         """The builds of the dequantise path (SGLANG_GGUF_NATIVE_TYPES leaves out a
         cold type of this layer): the dequantise kernel and its scratch for one
         expert, and the vector kernel for a type the dequantise kernel lacks."""
@@ -1300,29 +1566,34 @@ class ColdGGUFExperts(nn.Module):
             else:
                 _jit_gguf_moe_vec_module(torch.bfloat16, t, _vec_rows_per_block())
         for qweight, qtype, k in (
-            (self.w13_qweight, self.w13_type, self.hidden_size),
-            (self.w2_qweight, self.w2_type, self.intermediate_size),
+            (pair[0], w13_type, self.hidden_size),
+            (pair[1], w2_type, self.intermediate_size),
         ):
             if _dequant_serves(qtype):
                 gguf_dequantize_reserve(
                     qweight.device, torch.bfloat16, qweight.shape[1], k
                 )
-        global _KERNELS_LOGGED
-        if not _KERNELS_LOGGED:
-            _KERNELS_LOGGED = True
+        if _first_kernels_log(group, w13_type, w2_type):
             logger.warning(
-                "hot/cold cold tier: SGLANG_GGUF_NATIVE_TYPES=%s takes ggml type %s off "
+                "%s: SGLANG_GGUF_NATIVE_TYPES=%s takes ggml type %s off "
                 "its matmul kernels: the cold experts are dequantised and multiplied "
                 "expert by expert, eager only (no CUDA graph), for comparing the two paths",
+                _kernels_log_label(group, w13_type, w2_type),
                 envs.SGLANG_GGUF_NATIVE_TYPES.get(),
-                "/".join(
-                    str(t)
-                    for t in sorted(cold_dequant_types(self.w13_type, self.w2_type))
-                ),
+                "/".join(str(t) for t in sorted(cold_dequant_types(w13_type, w2_type))),
             )
 
     def reference_weights(self):
         if self._reference is None:
+            if self.groups is not None:
+                self._reference = tuple(
+                    (
+                        dequantize_cold_rows(w13.data, g.w13_type).to(w13.device),
+                        dequantize_cold_rows(w2.data, g.w2_type).to(w2.device),
+                    )
+                    for g, (w13, w2) in zip(self.groups, self.group_weights())
+                )
+                return self._reference
             self._reference = (
                 dequantize_cold_rows(self.w13_qweight.data, self.w13_type).to(
                     self.w13_qweight.device
@@ -1351,6 +1622,22 @@ class ColdGGUFExperts(nn.Module):
                 self.intermediate_size,
                 x.device,
             )
+        if self.groups is not None:
+            # the route split never groups a cold group's routes (decode_align_block)
+            return cold_moe_groups(
+                x,
+                self.groups,
+                self.group_weights(),
+                tuple(getattr(self, f"slot_table_{g.name}") for g in self.groups),
+                topk_weights,
+                cold_ids,
+                self.swiglu_limit,
+                layer_id=self.layer_id,
+                reference_weights=None if x.is_cuda else self.reference_weights(),
+                collector=collector,
+                kernel=kernel,
+                fold_into=fold_into,
+            )
         return cold_moe(
             x,
             self.w13_qweight,
@@ -1370,5 +1657,8 @@ class ColdGGUFExperts(nn.Module):
 
     def decode_align_block(self, tokens: int) -> int:
         """The block of routes when the layer's route split should also group this
-        batch's cold routes for the multi-route vector kernel, else 0."""
+        batch's cold routes for the multi-route vector kernel, else 0 (always for a
+        layer of several cold groups: each group groups its own routes)."""
+        if self.groups is not None:
+            return 0
         return select_decode_align(tokens, self.w13_type, self.w2_type, self.num_cold)
