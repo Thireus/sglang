@@ -28,39 +28,56 @@ struct MoeVecFusedTensors {
   int end;
 };
 
-// The routes sids[0..kN) of expert `expert` of the tensor vx of type kQuantType through row
-// `row`. kOwnBody: for IQ2_S the body of its own kernel (moe_vec_multi_iq2_s_routes: the weight
-// sub-block unpacked once for the routes) in place of the template's.
-template <typename scalar_t, int kQuantType, int kN, bool kOwnBody>
-static __device__ __forceinline__ void moe_vec_fused_type_routes(
+// The blocks of row `row` of expert `expert` of the tensor vx of type kQuantType (what the type's
+// one-tensor kernel calls x), and their number in *blocks_per_row. kOwnBody: for IQ2_S the layout
+// of its own kernel (moe_vec_multi_iq2_s) in place of the template's.
+template <int kQuantType, bool kOwnBody>
+static __device__ __forceinline__ const void* moe_vec_fused_row(
     const void* __restrict__ vx,
     const int expert,
+    const int ncols,
+    const int nrows,
+    const int row,
+    int* blocks_per_row) {
+  if constexpr (kOwnBody && kQuantType == 22) {
+    *blocks_per_row = ncols / QK_K;
+    return ((const block_iq2_s*)vx) + (int64_t)expert * nrows * *blocks_per_row + (int64_t)row * *blocks_per_row;
+  } else {
+    using Dot = MoeVecMultiDot<kQuantType>;
+    *blocks_per_row = ncols / Dot::kBlockSize;
+    const int64_t row_size = Dot::kRowMeta + (int64_t)*blocks_per_row * Dot::kBlockBytes;
+    return (const char*)vx + ((int64_t)expert * nrows + row) * row_size;
+  }
+}
+
+// The routes sids[0..kN) through the row x of a tensor of type kQuantType (moe_vec_fused_row).
+// kOwnBody: for IQ2_S the body of its own kernel (moe_vec_multi_iq2_s_routes: the weight sub-block
+// unpacked once for the routes) in place of the template's.
+template <typename scalar_t, int kQuantType, int kN, bool kOwnBody>
+static __device__ __forceinline__ void moe_vec_fused_type_routes(
+    const void* __restrict__ x,
     const void* __restrict__ vy,
     scalar_t* __restrict__ dst,
     const int32_t* __restrict__ sids,
-    const int ncols,
+    const int blocks_per_row,
     const int nrows,
     const int token_stride,
     const int top_k,
     const int row) {
   if constexpr (kOwnBody && kQuantType == 22) {
-    const int blocks_per_row = ncols / QK_K;
-    const block_iq2_s* x =
-        ((const block_iq2_s*)vx) + (int64_t)expert * nrows * blocks_per_row + (int64_t)row * blocks_per_row;
-    moe_vec_multi_iq2_s_routes<scalar_t, kN>(x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
+    moe_vec_multi_iq2_s_routes<scalar_t, kN>(
+        (const block_iq2_s*)x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
   } else {
-    using Dot = MoeVecMultiDot<kQuantType>;
-    const int blocks_per_row = ncols / Dot::kBlockSize;
-    const int64_t row_size = Dot::kRowMeta + (int64_t)blocks_per_row * Dot::kBlockBytes;
-    const void* x = (const char*)vx + ((int64_t)expert * nrows + row) * row_size;
     moe_vec_multi_gen_routes<scalar_t, kQuantType, kN>(
         x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
   }
 }
 
-// One block of routes of `expert` (inside the tensors' experts), looked up from tensor kIndex
-// on, whose type is kType: `valid` routes, first in the block when `whole` (the code built for
-// the count runs, as in the one-tensor kernels); a block with a hole goes route by route.
+// The block of routes at sids of `expert` (inside the tensors' experts), looked up from tensor
+// kIndex on, whose type is kType. What follows the lookup is the block's work in the type's
+// one-tensor kernel, in its order: the row, the count of the block's routes (they come first in
+// a block, its padding last) and the code built for that count; a block with a hole goes route
+// by route.
 template <typename scalar_t, int kRoutes, int kCount, int kIndex, int kType, int... kRest>
 static __device__ __forceinline__ void moe_vec_multi_fused_block(
     const MoeVecFusedTensors<kCount>& tensors,
@@ -68,8 +85,6 @@ static __device__ __forceinline__ void moe_vec_multi_fused_block(
     const void* __restrict__ vy,
     scalar_t* __restrict__ dst,
     const int32_t* __restrict__ sids,
-    const int valid,
-    const bool whole,
     const int ncols,
     const int nrows,
     const int token_stride,
@@ -79,19 +94,30 @@ static __device__ __forceinline__ void moe_vec_multi_fused_block(
   if constexpr (sizeof...(kRest) > 0) {
     if (expert >= tensors.lo[kIndex + 1]) {
       moe_vec_multi_fused_block<scalar_t, kRoutes, kCount, kIndex + 1, kRest...>(
-          tensors, expert, vy, dst, sids, valid, whole, ncols, nrows, token_stride, top_k, numel, row);
+          tensors, expert, vy, dst, sids, ncols, nrows, token_stride, top_k, numel, row);
       return;
     }
   }
-  const void* vx = tensors.weight[kIndex];
-  const int local = expert - tensors.lo[kIndex];
-  if (whole) {
-#define SGLANG_VEC_FUSED_CASE(N)                                             \
-  case N:                                                                    \
-    if constexpr (N <= kRoutes) {                                            \
-      moe_vec_fused_type_routes<scalar_t, kType, N, true>(                   \
-          vx, local, vy, dst, sids, ncols, nrows, token_stride, top_k, row); \
-    }                                                                        \
+  int blocks_per_row;
+  const void* x = moe_vec_fused_row<kType, true>(
+      tensors.weight[kIndex], expert - tensors.lo[kIndex], ncols, nrows, row, &blocks_per_row);
+
+  int valid = 0;   // routes of the block
+  int prefix = 0;  // leading routes of the block
+#pragma unroll
+  for (int r = 0; r < kRoutes; ++r) {
+    const bool ok = sids[r] >= 0 && sids[r] < numel;
+    valid += ok;
+    prefix += ok && prefix == r;
+  }
+
+  if (prefix == valid) {
+#define SGLANG_VEC_FUSED_CASE(N)                                              \
+  case N:                                                                     \
+    if constexpr (N <= kRoutes) {                                             \
+      moe_vec_fused_type_routes<scalar_t, kType, N, true>(                    \
+          x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row); \
+    }                                                                         \
     break;
     switch (valid) {
       SGLANG_VEC_FUSED_CASE(1)
@@ -112,7 +138,7 @@ static __device__ __forceinline__ void moe_vec_multi_fused_block(
   for (int r = 0; r < kRoutes; ++r) {
     if (sids[r] >= 0 && sids[r] < numel) {
       moe_vec_fused_type_routes<scalar_t, kType, 1, true>(
-          vx, local, vy, dst, sids + r, ncols, nrows, token_stride, top_k, row);
+          x, vy, dst, sids + r, blocks_per_row, nrows, token_stride, top_k, row);
     }
   }
 }
@@ -147,18 +173,8 @@ static __global__ void moe_vec_multi_fused(
     if (expert < tensors.lo[0] || expert >= tensors.end) {
       continue;
     }
-    const int32_t* sids = sorted_ids + jb * kRoutes;
-
-    int valid = 0;   // routes of the block
-    int prefix = 0;  // leading routes of the block
-#pragma unroll
-    for (int r = 0; r < kRoutes; ++r) {
-      const bool ok = sids[r] >= 0 && sids[r] < numel;
-      valid += ok;
-      prefix += ok && prefix == r;
-    }
     moe_vec_multi_fused_block<scalar_t, kRoutes, sizeof...(kTypes), 0, kTypes...>(
-        tensors, expert, vy, dst, sids, valid, prefix == valid, ncols, nrows, token_stride, top_k, numel, row);
+        tensors, expert, vy, dst, sorted_ids + jb * kRoutes, ncols, nrows, token_stride, top_k, numel, row);
   }
 }
 
@@ -183,8 +199,11 @@ static __device__ __forceinline__ void moe_vec_fused_route(
       return;
     }
   }
+  int blocks_per_row;
+  const void* x = moe_vec_fused_row<kType, false>(
+      tensors.weight[kIndex], expert - tensors.lo[kIndex], ncols, nrows, row, &blocks_per_row);
   moe_vec_fused_type_routes<scalar_t, kType, 1, false>(
-      tensors.weight[kIndex], expert - tensors.lo[kIndex], vy, dst, route, ncols, nrows, token_stride, top_k, row);
+      x, vy, dst, route, blocks_per_row, nrows, token_stride, top_k, row);
 }
 
 // grid (ceil(nrows / blockDim.y), 1, routes), block (32, rows per CTA): the launch of moe_vec_q
