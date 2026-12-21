@@ -514,8 +514,13 @@ class TestColdCallCasesGPU(TestColdCallGPU):
                     hc.select_cold_group_paths(tokens, layer.groups),
                     (("staged", 64), ("staged", 64)),
                 )
-            self.assertEqual(len(sums), 12)
-            self.assertEqual({n for n, _ in sums}, {"_compact_weight_and_sum"})
+            # the layer's 12 calls (3 token counts, with and without the split's
+            # grouping, plain and folded) all sum the compact rows; the other 3 sums
+            # are the reference's own, one a token count
+            names = [n for n, _ in sums]
+            self.assertEqual(names.count("_compact_weight_and_sum"), 12)
+            self.assertEqual(names.count("_weight_and_sum"), 3)
+            self.assertEqual(len(names), 15)
 
     def test_two_block_sizes_in_one_call(self):
         """Two alignments of different block sizes in one call: IQ2_S on the staged
