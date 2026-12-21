@@ -2387,11 +2387,11 @@ class Envs:
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
-    # input: the vector kernel costs a pass over the packed matrix a row. While this
-    # is not set, a type that the batched MMQ kernel takes above stops at 2 rows (1
-    # for IQ5_K, IQ6_K, IQ5_KS, IQ4_KT, Q6_0 and Q8_KV, 3 for IQ2_K), and a type that
-    # dequantises above at this default (8 for IQ5_K, IQ6_K and IQ5_KS). Set, it is
-    # the one limit of every type.
+    # input: the vector kernel takes the rows in one pass over the packed matrix and
+    # costs more with every row. While this is not set, a type that the batched MMQ
+    # kernel takes above stops at its own limit, 2 to 6 rows (a small matrix at 8 or
+    # 12), and a type that dequantises above at this default (8 for IQ5_K, IQ6_K and
+    # IQ5_KS). Set, it is the one limit of every type.
     SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
     # Past that limit a dense layer of a type of the GGUF MMQ kernel runs the batched
     # form of that kernel (int8 tensor cores, straight from the packed rows) up to
