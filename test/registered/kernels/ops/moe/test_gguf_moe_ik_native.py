@@ -717,6 +717,83 @@ class TestGgufMoeIkNative(CustomTestCase):
                 self.assertTrue(torch.equal(native, out), f"{name} T={tokens}")
 
     @torch.inference_mode()
+    def test_merged_layer_one_call(self):
+        """A merged GGUF layer (QKV, gate and up) whose shards share an ik type runs one
+        call over the padded matrix: the per-shard calls' bits on the vector kernel, their
+        values on dequantise-and-multiply. A shard of another type, or of another row
+        size, keeps one call a shard."""
+        from torch import nn
+
+        from sglang.srt.layers.quantization import gguf as layer
+
+        gen = torch.Generator(device="cuda").manual_seed(166)
+        # a QKV layer and a gate and up layer
+        layers = ((384, 128, 128), (512, 512))
+
+        def merged(shards, types):
+            lin = nn.Module()
+            lin.quant_method = layer.GGUFLinearMethod(layer.GGUFConfig())
+            q = nn.Parameter(
+                torch.empty(0, dtype=torch.uint8, device="cuda"), requires_grad=False
+            )
+            q.data_container = [w for w in shards]
+            q.shard_id = list(range(len(shards)))
+            q.shard_id_map = {i: i for i in range(len(shards))}
+            lin.qweight = q
+            qt = nn.Parameter(
+                torch.zeros(len(shards), dtype=torch.uint8), requires_grad=False
+            )
+            qt.weight_type = types[0]
+            qt.shard_weight_type = dict(enumerate(types))
+            lin.qweight_type = qt
+            lin.quant_method.process_weights_after_loading(lin)
+            return lin
+
+        for qtype, sizes in [(t, s) for t in TYPES for s in layers]:
+            with self.subTest(T.by_id(qtype).name, shards=sizes):
+                shards = [packed_rows(qtype, (n,), HIDDEN, gen) for n in sizes]
+                lin = merged(shards, [qtype] * len(sizes))
+                self.assertEqual(lin.gguf_merged_type, qtype)
+                limit = layer.native_vec_max_rows(qtype)
+                for tokens in sorted({1, 4, 6, 17, limit, limit + 1, 100, 300}):
+                    x = torch.randn(tokens, HIDDEN, generator=gen, device="cuda")
+                    x = x.bfloat16()
+                    y = lin.quant_method.apply(lin, x)
+                    per = torch.cat(
+                        [layer.fused_mul_mat_gguf(x, w, qtype) for w in shards], dim=1
+                    )
+                    if tokens <= limit:
+                        self.assertTrue(torch.equal(y, per), f"T={tokens}")
+                    else:
+                        # the dense bf16 matmul's last bits depend on its shape (up
+                        # to 1.4e-5 between two splits of the same rows)
+                        self.assertLessEqual(nmse(y, per), 5e-5, f"T={tokens}")
+        # mixed: one shard of another type (another row size too), and the same type
+        # behind a shard of another width
+        a, b = 144, 145
+        shards = [
+            packed_rows(a, (256,), HIDDEN, gen),
+            packed_rows(b, (128,), HIDDEN, gen),
+        ]
+        lin = merged(shards, [a, b])
+        self.assertIsNone(lin.gguf_merged_type)
+        x = torch.randn(3, HIDDEN, generator=gen, device="cuda").bfloat16()
+        y = lin.quant_method.apply(lin, x)
+        per = torch.cat(
+            [
+                layer.fused_mul_mat_gguf(x, shards[0], a),
+                layer.fused_mul_mat_gguf(x, shards[1], b),
+            ],
+            dim=1,
+        )
+        self.assertTrue(torch.equal(y, per))
+        shards = [
+            packed_rows(a, (256,), HIDDEN, gen),
+            packed_rows(a, (128,), 2560, gen),
+        ]
+        self.assertIsNone(merged(shards, [a, a]).gguf_merged_type)
+
+    @torch.inference_mode()
     def test_scalar_rows_off_the_256_step(self):
         """Q6_0 and Q8_KV rows are any multiple of 32 values wide, the kernels take whole
         steps of 256: a dense layer and an all-GGUF MoE layer of another width stay on
