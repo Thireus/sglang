@@ -879,7 +879,8 @@ class TestGgufMoeClassicMmq(CustomTestCase):
                 self.assertEqual(reserved(), dense, tag)
                 w = lin.qweight
                 self.assertEqual(layer.native_dense_route(x, w, qtype), "dequant", tag)
-                want = x @ layer.dequantize_gguf_weight(w, qtype, x.dtype).T
+                deq = layer.dequantize_gguf_weight(w, qtype, x.dtype)
+                want = x @ deq.T
                 s = torch.cuda.Stream()
                 s.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(s):
@@ -887,16 +888,26 @@ class TestGgufMoeClassicMmq(CustomTestCase):
                 torch.cuda.current_stream().wait_stream(s)
                 self.assertTrue(torch.equal(y, want), tag)
                 self.assertEqual(reserved(), dense, tag)
-                g = torch.cuda.CUDAGraph()
-                torch.cuda.synchronize()
-                base = torch.cuda.memory_allocated()
-                torch.cuda.reset_peak_memory_stats()
-                with torch.cuda.graph(g, stream=s):
-                    yg = lin.quant_method.apply(lin, x)
-                torch.cuda.synchronize()
-                grown = torch.cuda.max_memory_allocated() - base
+
+                def capture(fn):
+                    g = torch.cuda.CUDAGraph()
+                    torch.cuda.synchronize()
+                    base = torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    with torch.cuda.graph(g, stream=s):
+                        out = fn()
+                    torch.cuda.synchronize()
+                    return g, out, torch.cuda.max_memory_allocated() - base
+
+                # Since torch 2.15 each captured matmul takes a cuBLAS workspace from
+                # the graph's pool for the call: a plain matmul of the same shape
+                # gives the toolchain's share of the peak.
+                plain = capture(lambda: x @ deq.T)[2]
+                g, yg, grown = capture(lambda: lin.quant_method.apply(lin, x))
                 self.assertLess(
-                    grown, dense // 4, f"{tag}: {grown} bytes in the capture"
+                    grown - plain,
+                    dense // 4,
+                    f"{tag}: {grown} bytes in the capture, {plain} for a plain matmul",
                 )
                 yg.zero_()
                 g.replay()
