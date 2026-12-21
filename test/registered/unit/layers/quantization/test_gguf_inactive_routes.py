@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from gguf import GGMLQuantizationType, dequantize, quantize
+from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, dequantize, quantize
 
 from sglang.kernels.ops.moe import gguf_moe_vec
 from sglang.srt.environ import envs
@@ -535,6 +535,63 @@ class TestGgufInactiveRoutes(CustomTestCase):
             with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
                 gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144})
             self.assertEqual(len(built), 2)
+
+    def test_moe_mmq_kernel_of_classic_types_is_built_at_load(self):
+        """A MoE layer of classic types builds the tensor-core MMQ kernel of its types
+        when its weights are loaded, so its first batch above 64 tokens compiles
+        nothing: only when every projection runs on it (experts of whole 256-value
+        steps) and not with SGLANG_GGUF_CLASSIC_MMQ=legacy or
+        SGLANG_GGUF_NATIVE_TYPES=none."""
+        method = gguf_runtime.GGUFMoEMethod(GGUFConfig())
+
+        def layer(w13_type, w13_values, w2_type, w2_values):
+            def experts(quant_type, rows, values):
+                block_size, type_size = GGML_QUANT_SIZES[quant_type]
+                row_bytes = values // block_size * type_size
+                return torch.zeros(
+                    (2, rows, row_bytes), dtype=torch.uint8, device="cuda"
+                )
+
+            return SimpleNamespace(
+                w13_qweight=experts(w13_type, 512, w13_values),
+                w13_qweight_type=SimpleNamespace(weight_type=int(w13_type)),
+                w2_qweight=experts(w2_type, w13_values, w2_values),
+                w2_qweight_type=SimpleNamespace(weight_type=int(w2_type)),
+            )
+
+        Q = GGMLQuantizationType
+        cases = (
+            ("mma", layer(Q.Q4_K, 256, Q.Q4_K, 256), {12}),
+            ("mma", layer(Q.Q4_K, 512, Q.Q6_K, 256), {12, 14}),
+            ("mma", layer(Q.IQ2_S, 256, Q.IQ2_S, 512), {22}),
+            # a projection of 288 values a row keeps the earlier kernels
+            ("mma", layer(Q.Q4_0, 256, Q.Q4_0, 288), set()),
+            ("mma", layer(Q.Q4_K, 256, Q.Q4_0, 288), set()),
+            ("legacy", layer(Q.Q4_K, 256, Q.Q4_K, 256), set()),
+            ("none", layer(Q.Q4_K, 256, Q.Q4_K, 256), set()),
+        )
+        for mode, moe_layer, expected in cases:
+            built = []
+            with (
+                envs.SGLANG_GGUF_CLASSIC_MMQ.override(
+                    "legacy" if mode == "legacy" else "mma"
+                ),
+                envs.SGLANG_GGUF_NATIVE_TYPES.override(
+                    "none" if mode == "none" else "all"
+                ),
+                patch.object(
+                    gguf_runtime,
+                    "_jit_gguf_moe_mmq_module",
+                    lambda d, t, b: built.append((d, t, b)),
+                ),
+            ):
+                method.process_weights_after_loading(moe_layer)
+            self.assertEqual({t for _, t, _ in built}, expected, (mode, expected))
+            for dtype, quant_type, block in built:
+                self.assertEqual(dtype, torch.bfloat16)
+                self.assertEqual(
+                    block, gguf_runtime.gguf_moe_mmq_block_size(quant_type)
+                )
 
     @torch.inference_mode()
     def test_nonlocal_routes_preserve_local_contributions(self):
