@@ -305,6 +305,60 @@ def gguf_vec_rows_matmul(
     return output
 
 
+# ggml's own types of the vector kernels: id -> (values a block, bytes a block, the
+# address a packed row starts on). A packed row is whole blocks, no header; a block
+# with a half2 (d, m) pair is read 4 bytes at a time there, the others 2.
+GGUF_VEC_GGML_TYPES: Dict[int, Tuple[int, int, int]] = {
+    2: (32, 18, 2),  # Q4_0
+    3: (32, 20, 4),  # Q4_1
+    6: (32, 22, 2),  # Q5_0
+    7: (32, 24, 4),  # Q5_1
+    8: (32, 34, 2),  # Q8_0
+    10: (256, 84, 4),  # Q2_K
+    11: (256, 110, 2),  # Q3_K
+    12: (256, 144, 4),  # Q4_K
+    13: (256, 176, 4),  # Q5_K
+    14: (256, 210, 2),  # Q6_K
+    16: (256, 66, 2),  # IQ2_XXS
+    17: (256, 74, 2),  # IQ2_XS
+    18: (256, 98, 2),  # IQ3_XXS
+    19: (256, 50, 2),  # IQ1_S
+    20: (32, 18, 2),  # IQ4_NL
+    21: (256, 110, 2),  # IQ3_S
+    22: (256, 82, 2),  # IQ2_S
+    23: (256, 136, 2),  # IQ4_XS
+    29: (256, 56, 2),  # IQ1_M
+}
+
+
+def gguf_vec_rows_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) -> bool:
+    """Whether ``gguf_vec_rows_matmul`` takes this call of a ggml type: the kernel on
+    (SGLANG_GGUF_VEC_ROWS_PER_PASS above 0), a 2-D contiguous input in a dtype the
+    kernel is built for and contiguous packed rows of whole blocks on the address the
+    type's blocks need. A caller keeps its other vector path when it does not. (The
+    ik types ask ``gguf_a8_vec_matmul_serves``.)"""
+    layout = GGUF_VEC_GGML_TYPES.get(int(type))
+    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+        return False
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    values, block, alignment = layout
+    row_bytes = qweight.shape[1]
+    return (
+        qweight.dtype == torch.uint8
+        and x.is_cuda
+        and qweight.device == x.device
+        and x.is_contiguous()
+        and qweight.is_contiguous()
+        and qweight.shape[0] > 0
+        and row_bytes % block == 0
+        and x.shape[1] == row_bytes // block * values
+        and row_bytes % alignment == 0
+        and qweight.data_ptr() % alignment == 0
+        and gguf_vec_rows_per_pass() > 0
+    )
+
+
 @debug_kernel_api
 def gguf_a8_vec_matmul(
     x: torch.Tensor,

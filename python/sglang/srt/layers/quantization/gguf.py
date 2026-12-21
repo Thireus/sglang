@@ -84,6 +84,8 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
+        gguf_vec_rows_matmul,
+        gguf_vec_rows_serves,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
     from sglang.kernels.ops.quantization.gguf_dequantize import (
@@ -454,7 +456,11 @@ def fused_mul_mat_gguf(
         y = gguf_mmq_matmul(x, qweight, qweight_type)
     # enable MMVQ in contiguous batching with batch_size=1
     elif x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
-        y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+        if _is_cuda and gguf_vec_rows_serves(x, qweight, qweight_type):
+            # the dense vector kernel: one pass over the packed weights for the rows
+            y = gguf_vec_rows_matmul(x, qweight, qweight_type)
+        else:
+            y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants)
     elif qweight_type in MMQ_QUANT_TYPES:
         y = ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
