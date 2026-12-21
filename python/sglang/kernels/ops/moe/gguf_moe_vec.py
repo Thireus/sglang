@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 
@@ -99,7 +99,10 @@ def _jit_gguf_moe_vec_module(
         "gguf_moe_vec",
         *args,
         cuda_files=["moe/gguf_moe_vec.cuh"],
-        cuda_wrappers=[("project", f"gguf_moe_a8_vec<{args}>")],
+        cuda_wrappers=[
+            ("project", f"gguf_moe_a8_vec<{args}>"),
+            ("quantize", f"gguf_moe_a8_vec_quantize<{args}>"),
+        ],
         extra_cuda_cflags=flags,
     )
 
@@ -114,6 +117,11 @@ def gguf_moe_a8_vec(
     row: int,
     tokens: int,
     rows_per_block: int | None = None,
+    *,
+    expert_range: Optional[Tuple[int, int]] = None,
+    out: Optional[torch.Tensor] = None,
+    quantized_input: Optional[torch.Tensor] = None,
+    prequantized: bool = False,
 ) -> torch.Tensor:
     """Project packed GGUF experts, writing zero for every negative route.
 
@@ -125,16 +133,60 @@ def gguf_moe_a8_vec(
     Quantization, vector reduction and output rounding match the AOT operation.
     ``rows_per_block`` picks the build (rows of N per CTA); None follows
     SGLANG_GGUF_MOE_VEC_ROWS_PER_BLOCK. The output does not depend on it.
+
+    One cold group of a layer of several types: ``expert_range`` (lo, hi) says that
+    ``weight`` holds the experts lo .. hi - 1 of the ids (None: 0 .. E - 1); a route
+    of another expert >= 0 is not written, a negative one is written zero. ``out``
+    [tokens * top_k, row]: the rows are written there (not zero-filled: the caller
+    owns the other rows). ``quantized_input`` int32 [tokens, padded K / 32 * 9]: the
+    scratch of the Q8_1 rows of ``input``; with ``prequantized`` it already holds
+    them (``gguf_moe_a8_vec_quantize``) and the call makes one launch.
     """
-    output = torch.zeros((tokens * top_k, row), dtype=input.dtype, device=input.device)
+    if out is None:
+        output = torch.zeros(
+            (tokens * top_k, row), dtype=input.dtype, device=input.device
+        )
+    else:
+        output = out
     padded = (input.shape[1] + 511) // 512 * 512
-    quantized_input = torch.empty(
-        (tokens, padded // 32 * 9), dtype=torch.int32, device=input.device
-    )
+    if quantized_input is None:
+        if prequantized:
+            raise ValueError("prequantized needs the quantized_input it names")
+        quantized_input = torch.empty(
+            (tokens, padded // 32 * 9), dtype=torch.int32, device=input.device
+        )
+    lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
     _jit_gguf_moe_vec_module(input.dtype, int(type), rows_per_block).project(
-        input, weight, topk_ids, output, quantized_input, top_k, row, tokens
+        input,
+        weight,
+        topk_ids,
+        output,
+        quantized_input,
+        top_k,
+        row,
+        tokens,
+        int(bool(prequantized)),
+        int(lo),
+        int(hi),
     )
     return output
+
+
+def gguf_moe_a8_vec_quantize(
+    input: torch.Tensor, type: int, rows_per_block: int | None = None
+) -> torch.Tensor:
+    """int32 [tokens, padded K / 32 * 9]: the Q8_1 rows of ``input`` that
+    ``gguf_moe_a8_vec`` (and the multi-route vector kernel) read, in one launch, for
+    several projections of the same input (``prequantized``). The rows do not depend
+    on ``type``: it only names the build that holds the launch."""
+    padded = (input.shape[1] + 511) // 512 * 512
+    quantized = torch.empty(
+        (input.shape[0], padded // 32 * 9), dtype=torch.int32, device=input.device
+    )
+    _jit_gguf_moe_vec_module(input.dtype, int(type), rows_per_block).quantize(
+        input, quantized
+    )
+    return quantized
 
 
 # int32 zeros [tokens, 1] a (device, tokens): the routes of a dense matrix, which
@@ -424,5 +476,8 @@ def gguf_a8_vec_matmul(
             1,
             rows,
             n,
+            0,
+            0,
+            1,
         )
     return output

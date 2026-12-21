@@ -9,7 +9,7 @@ The device code is ported from ik_llama.cpp's MoE MMQ (``mmq_id``) path, see
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 
@@ -131,6 +131,11 @@ def gguf_moe_mmq(
     top_k: int,
     tokens: int,
     block: int = GGUF_MOE_MMQ_DEFAULT_BLOCK,
+    *,
+    expert_range: Optional[Tuple[int, int]] = None,
+    out: Optional[torch.Tensor] = None,
+    quantized_input: Optional[torch.Tensor] = None,
+    prequantized: bool = False,
 ) -> torch.Tensor:
     """Project aligned routes through packed GGUF experts; inactive routes stay zero.
 
@@ -139,12 +144,30 @@ def gguf_moe_mmq(
     ``moe_align_block_size(ids, block, E, pad_expert_ids=True)``; negative ids,
     padding and blocks past ``num_tokens_post_padded`` are skipped on the device,
     so the call is CUDA-graph safe. Returns [tokens * top_k, row] in input dtype.
+
+    One cold group of a layer of several types: ``expert_range`` (lo, hi) says that
+    ``weight`` holds the experts lo .. hi - 1 of ``expert_ids`` (None: 0 .. E - 1),
+    the blocks of the other experts are skipped; ``out`` [tokens * top_k, row]
+    takes the rows (not zero-filled: the caller owns the other rows);
+    ``quantized_input`` int32 [K / 128, tokens, 36] is the scratch of the
+    activations in the type's layout (``gguf_moe_mmq_layout``), and with
+    ``prequantized`` it already holds them (an earlier call of the same layout on
+    the same input): one launch.
     """
     k = input.shape[1]
-    output = torch.zeros((tokens * top_k, row), dtype=input.dtype, device=input.device)
-    quantized_input = torch.empty(
-        (k // 128, tokens, 36), dtype=torch.int32, device=input.device
-    )
+    if out is None:
+        output = torch.zeros(
+            (tokens * top_k, row), dtype=input.dtype, device=input.device
+        )
+    else:
+        output = out
+    if quantized_input is None:
+        if prequantized:
+            raise ValueError("prequantized needs the quantized_input it names")
+        quantized_input = torch.empty(
+            (k // 128, tokens, 36), dtype=torch.int32, device=input.device
+        )
+    lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
     _jit_gguf_moe_mmq_module(input.dtype, int(type), int(block)).project(
         input,
         weight,
@@ -156,8 +179,23 @@ def gguf_moe_mmq(
         top_k,
         row,
         tokens,
+        int(bool(prequantized)),
+        int(lo),
+        int(hi),
     )
     return output
+
+
+# The types whose product reads the activations' block sums (mmq_classic.cuh, kActSums):
+# their activations are quantised in a layout of their own (ds4), every other type's in d4.
+_GGUF_MOE_MMQ_ACT_SUMS_TYPES = frozenset({3, 7, 12, 13})
+
+
+def gguf_moe_mmq_layout(type: int) -> str:
+    """The layout the kernel quantises its activations to for ``type`` ("d4" or
+    "ds4"): calls of two types of one layout can share the quantised activations
+    (``prequantized``)."""
+    return "ds4" if int(type) in _GGUF_MOE_MMQ_ACT_SUMS_TYPES else "d4"
 
 
 # The dense form of the kernel: one packed matrix, a batch of consecutive activation

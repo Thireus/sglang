@@ -15,7 +15,9 @@ static __global__ void moe_vec_q(
     const int topk,
     const int ncols,
     const int nrows,
-    const int token_stride) {
+    const int token_stride,
+    const int expert_lo,
+    const int expert_hi) {
   const auto row = blockIdx.x * blockDim.y + threadIdx.y;
 
   const auto token = blockIdx.z / topk;
@@ -30,6 +32,11 @@ static __global__ void moe_vec_q(
     }
     return;
   }
+  // weights of the experts [expert_lo, expert_hi) only (one cold group of a layer of several
+  // types): the route of another expert is left as it is
+  if (expert < expert_lo || expert >= expert_hi) {
+    return;
+  }
 
   const int blocks_per_row = ncols / qk;
   const int blocks_per_warp = vdr * WARP_SIZE / qi;
@@ -37,7 +44,7 @@ static __global__ void moe_vec_q(
   // partial sum for each thread
   float tmp = 0.0f;
 
-  const block_q_t* x = ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
+  const block_q_t* x = ((const block_q_t*)vx) + (expert - expert_lo) * nrows * blocks_per_row;
   const block_q8_1* y = (const block_q8_1*)(((const int*)vy) + token * token_stride);
 
   for (auto i = threadIdx.x / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
@@ -72,12 +79,15 @@ static void moe_vec_q4_0_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -91,12 +101,15 @@ static void moe_vec_q4_1_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK4_0, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -110,12 +123,15 @@ static void moe_vec_q5_0_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -129,12 +145,15 @@ static void moe_vec_q5_1_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -148,12 +167,15 @@ static void moe_vec_q8_0_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -167,12 +189,15 @@ static void moe_vec_q2_K_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -186,12 +211,15 @@ static void moe_vec_q3_K_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -205,12 +233,15 @@ static void moe_vec_q4_K_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -224,12 +255,15 @@ static void moe_vec_q5_K_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -243,12 +277,15 @@ static void moe_vec_q6_K_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -262,12 +299,14 @@ static void moe_vec_iq2_xxs_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI2_XXS, block_iq2_xxs, 1, vec_dot_iq2_xxs_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI2_XXS, block_iq2_xxs, 1, vec_dot_iq2_xxs_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -281,12 +320,14 @@ static void moe_vec_iq2_xs_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI2_XS, block_iq2_xs, 1, vec_dot_iq2_xs_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI2_XS, block_iq2_xs, 1, vec_dot_iq2_xs_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -300,12 +341,14 @@ static void moe_vec_iq2_s_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI2_S, block_iq2_s, 1, vec_dot_iq2_s_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI2_S, block_iq2_s, 1, vec_dot_iq2_s_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -319,12 +362,14 @@ static void moe_vec_iq3_xxs_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -338,12 +383,14 @@ static void moe_vec_iq1_s_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI1_S, block_iq1_s, 1, vec_dot_iq1_s_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI1_S, block_iq1_s, 1, vec_dot_iq1_s_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -357,12 +404,14 @@ static void moe_vec_iq1_m_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI1_M, block_iq1_m, 1, vec_dot_iq1_m_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI1_M, block_iq1_m, 1, vec_dot_iq1_m_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -376,12 +425,15 @@ static void moe_vec_iq4_nl_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK4_NL, QI4_NL, block_iq4_nl, VDR_Q4_0_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -395,12 +447,14 @@ static void moe_vec_iq4_xs_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI4_XS, block_iq4_xs, 1, vec_dot_iq4_xs_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI4_XS, block_iq4_xs, 1, vec_dot_iq4_xs_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }
 
 template <typename scalar_t>
@@ -414,10 +468,12 @@ static void moe_vec_iq3_s_q8_1_cuda(
     const int ncols,
     const int nrows,
     const int token_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int expert_lo = 0,
+    const int expert_hi = 2147483647) {
   const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1>
-      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  moe_vec_q<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi);
 }

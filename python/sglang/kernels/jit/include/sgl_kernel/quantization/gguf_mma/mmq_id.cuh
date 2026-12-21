@@ -1531,6 +1531,8 @@ static __device__ __forceinline__ void mmq_write_back_mma_id(
 // x: weights [E, N, row_bytes]; y: [K / 128][nrows_y] block_q8_1_mmq; dst: [numel, N].
 // A sorted id s < numel is route s: its activation row is s / top_k (top_k = 1 for the down
 // projection, whose input is already per route); s >= numel is padding.
+// x holds the experts [expert_lo, expert_hi) of expert_ids (one cold group of a layer of several
+// types; 0 and E otherwise): a block of another expert is skipped, x's expert is expert - expert_lo.
 template <typename scalar_t, int kType, int mmq_x, bool need_check>
 __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     const char* __restrict__ x,
@@ -1546,7 +1548,8 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     const int nrows_y,
     const int top_k,
     const int numel,
-    const int num_experts) {
+    const int expert_lo,
+    const int expert_hi) {
   using Traits = MmqTraits<kType>;
   static_assert(mmq_x % mmq_granularity(mmq_x) == 0, "mmq_x must be a multiple of the granularity");
 
@@ -1563,7 +1566,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     return;
   }
   const int expert = expert_ids[jt];
-  if (expert < 0 || expert >= num_experts) {
+  if (expert < expert_lo || expert >= expert_hi) {
     return;
   }
 
@@ -1576,7 +1579,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
   }
   __syncthreads();
 
-  const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
+  const char* xt = x + (int64_t)(expert - expert_lo) * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
   const int blocks_per_row = ncols_x / QK_K;
 

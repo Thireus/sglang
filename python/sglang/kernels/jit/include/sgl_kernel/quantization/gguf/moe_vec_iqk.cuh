@@ -729,7 +729,9 @@ static __global__ void moe_vec_iqk(
     const int topk,
     const int ncols,
     const int nrows,
-    const int token_stride) {
+    const int token_stride,
+    const int expert_lo,
+    const int expert_hi) {
   constexpr int qi = QK_K / 8;  // QI4_XS: 32 four-value words per block
   const auto row = blockIdx.x * blockDim.y + threadIdx.y;
   const auto token = blockIdx.z / topk;
@@ -744,11 +746,15 @@ static __global__ void moe_vec_iqk(
     }
     return;
   }
+  // a route of another cold group (outside [expert_lo, expert_hi)) is left as it is
+  if (expert < expert_lo || expert >= expert_hi) {
+    return;
+  }
 
   const int blocks_per_row = ncols / QK_K;
   const int blocks_per_warp = vdr * WARP_SIZE / qi;
   const int64_t row_size = row_meta + (int64_t)blocks_per_row * sizeof(block_q_t);
-  const void* x = (const char*)vx + ((int64_t)expert * nrows + row) * row_size;
+  const void* x = (const char*)vx + ((int64_t)(expert - expert_lo) * nrows + row) * row_size;
   const block_q8_1* y = (const block_q8_1*)(((const int*)vy) + token * token_stride);
 
   float tmp = 0.0f;
@@ -767,24 +773,26 @@ static __global__ void moe_vec_iqk(
   }
 }
 
-#define SGLANG_MOE_VEC_IQK_LAUNCHER(name, block, meta, dot)                                                \
-  template <typename scalar_t>                                                                             \
-  static void name(                                                                                        \
-      const void* vx,                                                                                      \
-      const void* vy,                                                                                      \
-      scalar_t* dst,                                                                                       \
-      const int* topk_ids,                                                                                 \
-      const int top_k,                                                                                     \
-      const int tokens,                                                                                    \
-      const int ncols,                                                                                     \
-      const int nrows,                                                                                     \
-      const int token_stride,                                                                              \
-      cudaStream_t stream) {                                                                               \
-    const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;                               \
-    const dim3 block_nums(block_num_y, 1, tokens * top_k);                                                 \
-    const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);                                                  \
-    moe_vec_iqk<scalar_t, block, meta, 4, dot>                                                             \
-        <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride); \
+#define SGLANG_MOE_VEC_IQK_LAUNCHER(name, block, meta, dot)                              \
+  template <typename scalar_t>                                                           \
+  static void name(                                                                      \
+      const void* vx,                                                                    \
+      const void* vy,                                                                    \
+      scalar_t* dst,                                                                     \
+      const int* topk_ids,                                                               \
+      const int top_k,                                                                   \
+      const int tokens,                                                                  \
+      const int ncols,                                                                   \
+      const int nrows,                                                                   \
+      const int token_stride,                                                            \
+      cudaStream_t stream,                                                               \
+      const int expert_lo,                                                               \
+      const int expert_hi) {                                                             \
+    const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;             \
+    const dim3 block_nums(block_num_y, 1, tokens * top_k);                               \
+    const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);                                \
+    moe_vec_iqk<scalar_t, block, meta, 4, dot><<<block_nums, block_dims, 0, stream>>>(   \
+        vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, expert_lo, expert_hi); \
   }
 
 SGLANG_MOE_VEC_IQK_LAUNCHER(moe_vec_iq4_ks_q8_1_cuda, block_iq4_ks, IQ4_KS_ROW_META, vec_dot_iq4_ks_q8_1)
