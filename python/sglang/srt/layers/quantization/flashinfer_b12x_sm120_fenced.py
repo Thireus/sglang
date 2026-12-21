@@ -1,10 +1,12 @@
-# sglang patch 028b: FlashInfer 0.7.2's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py
-# (sha256 6739702e27afad21767b71024678b35c6892e3f9c74aaff375fb3f6734399f86) with one added line, the
-# fence.proxy.async right after the TMA producer's empty-slot wait in the mainloop load loop, which orders
-# the MMA warps' ldmatrix reads of a slot before the TMA refill of that slot, and one comment line reworded
-# (the note on where get_ptr_as_int64 comes from). Everything else is FlashInfer's, under the notice below.
-# fp8_utils._install_b12x_refill_fence() loads it in place of FlashInfer's module when the installed module
-# is that exact file. Retire it with 028b once FlashInfer fences the refill.
+# sglang patch 028b: FlashInfer 0.7.6.post1's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py
+# (sha256 73d5851e5a7e85301cd5867e6ddf0111c2690a2ab2530db0058c0c7125a4f73c) with two added lines, the
+# fence.proxy.async right after the TMA producer's empty-slot wait in the mainloop load loop and the same
+# fence after the empty-slot wait of the SVDQuant correction loop, which order the MMA warps' ldmatrix reads
+# of a slot before the TMA refill of that slot (flashinfer-ai/flashinfer#7676, merged as e34e5713, in no
+# release yet), and one comment line reworded (the note on where get_ptr_as_int64 comes from). Everything
+# else is FlashInfer's, under the notice below. fp8_utils._install_b12x_refill_fence() loads it in place of
+# FlashInfer's module when the installed module is that exact file. Retire it with 028b once FlashInfer
+# fences the refill in a release.
 # isort: skip_file (FlashInfer's file below is kept byte for byte, its import order included)
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
@@ -265,6 +267,7 @@ class DenseGemmKernel:
         load_path: Literal["tma", "cpasync"] = "tma",
         swap_ab: bool = False,
         enable_iket: bool = False,
+        use_tma_store: bool = True,
     ):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -294,6 +297,9 @@ class DenseGemmKernel:
         self.use_m1_non_tma_sfa = use_m1_non_tma_sfa
         self.load_path = load_path
         self.swap_ab = swap_ab
+        self.use_tma_store = use_tma_store
+        if not use_tma_store and split_k_slices != 1:
+            raise ValueError("Non-TMA output stores require split_k_slices=1")
         # IKET is a compile-time diagnostic. Every marker is guarded with
         # const_expr so the default specialization contains no tracing ops.
         self.enable_iket = enable_iket
@@ -583,11 +589,15 @@ class DenseGemmKernel:
             1,
             internal_type=cutlass.Int16,
         )
-        tma_atom_c, tma_tensor_c = self._make_tma_store_atoms_and_tensors(
-            c,
-            self.epi_smem_layout_staged,
-            self.epi_tile,
-        )
+        if cutlass.const_expr(self.use_tma_store):
+            tma_atom_c, tma_tensor_c = self._make_tma_store_atoms_and_tensors(
+                c,
+                self.epi_smem_layout_staged,
+                self.epi_tile,
+            )
+        else:
+            # No output descriptor is valid for a non-aligned row stride.
+            tma_atom_c, tma_tensor_c = tma_atom_a, c
         if cutlass.const_expr(self.svdquant_enabled):
             svdquant_a = svdquant_l1 if self.swap_ab else svdquant_d
             svdquant_b = svdquant_d if self.swap_ab else svdquant_l1
@@ -1060,9 +1070,6 @@ class DenseGemmKernel:
         svdquant_l1: Optional[cute.Tensor],
         svdquant_bias: Optional[cute.Tensor],
     ):
-        # Keep alpha in FP32 for precision
-        alpha_value = alpha[0].to(cutlass.Float32)
-
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -1081,7 +1088,7 @@ class DenseGemmKernel:
                 cpasync.prefetch_descriptor(tma_atom_sfa)
             if cutlass.const_expr(self.load_path == "tma"):
                 cpasync.prefetch_descriptor(tma_atom_sfb)
-            if cutlass.const_expr(not self.use_m1_non_tma_c):
+            if cutlass.const_expr(self.use_tma_store and not self.use_m1_non_tma_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
             if cutlass.const_expr(svdquant_d is not None):
                 cpasync.prefetch_descriptor(tma_atom_svdquant_a)
@@ -1413,6 +1420,9 @@ class DenseGemmKernel:
 
         if cutlass.const_expr(self.enable_pdl):
             griddepcontrol_wait()
+
+        # Keep alpha in FP32 for precision
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         k_tile_cnt = cute.size(gA_mkl, mode=[3])
         block_idx = cute.arch.block_idx()
@@ -1989,16 +1999,19 @@ class DenseGemmKernel:
                         gC_mnl_slice, self.epi_tile
                     )
 
-                    bSG_sD, bSG_gD = cpasync.tma_partition(
-                        tma_atom_c,
-                        0,
-                        cute.make_layout(1),
-                        sepi_for_tma_partition,
-                        tcgc_for_tma_partition,
-                    )
-
-                    epi_rest_m = bSG_gD.shape[1][0]
-                    epi_rest_n = bSG_gD.shape[1][1]
+                    if cutlass.const_expr(self.use_tma_store):
+                        bSG_sD, bSG_gD = cpasync.tma_partition(
+                            tma_atom_c,
+                            0,
+                            cute.make_layout(1),
+                            sepi_for_tma_partition,
+                            tcgc_for_tma_partition,
+                        )
+                        epi_rest_m = bSG_gD.shape[1][0]
+                        epi_rest_n = bSG_gD.shape[1][1]
+                    else:
+                        epi_rest_m = self.tile_shape_mnk[0] // self.epi_tile[0]
+                        epi_rest_n = self.tile_shape_mnk[1] // self.epi_tile[1]
                     epi_tile_m = self.epi_tile[0]
                     epi_tile_n = self.epi_tile[1]
                     mma_tile_m = self.tile_shape_mnk[0] // cute.size(tRS_rAcc, mode=[1])
@@ -2188,8 +2201,9 @@ class DenseGemmKernel:
                                 # The TMA store issued from this sC buffer,
                                 # possibly by the previous work tile, may
                                 # still be reading it.
-                                if warp_idx == 0:
-                                    tma_store_pipeline.producer_acquire()
+                                if cutlass.const_expr(self.use_tma_store):
+                                    if warp_idx == 0:
+                                        tma_store_pipeline.producer_acquire()
                                 self.epilog_sync_barrier.arrive_and_wait()
                                 cute.copy(
                                     tiled_copy_r2s,
@@ -2203,7 +2217,44 @@ class DenseGemmKernel:
                                 self.epilog_sync_barrier.arrive_and_wait()
 
                                 # Copy from shared memory to global memory
-                                if cutlass.const_expr(self.use_m1_non_tma_c):
+                                if cutlass.const_expr(not self.use_tma_store):
+                                    # Retain the shared epilogue and its tile barriers;
+                                    # only the global store needs tail predication.
+                                    threads = (
+                                        self.num_mma_warps * self.num_threads_per_warp
+                                    )
+                                    for i in cutlass.range_constexpr(
+                                        (
+                                            self.epi_tile[0] * self.epi_tile[1]
+                                            + threads
+                                            - 1
+                                        )
+                                        // threads
+                                    ):
+                                        linear = Int32(tidx) + Int32(i * threads)
+                                        row = linear // Int32(self.epi_tile[1])
+                                        col = linear % Int32(self.epi_tile[1])
+                                        m_coord = (
+                                            tile_coord_mnl[0]
+                                            * Int32(self.tile_shape_mnk[0])
+                                            + Int32(epi_m * self.epi_tile[0])
+                                            + row
+                                        )
+                                        n_coord = (
+                                            tile_coord_mnl[1]
+                                            * Int32(self.tile_shape_mnk[1])
+                                            + Int32(epi_n * self.epi_tile[1])
+                                            + col
+                                        )
+                                        if (
+                                            row < Int32(self.epi_tile[0])
+                                            and m_coord < Int32(directC_mnl.shape[0])
+                                            and n_coord < Int32(directC_mnl.shape[1])
+                                        ):
+                                            directC_mnl[
+                                                (m_coord, n_coord, tile_coord_mnl[2])
+                                            ] = sC[(row, col, epi_buffer)]
+                                elif cutlass.const_expr(self.use_m1_non_tma_c):
                                     for n_iter in cutlass.range_constexpr(
                                         (
                                             self.epi_tile[1]
@@ -2261,7 +2312,7 @@ class DenseGemmKernel:
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
 
-            if cutlass.const_expr(not self.swap_ab):
+            if cutlass.const_expr(not self.swap_ab and self.use_tma_store):
                 # Drain outstanding TMA stores: writes are visible to PDL
                 # dependent grids only if they complete before
                 # griddepcontrol_launch_dependents.
@@ -2590,6 +2641,7 @@ class DenseGemmKernel:
                             mainloop_producer_state.index,
                             mainloop_producer_state.phase,
                         )
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         mainloop_pipeline.sync_object_full.arrive_and_expect_tx(
                             mainloop_producer_state.index,
                             ab_copy_bytes,

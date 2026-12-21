@@ -114,6 +114,8 @@ def _recv(custom_params=None, *, session_params=None, **sampling):
         routed_dp_rank=None,
         disagg_prefill_dp_rank=None,
         pp_prefetch_ticketed=False,
+        # upstream #45776: no bidirectional (prefix-LM) prefix
+        bidir_prefix_len=-1,
     )
 
 
@@ -190,7 +192,12 @@ class TestGenerateRefusals(_GlpCase):
             )
         )
         session_params = SimpleNamespace(
-            id="s", rid=None, offset=None, replace=False, drop_previous_output=False
+            id="s",
+            rid=None,
+            offset=None,
+            replace=False,
+            drop_previous_output=False,
+            share_history=None,  # upstream #55134
         )
         req = self._handle(
             scheduler,

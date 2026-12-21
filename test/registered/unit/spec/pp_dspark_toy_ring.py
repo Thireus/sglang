@@ -180,6 +180,8 @@ class ToyBatch:
     chunked_req: Optional[ToyReq] = None
     extend_tokens: Optional[List[int]] = None
     device: str = "cpu"
+    # No HiSparse: the decode step's buffer mapping stays off.
+    hisparse_coordinator: object = None
 
     def batch_size(self) -> int:
         return len(self.reqs)
@@ -286,6 +288,7 @@ class ToyInjector:
         commit_lens,
         state_slot,
         iteration_ids=None,  # passed by upstream's verify since #48001
+        batch=None,  # passed by upstream's verify for M-RoPE drafts (none here)
     ):
         bs, width = cache_loc_2d.shape
         assert target_hidden.shape[0] == bs * width
@@ -461,6 +464,12 @@ class ToyStage(SchedulerPPMixin):
         self.copy_stream_ctx = nullcontext()
         # No unified memory: the loop's stage-capacity agreement stays off (upstream #49301).
         self.token_to_kv_pool_allocator = None
+        # The first stage asks the checkpoint manager each turn whether a release or
+        # restore step goes down the pipeline: never on the toy ring.
+        self.checkpoint_manager = SimpleNamespace(
+            pp_step=lambda all_ranks: None,
+            run_pp_step=lambda step, all_stages: None,
+        )
         # The first stage asks the flush wrapper each turn whether a cache flush
         # waits for an idle pipeline (upstream #51780): never on the toy ring.
         self.flush_wrapper = SimpleNamespace(
@@ -507,7 +516,9 @@ class ToyStage(SchedulerPPMixin):
             self._maybe_finish(req)
         return []
 
-    def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
+    def _pp_send_pyobj_to_next_stage(
+        self, data, async_send=False, tag=0, requests=False
+    ):
         return []
 
     def _send_tensor_dict(self, tensor_dict, all_gather_group=None, async_send=True):
@@ -916,6 +927,12 @@ class ToyRing:
             mock.patch.object(scheduler_pp_mixin, "get_parallel", fake_parallel),
             mock.patch.object(scheduler_pp_mixin, "get_spec", lambda: fake_spec),
             mock.patch.object(scheduler_pp_mixin, "get_exec", lambda: fake_exec),
+            # No PD disaggregation (the PP prefill async D2H reads its mode).
+            mock.patch.object(
+                scheduler_pp_mixin,
+                "get_disagg",
+                lambda: SimpleNamespace(disaggregation_mode="null"),
+            ),
             mock.patch.object(scheduler_pp_dspark, "get_spec", lambda: fake_spec),
             mock.patch.object(
                 scheduler_pp_mixin, "set_time_batch", lambda *a, **k: None

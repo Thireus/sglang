@@ -68,6 +68,8 @@ class _Batch:
         self.extend_prefix_lens_cpu = prefix_lens
         self.extend_seq_lens_cpu = seq_lens
         self.mm_input_embeds = None
+        # The embedding cache keys a request's items by its rid (None: by item).
+        self.rids = None
 
     def contains_image_inputs(self):
         return any(m is not None and m.contains_image_inputs() for m in self.mm_inputs)
@@ -276,7 +278,11 @@ class TestDeepseekV41PipelineVision(CustomTestCase):
 
 class TestDeepseekV41StageCheckpoint(CustomTestCase):
     def test_each_stage_loads_its_share_of_the_vision_tensors(self):
-        remap = dsv4.DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
+        # A module function since upstream moved it out of the model class.
+        from sglang.srt.model_loader.deepseek_v4_names import (
+            remap_weight_name_to_dpsk_hf_format as remap,
+        )
+
         names = {
             "tower": remap("vision.blocks.0.attn.wqkv.weight"),
             "aligner": remap("aligner.w1.weight"),

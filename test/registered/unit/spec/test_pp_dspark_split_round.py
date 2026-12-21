@@ -539,8 +539,10 @@ class TestTheTwoHalves(CustomTestCase):
             parallel = SimpleNamespace(
                 pp_size=pp_size, pp_rank=rank, pp_async_batch_depth=depth
             )
+            disagg = SimpleNamespace(disaggregation_mode="null")
             with (
                 mock.patch.object(scheduler_pp_mixin, "get_parallel", lambda: parallel),
+                mock.patch.object(scheduler_pp_mixin, "get_disagg", lambda: disagg),
                 envs.SGLANG_ENABLE_PP_SPEC.override(relay),
                 envs.SGLANG_PP_DSPARK_SPLIT_ROUND.override(switch),
             ):
