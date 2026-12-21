@@ -9,7 +9,7 @@ The device code is ported from ik_llama.cpp's MoE MMQ (``mmq_id``) path, see
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict
+from typing import TYPE_CHECKING, Dict, Tuple
 
 import torch
 
@@ -21,6 +21,7 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -134,14 +135,19 @@ def gguf_moe_mmq(
 # GGUF_MOE_MMQ_TYPES through that type's tile loader and products, with the MoE
 # kernel's bits for the matrix as the one expert of every row.
 #
-# Its builds: the activation rows a CTA multiplies (the kernel's mmq_x). A CTA
-# unpacks its 128-row weight tile once whatever its fill and multiplies every column
-# of its tile, so a call takes the build that costs least for its shape.
+# Its builds: the activation rows of a tile (the kernel's mmq_x). A tile's 128 rows of
+# weights are unpacked once whatever its fill and every column of it is multiplied,
+# so a call takes the build that costs least for its shape.
 GGUF_MMQ_DENSE_TILES = (16, 32, 64, 128)
-# What a CTA spends on a block of 256 values besides its columns, in columns:
-# unpacking the weight tile (measured on IQ4_KS, RTX PRO 6000 Blackwell: 0.94 us
-# and 0.024 us a column).
+# What a block of 256 values of a tile costs besides its columns, in columns:
+# unpacking the weights (measured on IQ4_KS, RTX PRO 6000 Blackwell: 0.94 us and
+# 0.024 us a column).
 _DENSE_TILE_FIXED_COLUMNS = 38
+# Stream-k against plain tiling, measured there: about 5 % more a block, and the
+# partial tiles of the range borders (about 45 us at 128 rows a tile, in units of a
+# column of a block).
+_DENSE_STREAM_K_FACTOR = 1.05
+_DENSE_STREAM_K_PARTS = 1800
 # The address a packed row must start on (MmqTraits kAlignment) where it is not the
 # vector kernel's for the type; 4 for a type in neither table.
 GGUF_MMQ_DENSE_ALIGNMENT: Dict[int, int] = {22: 2}
@@ -171,22 +177,44 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def gguf_mmq_matmul_tile(tokens: int, rows: int, sm_count: int) -> int:
-    """The build (mmq_x) a dense call of ``tokens`` activation rows on a matrix of
-    ``rows`` rows takes on a device of ``sm_count`` multiprocessors.
+def gguf_mmq_matmul_plan(
+    tokens: int, rows: int, k: int, sm_count: int
+) -> Tuple[int, int]:
+    """(tile, ranges) of a dense call of ``tokens`` activation rows on a matrix of
+    ``rows`` rows of ``k`` values, on a device of ``sm_count`` multiprocessors: the
+    build (mmq_x) and how its tiles are spread, 0 ranges for plain tiling (a CTA a
+    tile), else stream-k with that many equal ranges.
 
-    The call is ceil(tokens / tile) * ceil(rows / 128) CTAs of equal work, one a
-    multiprocessor at a time, so it lasts as many rounds as that count fills the
-    device, each of a CTA's time: the fixed part plus its columns. The cheapest
-    build wins, the larger of two equal ones. The output bits do not depend on it.
+    Plain tiling is ceil(tokens / tile) * ceil(rows / 128) CTAs of equal work, one
+    a multiprocessor at a time, so it lasts as many rounds as that count fills the
+    device, each of a tile's time: the fixed part plus its columns, a block. It
+    wastes the last round's idle multiprocessors, which is most of the device for a
+    decode batch on a low matrix. Stream-k cuts the same blocks into one equal
+    range a multiprocessor and pays for the tiles its borders cut. The cheaper of
+    the two wins, plain tiling and then the larger build where they are equal.
+    SGLANG_GGUF_DENSE_MMQ_STREAM_K=0 keeps plain tiling: its bits do not depend on
+    the plan.
     """
-    best, best_cost = GGUF_MMQ_DENSE_TILES[0], None
     row_tiles = -(-rows // 128)
+    blocks = max(1, k // 256)
+    sm_count = max(1, sm_count)
+    stream_k = envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.get()
+    best, best_cost = (GGUF_MMQ_DENSE_TILES[0], 0), None
     for tile in GGUF_MMQ_DENSE_TILES:
-        rounds = -(-(-(-tokens // tile) * row_tiles) // max(1, sm_count))
-        cost = rounds * (_DENSE_TILE_FIXED_COLUMNS + tile)
-        if best_cost is None or cost <= best_cost:
-            best, best_cost = tile, cost
+        tiles = -(-tokens // tile) * row_tiles
+        column = _DENSE_TILE_FIXED_COLUMNS + tile
+        plans = [(-(-tiles // sm_count) * column * blocks, 0)]
+        if stream_k:
+            share = max(1.0, tiles * blocks / sm_count)
+            parts = _DENSE_STREAM_K_PARTS * tile / 128
+            plans.append((share * column * _DENSE_STREAM_K_FACTOR + parts, sm_count))
+        for cost, ranges in plans:
+            if (
+                best_cost is None
+                or cost < best_cost
+                or (cost == best_cost and ranges == 0)
+            ):
+                best, best_cost = (tile, ranges), cost
     return best
 
 
@@ -257,18 +285,21 @@ def gguf_mmq_matmul(
     qweight: torch.Tensor,
     type: int,
     tile: int | None = None,
+    ranges: int | None = None,
 ) -> torch.Tensor:
     """``x @ W.T`` for one packed matrix ``qweight`` uint8 [rows, row_bytes] of a
     type of the MMQ kernel, multiplied from the packed bytes on int8 tensor cores:
     the weights are unpacked once a tile of activation rows and never dequantised
     whole. [tokens, rows] in ``x``'s dtype; the activations are rounded to Q8_1 as
-    in ``gguf_moe_mmq``, whose bits this gives for the matrix as the one expert of
-    every row. ``tile`` names the build (default: ``gguf_mmq_matmul_tile``). The
-    caller checks ``gguf_mmq_matmul_serves`` first.
+    in ``gguf_moe_mmq``, whose bits plain tiling gives for the matrix as the one
+    expert of every row. ``tile`` names the build and ``ranges`` the spread (0:
+    plain tiling, else stream-k with that many ranges); by default both come from
+    ``gguf_mmq_matmul_plan``, and a named build alone is plain tiling. The caller
+    checks ``gguf_mmq_matmul_serves`` first.
 
     The kernel indexes a call's output with int32 offsets: a batch of more than
     (2**31 - 1) // rows rows runs in chunks of that many, each a call of its own
-    with the bits it gives alone, into the one output."""
+    (planned for its rows) with the bits it gives alone, into the one output."""
     tokens, rows = x.shape[0], qweight.shape[0]
     if tokens == 0 or rows == 0:
         return x.new_empty((tokens, rows))
@@ -279,16 +310,32 @@ def gguf_mmq_matmul(
     chunk = (2**31 - 1) // rows
     for start in range(0, tokens, chunk):
         part = x[start : start + chunk]
-        build = tile
+        build, spread = tile, ranges
         if build is None:
             index = x.device.index
             if index is None:
                 index = torch.cuda.current_device()
-            build = gguf_mmq_matmul_tile(part.shape[0], rows, _sm_count(index))
+            build, planned = gguf_mmq_matmul_plan(
+                part.shape[0], rows, x.shape[1], _sm_count(index)
+            )
+            if spread is None:
+                spread = planned
+        elif spread is None:
+            spread = 0
         quantized_input = torch.empty(
             (x.shape[1] // 128, part.shape[0], 36), dtype=torch.int32, device=x.device
         )
+        # the partial sums of the tiles a stream-k range border cuts (a head and a
+        # tail a range); plain tiling reads none
+        parts = torch.empty(
+            max(1, 2 * spread * build * 128), dtype=torch.float32, device=x.device
+        )
         _jit_gguf_mmq_dense_module(x.dtype, int(type), int(build)).run(
-            part, qweight, output[start : start + chunk], quantized_input
+            part,
+            qweight,
+            output[start : start + chunk],
+            quantized_input,
+            parts,
+            int(spread),
         )
     return output

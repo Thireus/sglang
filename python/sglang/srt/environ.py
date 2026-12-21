@@ -2385,6 +2385,13 @@ class Envs:
     # this many rows of input, and dequantises and multiplies above; 0: never. While
     # this is not set, a type may have a limit of its own.
     SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS = EnvInt(1 << 30)
+    # That kernel spreads a call over the device with stream-k (equal ranges of the
+    # work, one a multiprocessor) where plain tiling (a CTA a tile) would leave
+    # multiprocessors idle: a decode batch of 16 to 64 rows on a low matrix. A tile
+    # that a range border cuts is then the fp32 sum of its parts, so the last bits of
+    # such a call depend on its shape and on the device's multiprocessor count; 0
+    # keeps plain tiling everywhere, whose bits depend on neither.
+    SGLANG_GGUF_DENSE_MMQ_STREAM_K = EnvBool(True)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in
