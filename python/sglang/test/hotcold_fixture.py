@@ -297,6 +297,203 @@ def build_toy_checkpoint(
     )
 
 
+# Format 2 (cold experts in groups of their own ggml types): cold types the toy writes
+# as random valid rows and dequantises through gguf-py.
+# ggml type -> (bytes a block, values a block, offsets of the block's fp16 scales, scale range)
+Q8_0, Q4_K, IQ4_XS = 8, 12, 23
+_TOY_COLD_LAYOUT = {
+    IQ2_S: (IQ2_S_BLOCK, 256, (0,), (0.003, 0.006)),
+    Q8_0: (34, 32, (0,), (0.0003, 0.0006)),
+    Q4_K: (144, 256, (0, 2), (0.0003, 0.0006)),
+    IQ4_XS: (136, 256, (0,), (0.0005, 0.001)),
+}
+DEFAULT_GROUPS = {"iq2s": IQ2_S, "q8": Q8_0}
+# layer 0: two groups interleaved by expert id (group-major slots differ from the
+# ascending order); layer 1: every cold expert in one group (a one-type layer)
+DEFAULT_COLD_GROUP_OF = {
+    0: {1: "q8", 3: "iq2s", 4: "q8", 6: "iq2s"},
+    1: {0: "iq2s", 4: "iq2s", 5: "iq2s", 7: "iq2s"},
+}
+
+
+def random_cold_rows(
+    gen: torch.Generator, shape: Tuple[int, ...], k: int, ggml_type: int
+) -> torch.Tensor:
+    """uint8 [*shape, row_bytes]: random valid rows of a toy cold type (random bytes,
+    a small positive fp16 in each scale field)."""
+    block, values, offsets, d_range = _TOY_COLD_LAYOUT[ggml_type]
+    nblk = k // values
+    data = torch.randint(
+        0, 256, (*shape, nblk, block), generator=gen, dtype=torch.int32
+    ).to(torch.uint8)
+    for off in offsets:
+        d = torch.empty(*shape, nblk).uniform_(*d_range, generator=gen)
+        data[..., off : off + 2] = (
+            d.to(torch.float16).unsqueeze(-1).view(torch.uint8).view(*shape, nblk, 2)
+        )
+    return data.reshape(*shape, nblk * block)
+
+
+def dequant_cold_rows(rows: torch.Tensor, ggml_type: int) -> torch.Tensor:
+    import gguf
+
+    flat = rows.reshape(-1, rows.shape[-1]).numpy()
+    out = gguf.quants.dequantize(flat, gguf.GGMLQuantizationType(int(ggml_type)))
+    return (
+        torch.from_numpy(np.ascontiguousarray(out))
+        .double()
+        .reshape(*rows.shape[:-1], -1)
+    )
+
+
+@dataclasses.dataclass
+class ToyCheckpointV2(ToyCheckpoint):
+    """A format 2 toy: ``cold`` is keyed (layer, group, projection), each group's
+    experts in ascending order; ``cold_group_of`` gives each cold expert's group."""
+
+    group_types: Dict[str, int] = dataclasses.field(default_factory=dict)
+    cold_group_of: Dict[int, Dict[int, str]] = dataclasses.field(default_factory=dict)
+
+    def group_experts(self, layer: int, group: str) -> List[int]:
+        return sorted(e for e, g in self.cold_group_of[layer].items() if g == group)
+
+    def dense_expert(self, layer: int, expert: int):
+        if expert in self.hot_sets[layer]:
+            return super().dense_expert(layer, expert)
+        group = self.cold_group_of[layer][expert]
+        slot = self.group_experts(layer, group).index(expert)
+        return tuple(
+            dequant_cold_rows(
+                self.cold[(layer, group, p)][slot], self.group_types[group]
+            )
+            for p in ("w1", "w3", "w2")
+        )
+
+    def weights(self, *, drop=(), extra=()):
+        out = []
+        for (l, e, p), (w, s) in sorted(self.native.items()):
+            out.append((f"layers.{l}.ffn.experts.{e}.{p}.weight", w))
+            out.append((f"layers.{l}.ffn.experts.{e}.{p}.scale", s))
+        for (l, g, p), rows in sorted(self.cold.items()):
+            out.append((f"layers.{l}.ffn.experts_cold.{g}.{p}.qweight", rows))
+        out = [kv for kv in out if kv[0] not in drop]
+        return out + list(extra)
+
+
+def manifest_dict_v2(
+    hot_sets, n_experts, hidden, inter, group_types, cold_group_of, forced=None
+) -> dict:
+    from sglang.srt.model_loader.hotcold_manifest import cold_row_bytes
+
+    layers = {}
+    for l, hot in hot_sets.items():
+        cold = [e for e in range(n_experts) if e not in hot]
+        layers[str(l)] = {
+            "hot": list(hot),
+            "cold": cold,
+            "forced_hot": list((forced or {}).get(l, hot[:1])),
+            "cold_group": [cold_group_of[l][e] for e in cold],
+        }
+    return {
+        "format": "dsv41-hotcold/2",
+        "source": "toy",
+        "n_routed_experts": n_experts,
+        "hot_rule": {"selector": "toy"},
+        "cold_groups": [
+            {
+                "name": name,
+                "ggml_type": {"w1": t, "w3": t, "w2": t},
+                "row_bytes": {
+                    "w1": cold_row_bytes(t, hidden),
+                    "w3": cold_row_bytes(t, hidden),
+                    "w2": cold_row_bytes(t, inter),
+                },
+            }
+            for name, t in group_types.items()
+        ],
+        "layers": layers,
+    }
+
+
+def build_toy_checkpoint_v2(
+    root: str,
+    *,
+    hot_sets=None,
+    group_types=None,
+    cold_group_of=None,
+    n_experts: int = 8,
+    hidden: int = 256,
+    inter: int = 256,
+    seed: int = 0,
+    tag_types: bool = True,
+    extra_index: Optional[Dict[str, str]] = None,
+) -> ToyCheckpointV2:
+    """The toy of build_toy_checkpoint in format 2: the cold experts of a layer in
+    groups of their own types (DEFAULT_GROUPS / DEFAULT_COLD_GROUP_OF)."""
+    hot_sets = {int(k): list(v) for k, v in (hot_sets or DEFAULT_HOT).items()}
+    group_types = dict(group_types or DEFAULT_GROUPS)
+    cold_group_of = {
+        int(l): {int(e): g for e, g in m.items()}
+        for l, m in (cold_group_of or DEFAULT_COLD_GROUP_OF).items()
+    }
+    gen = torch.Generator().manual_seed(seed)
+    os.makedirs(root, exist_ok=True)
+    native, cold = {}, {}
+    shapes = {"w1": (inter, hidden), "w3": (inter, hidden), "w2": (hidden, inter)}
+    for l, hot in sorted(hot_sets.items()):
+        for e in hot:
+            for p, (n, k) in shapes.items():
+                native[(l, e, p)] = random_mxfp4(gen, n, k)
+        for g, t in group_types.items():
+            c = sum(1 for x in cold_group_of[l].values() if x == g)
+            if c == 0:
+                continue  # a group with no expert in this layer has no tensors there
+            for p, (n, k) in shapes.items():
+                cold[(l, g, p)] = random_cold_rows(gen, (c, n), k, t)
+    manifest = manifest_dict_v2(
+        hot_sets, n_experts, hidden, inter, group_types, cold_group_of
+    )
+    hot_file, cold_file = (
+        "model-00001-of-00002.safetensors",
+        "model-cold-00001-of-00001.safetensors",
+    )
+    hot_tensors = {}
+    for (l, e, p), (w, s) in sorted(native.items()):
+        hot_tensors[f"layers.{l}.ffn.experts.{e}.{p}.weight"] = w
+        hot_tensors[f"layers.{l}.ffn.experts.{e}.{p}.scale"] = s
+    cold_tensors, meta = {}, {}
+    for (l, g, p), rows in sorted(cold.items()):
+        name = f"layers.{l}.ffn.experts_cold.{g}.{p}.qweight"
+        cold_tensors[name] = rows
+        if tag_types:
+            meta[f"hotcold.ggml_type.{name}"] = group_types[g]
+    write_safetensors(os.path.join(root, hot_file), hot_tensors)
+    write_safetensors(os.path.join(root, cold_file), cold_tensors, meta)
+    weight_map = {n: hot_file for n in hot_tensors}
+    weight_map.update({n: cold_file for n in cold_tensors})
+    weight_map.update(extra_index or {})
+    with open(os.path.join(root, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    with open(os.path.join(root, "hotcold.json"), "w") as f:
+        json.dump(manifest, f)
+    config = toy_config_dict(n_experts=n_experts, hidden=hidden, inter=inter)
+    config["hotcold"] = {"manifest": "hotcold.json"}
+    with open(os.path.join(root, "config.json"), "w") as f:
+        json.dump(config, f)
+    return ToyCheckpointV2(
+        root,
+        manifest,
+        hot_sets,
+        native,
+        cold,
+        hidden,
+        inter,
+        n_experts,
+        group_types,
+        cold_group_of,
+    )
+
+
 def dense_moe_reference(
     ckpt: ToyCheckpoint,
     layer: int,
