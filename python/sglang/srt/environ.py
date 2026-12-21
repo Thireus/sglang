@@ -2380,6 +2380,11 @@ class Envs:
     # While this is not set, IQ5_K and IQ6_K stop at 8 rows: their longer rows cross
     # over earlier. Set, it is the one limit of every type.
     SGLANG_GGUF_NATIVE_VEC_MAX_ROWS = EnvInt(16)
+    # Past that limit a dense layer of a type of the GGUF MMQ kernel runs the batched
+    # form of that kernel (int8 tensor cores, straight from the packed rows) up to
+    # this many rows of input, and dequantises and multiplies above; 0: never. While
+    # this is not set, a type may have a limit of its own.
+    SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS = EnvInt(1 << 30)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in
