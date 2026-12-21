@@ -24,8 +24,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import (
     alloc_paged_token_slots_extend,
     retire_window,
