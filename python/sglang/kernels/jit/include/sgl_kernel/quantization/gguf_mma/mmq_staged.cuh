@@ -611,7 +611,10 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
 // vector (the stride leaves the last vector of a row before the next row's first byte). The row
 // headers do not move along K: they are read once into shared memory and written in front of
 // each staged block when its copies have landed, by the thread that issued the block's first
-// vector (its own wait covers that vector, the only one that can hold the header's bytes).
+// vector (its own wait covers that vector, the only one that can hold the header's bytes). A
+// header written in front of block kb0 sits at (its memory address + kb0 * kBlockBytes) modulo
+// 16, not at its own memory address modulo 16: it keeps the alignment of its reads (4 bytes for
+// a float header, 2 for a half) because the block bytes are a multiple of that (asserted below).
 
 enum class MmqProduct { kScale32, kScale16, kOther };
 
@@ -633,6 +636,10 @@ struct MmqStage {
   using Traits = MmqTraits<kType>;
   static_assert(Traits::kAlignment % 2 == 0, "a block starts on an even byte");
   static_assert(Traits::kRowMeta % 2 == 0, "a row header is read as 16-bit words");
+  // the header in front of staged block kb0 moves by kb0 * kBlockBytes against its memory address
+  static_assert(
+      Traits::kRowMeta == 0 || Traits::kBlockBytes % (Traits::kRowMeta >= 4 ? 4 : 2) == 0,
+      "a staged row header keeps the alignment of its reads");
   // the smallest staged row stride: the last vector of a row block ends before the next row
   static constexpr int kMinStride = Traits::kBlockBytes + Traits::kRowMeta + 15;
   // the 16-byte vectors a block can touch (it starts on an even byte of a vector)
