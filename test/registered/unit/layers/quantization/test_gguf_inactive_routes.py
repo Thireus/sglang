@@ -3,12 +3,14 @@
 import os
 import unittest
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
 from gguf import GGMLQuantizationType, dequantize, quantize
 
+from sglang.kernels.ops.moe import gguf_moe_vec
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
@@ -488,6 +490,51 @@ class TestGgufInactiveRoutes(CustomTestCase):
         with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
             legacy = fused_moe_gguf(*args)
         torch.testing.assert_close(got, legacy, rtol=0, atol=0)
+
+    def test_dense_vector_kernel_is_built_at_load(self):
+        """A dense layer builds the dense vector kernel of its type when its weights
+        are loaded, so its first decode-size batch compiles nothing; with
+        SGLANG_GGUF_VEC_ROWS_PER_PASS=0 that kernel is off and nothing is built."""
+        dtype = torch.bfloat16
+        method = gguf_runtime.GGUFLinearMethod(GGUFConfig())
+        method.params_dtype = dtype
+        # one packed row of two blocks: Q4_K (ggml) and IQ4_KS (ik, a 4-byte row header)
+        for quant_type, row_bytes in ((12, 2 * 144), (144, 4 + 2 * 136)):
+            layer = SimpleNamespace(
+                qweight=torch.zeros((4, row_bytes), dtype=torch.uint8),
+                qweight_type=SimpleNamespace(weight_type=quant_type),
+            )
+            asked = []
+            with (
+                envs.SGLANG_GGUF_NATIVE_TYPES.override("all"),
+                patch.object(gguf_runtime, "gguf_mmq_matmul_prepare"),
+                patch.object(gguf_runtime, "gguf_dequantize_warmup"),
+                patch.object(gguf_runtime, "gguf_dequantize_reserve"),
+                patch.object(gguf_runtime, "_jit_gguf_moe_vec_module"),
+                patch.object(
+                    gguf_runtime,
+                    "gguf_vec_rows_prepare",
+                    lambda d, types: asked.append((d, {int(t) for t in types})),
+                ),
+            ):
+                method._prepare_jit_dequant(layer)
+            self.assertEqual(asked, [(dtype, {quant_type})], quant_type)
+        built = []
+        with (
+            envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(16),
+            patch.object(
+                gguf_moe_vec,
+                "_jit_gguf_vec_rows_module",
+                lambda d, t: built.append((d, t)),
+            ),
+        ):
+            # a type of neither table (F16) is left out
+            gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144, 1})
+            self.assertEqual(sorted(built), [(dtype, 12), (dtype, 144)])
+            gguf_moe_vec.gguf_vec_rows_prepare(torch.float64, {12})
+            with envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(0):
+                gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144})
+            self.assertEqual(len(built), 2)
 
     @torch.inference_mode()
     def test_nonlocal_routes_preserve_local_contributions(self):
