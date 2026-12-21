@@ -1645,6 +1645,13 @@ class Envs:
     # adapter-free batches next to the adapter graph (two graphs per batch
     # size); off by default.
     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
+    # Per-request GLP steering (--glp-alpha-per-request): next to each decode and
+    # verify graph, which contains the steering plugin's edit, also capture one
+    # without it, replayed by the batches in which no request is steered (two
+    # graphs per batch size on the target; glp_alpha.py). Only with a plugin that
+    # declares it supports the unsteered capture. 0: one set, the edit on every
+    # replay, as before.
+    SGLANG_GLP_UNSTEERED_GRAPHS = EnvBool(True)
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
