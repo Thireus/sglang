@@ -39,6 +39,9 @@ static void vec_rows_launch(
     int n,
     int stride) {
   if (rows == kN) {
+    // the several-warp form is built for passes of up to kVecRowsMaxWarpedRows rows only
+    CHECK_HOST(threads.y == 1 || kN <= kVecRowsMaxWarpedRows)
+        << "GGUF dense vector kernel: " << kN << " rows a pass with several warps a row";
     VecRowsFormat<kQuantType>::template launch<scalar_t, kN>(grid, threads, stream, w, q, y, k, n, stride);
     return;
   }
