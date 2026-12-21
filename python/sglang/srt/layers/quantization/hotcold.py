@@ -106,11 +106,11 @@ _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
 # The cold types each specialised path serves; a group takes a path when both of its
-# types are in the set (cards 03 and 04 add theirs; cold_moe asks it per group).
+# types are in the set (cold_moe asks it per group).
 COLD_PATH_TYPES: Dict[str, frozenset] = {
-    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack (card 03)
-    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ (card 04)
-    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows (card 04)
+    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack
+    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ
+    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
 }
 
@@ -181,8 +181,8 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
 
 def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the wide-block MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_WIDE; IQ2_S only), or 0 for the 16-route kernel. Same bits
-    either way; one answer per (tokens, types)."""
+    (SGLANG_HOTCOLD_MMQ_WIDE; the types of COLD_PATH_TYPES["wide"]), or 0 for the
+    16-route kernel. Same bits either way; one answer per (tokens, types)."""
     if _cold_kernel_mode() == "legacy" or not cold_path_serves(
         "wide", w13_type, w2_type
     ):
@@ -199,8 +199,9 @@ def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
 
 def select_mmq_staged(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the staged MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_STAGED; IQ2_S only), or 0 for the wide-block or 16-route
-    kernel. Same bits either way; one answer per (tokens, types)."""
+    (SGLANG_HOTCOLD_MMQ_STAGED; the types of COLD_PATH_TYPES["staged"]), or 0 for
+    the wide-block or 16-route kernel. Same bits either way; one answer per
+    (tokens, types)."""
     if _cold_kernel_mode() == "legacy" or not cold_path_serves(
         "staged", w13_type, w2_type
     ):
