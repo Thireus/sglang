@@ -108,11 +108,11 @@ _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
 # The cold types each specialised path serves; a group takes a path when both of its
-# types are in the set (cards 03 and 04 add theirs; cold_moe asks it per group).
+# types are in the set (cold_moe asks it per group).
 COLD_PATH_TYPES: Dict[str, frozenset] = {
-    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack (card 03)
-    "wide": frozenset({22}),  # wide-block MoE MMQ (card 04)
-    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows (card 04)
+    "vecm": frozenset({22}),  # multi-route vector kernel and its decode pack
+    "wide": frozenset({22}),  # wide-block MoE MMQ
+    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
 }
 
@@ -186,8 +186,8 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
 
 def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the wide-block MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_WIDE; IQ2_S only), or 0 for the 16-route kernel. Same bits
-    either way; one answer per (tokens, types)."""
+    (SGLANG_HOTCOLD_MMQ_WIDE; the types of COLD_PATH_TYPES["wide"]), or 0 for the
+    16-route kernel. Same bits either way; one answer per (tokens, types)."""
     if _cold_kernel_mode() == "legacy" or not cold_path_serves(
         "wide", w13_type, w2_type
     ):
@@ -204,8 +204,9 @@ def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
 
 def select_mmq_staged(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the staged MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_STAGED; IQ2_S only), or 0 for the wide-block or 16-route
-    kernel. Same bits either way; one answer per (tokens, types)."""
+    (SGLANG_HOTCOLD_MMQ_STAGED; the types of COLD_PATH_TYPES["staged"]), or 0 for
+    the wide-block or 16-route kernel. Same bits either way; one answer per
+    (tokens, types)."""
     if _cold_kernel_mode() == "legacy" or not cold_path_serves(
         "staged", w13_type, w2_type
     ):
@@ -1181,9 +1182,9 @@ class _SlotOffsetCollector:
 
 
 # The paths whose ops take a cold group's expert range and the shared output buffer
-# (expert_range, out: kern/COORD.md). A group whose slots start above 0 runs on these
-# only; the first group (slots from 0) may take any path, its kernel's own expert count
-# being the end of its range.
+# (expert_range, out). A group whose slots start above 0 runs on these only; the first
+# group (slots from 0) may take any path, its kernel's own expert count being the end
+# of its range.
 _RANGE_PATHS = frozenset({"vec", "mmq"})
 
 
@@ -1221,10 +1222,9 @@ def select_cold_group_paths(
     types takes at this token count. None when the layer runs its groups one after
     the other instead: a group on dequantise-and-multiply, the vector kernel above its
     route limit, or a group whose slots start above 0 on a path whose kernel takes no
-    expert range yet (_RANGE_PATHS): such a group would leave its fast path for the
-    kernel every type has, which costs more than the loop's own alignment (IQ2_S's
-    multi-route vector and staged MMQ kernels, until they take the range). One answer
-    per (tokens, groups): a captured graph and its replay agree."""
+    expert range (a path outside _RANGE_PATHS): such a group would leave its fast path
+    for the kernel every type has, which costs more than the loop's own alignment. One
+    answer per (tokens, groups): a captured graph and its replay agree."""
     plans = []
     for g in groups:
         path, block = _group_path(tokens, g.w13_type, g.w2_type, kernel)
@@ -1887,10 +1887,15 @@ class ColdGGUFExperts(nn.Module):
                 "+".join(f"{a}/{b}" for a, b in key),
                 "; ".join(
                     f"{t} tokens "
-                    + ", ".join(f"{p}{'/' + str(b) if b else ''}" for p, b in plans)
+                    + (
+                        "group loop"
+                        if plans is None
+                        else ", ".join(
+                            f"{p}{'/' + str(b) if b else ''}" for p, b in plans
+                        )
+                    )
                     for t in sorted(t for t in counts if t > 0)
                     for plans in [select_cold_group_paths(t, self.groups)]
-                    if plans is not None
                 ),
             )
 
@@ -1904,7 +1909,8 @@ class ColdGGUFExperts(nn.Module):
     ) -> None:
         """check_kernels for one type pair: a one-type layer, or one cold group
         (``group``: its kernels log once a process a type pair, on a line of their
-        own; the route split never groups a cold group's routes)."""
+        own; the route split groups its routes when the layer's one call runs the
+        multi-route vector kernel, select_decode_align_groups)."""
         from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
 
         types = sorted({w13_type, w2_type})
@@ -1950,13 +1956,25 @@ class ColdGGUFExperts(nn.Module):
 
             _jit_gguf_moe_split_module()
             pack.append("route split")
-            if (
-                multi
-                and mode != "legacy"
-                and envs.SGLANG_HOTCOLD_DECODE_ALIGN.get()
-                and group is None
-                and _split_align_serves(num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get())
-            ):
+            if group is not None:
+                # one alignment over the layer's cold slots in the groups' one call
+                grouped = multi and bool(
+                    select_decode_align_groups(
+                        max(1, envs.SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS.get()),
+                        self.groups,
+                        self.num_cold,
+                    )
+                )
+            else:
+                grouped = (
+                    multi
+                    and mode != "legacy"
+                    and envs.SGLANG_HOTCOLD_DECODE_ALIGN.get()
+                    and _split_align_serves(
+                        num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
+                    )
+                )
+            if grouped:
                 pack.append("cold routes grouped in the split")
         if (
             multi
