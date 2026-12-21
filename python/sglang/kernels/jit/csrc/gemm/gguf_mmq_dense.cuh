@@ -127,7 +127,7 @@ void gguf_mmq_dense(
   }
   if (split) {
     gguf_mma::gguf_mmq_dense_fixup_kernel<scalar_t, kTile>
-        <<<dim3(static_cast<unsigned>(cut), 1, 1), dim3(256, 1, 1), 0, stream>>>(
+        <<<dim3(static_cast<unsigned>(cut), kTile / gguf_mma::kNWarps, 1), block, 0, stream>>>(
             static_cast<scalar_t*>(output.data_ptr()),
             head,
             tail,

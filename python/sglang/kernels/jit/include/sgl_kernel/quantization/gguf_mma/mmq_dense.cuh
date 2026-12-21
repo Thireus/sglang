@@ -239,9 +239,11 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_mmq_dense_stream_k
   }
 }
 
-// The tiles a range border cut: grid (parts, 1), CTA b for the tile whose end range b reached after
-// starting inside it. Its sum is the parts in the order of the QK_K blocks: the heads of the ranges
-// before b that end inside the tile, then b's tail; rounded once to the output dtype.
+// The tiles a range border cut: grid (ranges, mmq_x / 8), block (32, 8). The CTAs (b, .) write the
+// tile whose end range b reached after starting inside it; a CTA takes 8 activation rows of the
+// tile, a thread 4 of its 128 x 8 outputs, so the loads of a piece issue together. An output is
+// the sum of the pieces in the order of the QK_K blocks: the heads of the ranges before b that
+// end inside the tile, then b's tail; rounded once to the output dtype.
 template <typename scalar_t, int mmq_x>
 __global__ void gguf_mmq_dense_fixup_kernel(
     scalar_t* __restrict__ dst,
@@ -250,6 +252,8 @@ __global__ void gguf_mmq_dense_fixup_kernel(
     const int ncols_x,
     const int nrows_x,
     const int nrows_y) {
+  constexpr int kPart = mmq_x * kMmqY;
+  constexpr int kPerThread = kMmqY / kWarpSize;
   const int bpn = ncols_x / QK_K;
   const int ntx = (nrows_y + mmq_x - 1) / mmq_x;
   const int nty = (nrows_x + kMmqY - 1) / kMmqY;
@@ -261,28 +265,44 @@ __global__ void gguf_mmq_dense_fixup_kernel(
   if (start == tile_index * bpn || stop < (tile_index + 1) * bpn) {
     return;  // range b left no tail
   }
+  const int it = (int)(tile_index / ntx);
+  const int jt = (int)(tile_index - (int64_t)it * ntx);
+  const int j = blockIdx.y * kNWarps + threadIdx.y;
+  if (j > nrows_y - jt * mmq_x - 1) {
+    return;
+  }
   int first = b - 1;
   while (first > 0 && (int64_t)first * total / gridDim.x > tile_index * bpn) {
     --first;
   }
-  const int it = (int)(tile_index / ntx);
-  const int jt = (int)(tile_index - (int64_t)it * ntx);
   const int i_max = nrows_x - it * kMmqY - 1;
-  const int j_max = nrows_y - jt * mmq_x - 1;
-  constexpr int kPart = mmq_x * kMmqY;
-  scalar_t* out = dst + (int64_t)jt * mmq_x * nrows_x + it * kMmqY;
-  for (int e = threadIdx.x; e < kPart; e += blockDim.x) {
-    const int j = e / kMmqY;
-    const int i = e - j * kMmqY;
-    if (j > j_max || i > i_max) {
-      continue;
+  const int e0 = j * kMmqY + threadIdx.x;
+
+  float sum[kPerThread];
+  const float* part = head + (int64_t)first * kPart + e0;
+#pragma unroll
+  for (int m = 0; m < kPerThread; ++m) {
+    sum[m] = part[m * kWarpSize];
+  }
+  for (int r = first + 1; r < b; ++r) {
+    part = head + (int64_t)r * kPart + e0;
+#pragma unroll
+    for (int m = 0; m < kPerThread; ++m) {
+      sum[m] += part[m * kWarpSize];
     }
-    float s = head[(int64_t)first * kPart + e];
-    for (int r = first + 1; r < b; ++r) {
-      s += head[(int64_t)r * kPart + e];
+  }
+  part = tail + (int64_t)b * kPart + e0;
+#pragma unroll
+  for (int m = 0; m < kPerThread; ++m) {
+    sum[m] += part[m * kWarpSize];
+  }
+  scalar_t* out = dst + ((int64_t)jt * mmq_x + j) * nrows_x + it * kMmqY;
+#pragma unroll
+  for (int m = 0; m < kPerThread; ++m) {
+    const int i = threadIdx.x + m * kWarpSize;
+    if (i <= i_max) {
+      out[i] = static_cast<scalar_t>(sum[m]);
     }
-    s += tail[(int64_t)b * kPart + e];
-    out[(int64_t)j * nrows_x + i] = static_cast<scalar_t>(s);
   }
 }
 

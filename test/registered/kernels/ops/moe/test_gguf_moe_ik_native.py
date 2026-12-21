@@ -726,17 +726,18 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertFalse(gguf_mmq_matmul_serves(x, w[:, :-2], qtype))
             self.assertFalse(gguf_mmq_matmul_serves(x, w, 2))
             self.assertEqual(tuple(gguf_mmq_matmul(x[:0], w, qtype).shape), (0, 200))
-        # the plan of a shape on a device of 188 multiprocessors: a prefill on plain
-        # tiling at the largest build, a decode batch on stream-k at the build that
-        # holds it; with the switch off, plain tiling at the build that fills the device
+        # the plan of a shape on a device of 188 multiprocessors: a prefill of a tall
+        # matrix on plain tiling at the largest build, a decode batch and a low matrix
+        # on stream-k at the build that holds the batch; with the switch off, plain
+        # tiling at the build that fills the device
         for tokens, rows, k, plan, plain in (
             (2048, 34816, 5120, (128, 0), (128, 0)),
             (512, 34816, 5120, (128, 0), (128, 0)),
-            (512, 5120, 17408, (128, 0), (128, 0)),
+            (512, 5120, 17408, (128, 188), (128, 0)),
             (32, 34816, 5120, (32, 188), (32, 0)),
             (17, 5120, 17408, (32, 188), (16, 0)),
             (64, 5120, 17408, (64, 188), (16, 0)),
-            (128, 5120, 17408, (64, 188), (32, 0)),
+            (128, 5120, 17408, (128, 188), (32, 0)),
         ):
             self.assertEqual(gguf_mmq_matmul_plan(tokens, rows, k, 188), plan)
             with envs.SGLANG_GGUF_DENSE_MMQ_STREAM_K.override(False):

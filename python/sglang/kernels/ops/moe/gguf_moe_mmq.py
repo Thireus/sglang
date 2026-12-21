@@ -144,10 +144,10 @@ GGUF_MMQ_DENSE_TILES = (16, 32, 64, 128)
 # 0.024 us a column).
 _DENSE_TILE_FIXED_COLUMNS = 38
 # Stream-k against plain tiling, measured there: about 5 % more a block, and the
-# partial tiles of the range borders (about 45 us at 128 rows a tile, in units of a
+# partial tiles of the range borders (about 20 us at 128 rows a tile, in units of a
 # column of a block).
 _DENSE_STREAM_K_FACTOR = 1.05
-_DENSE_STREAM_K_PARTS = 1800
+_DENSE_STREAM_K_PARTS = 800
 # The address a packed row must start on (MmqTraits kAlignment) where it is not the
 # vector kernel's for the type; 4 for a type in neither table.
 GGUF_MMQ_DENSE_ALIGNMENT: Dict[int, int] = {22: 2}
