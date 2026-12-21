@@ -78,6 +78,7 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
         gguf_vec_rows_matmul,
+        gguf_vec_rows_per_pass,
         gguf_vec_rows_prepare,
         gguf_vec_rows_serves,
     )
@@ -1141,9 +1142,12 @@ class GGUFLinearMethod(LinearMethodBase):
         if not tensors:
             return
         gguf_dequantize_warmup(dtype, [t[0] for t in tensors])
-        # the vector kernel of the types that have one: a decode batch compiles nothing
-        for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):
-            _jit_gguf_moe_vec_module(dtype, int(qweight_type))
+        # the MoE vector kernel of the types that have one, which a dense layer runs
+        # only with SGLANG_GGUF_VEC_ROWS_PER_PASS=0 (else the dense vector kernel built
+        # above): a decode batch compiles nothing
+        if _is_cuda and gguf_vec_rows_per_pass() == 0:
+            for qweight_type in sorted({t[0] for t in tensors} & native_vec_types()):
+                _jit_gguf_moe_vec_module(dtype, int(qweight_type))
         # and the batched MMQ kernel of the types a larger batch runs on
         for qweight_type in sorted({t[0] for t in tensors} & native_dense_mmq_types()):
             if native_dense_mmq_max_rows(qweight_type) > 0:
