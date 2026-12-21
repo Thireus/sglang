@@ -12,7 +12,8 @@ A hot/cold checkpoint keeps every routed expert of a layer, split in two tiers:
   ``ggml_quantize_chunk`` writes for it: the ik row header (IQ2_KS, IQ3_KS and
   IQ2_KL 2 bytes, IQ4_KS and the trellis types 4 bytes, IQ2_S and IQ2_K none) and
   then the blocks. IQ4_KSS and IQ5_KS rows start with 4 bytes too.
-  A Q8_KV row starts with 8 bytes, a Q6_0 row with none.
+  A Q8_KV row starts with 8 bytes, a Q6_0 row with none, and so does a row of
+  ggml's classic types (Q4_0 to Q8_0, the K types, the IQ1 to IQ4 i-quants).
 
 ``config.json`` names the manifest (``"hotcold": {"manifest": "hotcold.json"}``)
 and keeps ``n_routed_experts`` at the full count, so the router is unchanged.
@@ -78,6 +79,26 @@ COLD_GGML_TYPES: Dict[int, Tuple[int, int]] = {
     158: (4, 56),  # IQ1_KT
     133: (0, 208),  # Q6_0 (eight blocks of 32 values)
     151: (8, 256),  # Q8_KV
+    # ggml's classic types: whole blocks a row, no row header (the bytes of the
+    # blocks of 32 values are given for eight of them)
+    2: (0, 144),  # Q4_0
+    3: (0, 160),  # Q4_1
+    6: (0, 176),  # Q5_0
+    7: (0, 192),  # Q5_1
+    8: (0, 272),  # Q8_0
+    10: (0, 84),  # Q2_K
+    11: (0, 110),  # Q3_K
+    12: (0, 144),  # Q4_K
+    13: (0, 176),  # Q5_K
+    14: (0, 210),  # Q6_K
+    16: (0, 66),  # IQ2_XXS
+    17: (0, 74),  # IQ2_XS
+    18: (0, 98),  # IQ3_XXS
+    19: (0, 50),  # IQ1_S
+    20: (0, 144),  # IQ4_NL
+    21: (0, 110),  # IQ3_S
+    23: (0, 136),  # IQ4_XS
+    29: (0, 56),  # IQ1_M
 }
 COLD_PROJECTIONS = ("w1", "w3", "w2")
 

@@ -260,6 +260,13 @@ GGUF_NATIVE_IDS |= _K_FAMILY_NATIVE_IDS
 _SCALAR_NATIVE_IDS = frozenset({133, 151})
 HOTCOLD_COLD_IDS |= _SCALAR_NATIVE_IDS
 GGUF_NATIVE_IDS |= _SCALAR_NATIVE_IDS
+# ggml's classic types are cold types too: the GGUF MoE vector kernel serves every
+# one of them and the MoE MMQ kernel's classic table (GGUF_MOE_MMQ_CLASSIC_TYPES)
+# too, on a GPU of sm_80 or newer.
+_CLASSIC_COLD_IDS = frozenset(
+    {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 23, 29}
+)
+HOTCOLD_COLD_IDS |= _CLASSIC_COLD_IDS
 # Types with such kernels in the GGUF model path only (a dense layer, an all-GGUF MoE
 # layer), not in a hot/cold cold tier. The row-group formats IQ1_S_R4, IQ1_M_R4 and
 # Q8_K_R8: their kernels read the rows the loader regroups, and a cold tier stores rows
