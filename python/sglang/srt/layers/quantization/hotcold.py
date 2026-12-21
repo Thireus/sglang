@@ -113,8 +113,8 @@ COLD_PATH_TYPES: Dict[str, frozenset] = {
     "vecm": frozenset(
         {2, 22, 138, 153, 156, 158}
     ),  # multi-route vector kernel and its decode pack
-    "wide": frozenset({22}),  # wide-block MoE MMQ
-    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows
+    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ
+    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
 }
 
