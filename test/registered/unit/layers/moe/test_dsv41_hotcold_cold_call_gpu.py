@@ -12,14 +12,19 @@ with and without the decode pack's alignment from the route split, folded and pl
 * the layer's output is the weighted sum of the rows one-type layers of each group's
   types give on the group's routes, bit for bit (IQ2_S + IQ3_KS; IQ3_KS + IQ2_KT +
   IQ1_KT; IQ3_KS + Q4_0; IQ2_S after IQ3_KS), also when a group has no route;
-* one CUDA graph captured and replayed on new inputs gives the eager output.
+* one CUDA graph captured and replayed on new inputs gives the eager output;
+* the 16-route MMQ's activations in two layouts in one call (Q4_K and Q5_K share the
+  layout with the block sums, IQ4_KS has the other), and the kernel's refusal of a
+  shared scratch whose layout is not its type's.
 """
 
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.moe import gguf_moe_mmq as mmq_op
 from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq
 from sglang.kernels.ops.moe.gguf_moe_vec import (
     gguf_moe_a8_vec,
@@ -35,22 +40,34 @@ register_cuda_ci(est_time=300, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, TOP_K = 5120, 2304, 6
 LIMIT = 10.0
-Q4_0, IQ2_S, IQ2_KT, IQ3_KS, IQ1_KT = 2, 22, 153, 156, 158
+Q4_0, Q4_K, Q5_K, IQ2_S, IQ4_KS, IQ2_KT, IQ3_KS, IQ1_KT = (
+    2,
+    12,
+    13,
+    22,
+    144,
+    153,
+    156,
+    158,
+)
 TOKENS = (1, 6, 18, 54, 150, 2048)
-# ggml type -> (row header bytes, values a block, bytes a block, offset of a block's half scale or None)
+# ggml type -> (row header bytes, values a block, bytes a block, offsets of a block's half scales)
 LAYOUT = {
-    Q4_0: (0, 32, 18, 0),
-    IQ2_S: (0, 256, 82, 0),
-    IQ3_KS: (2, 256, 102, None),
-    IQ2_KT: (4, 256, 68, None),
-    IQ1_KT: (4, 256, 56, None),
+    Q4_0: (0, 32, 18, (0,)),
+    Q4_K: (0, 256, 144, (0, 2)),
+    Q5_K: (0, 256, 176, (0, 2)),
+    IQ2_S: (0, 256, 82, (0,)),
+    IQ4_KS: (4, 256, 136, ()),
+    IQ3_KS: (2, 256, 102, ()),
+    IQ2_KT: (4, 256, 68, ()),
+    IQ1_KT: (4, 256, 56, ()),
 }
 
 
 def packed_rows(qtype, shape, k, gen):
     """Random valid rows, every expert its own bytes: random bytes with a finite scale
     in each scale field (the row's half or float header, or each block's half)."""
-    meta, values, block, half_at = LAYOUT[qtype]
+    meta, values, block, halves = LAYOUT[qtype]
     blocks = k // values
     rb = meta + blocks * block
     packed = torch.randint(
@@ -67,10 +84,10 @@ def packed_rows(qtype, shape, k, gen):
         flat[:, 0:4] = scales(n, 1e-5, 1e-4).float().view(torch.uint8).view(n, 4)
     elif meta == 2:
         flat[:, 0:2] = scales(n, 1e-4, 1e-3).half().view(torch.uint8).view(n, 2)
-    else:
+    body = flat[:, meta:].view(n, blocks, block)
+    for at in halves:
         half = scales(n * blocks, 1e-4, 1e-3).half().view(torch.uint8)
-        body = flat.view(n, blocks, block)
-        body[..., half_at : half_at + 2] = half.view(n, blocks, 2)
+        body[..., at : at + 2] = half.view(n, blocks, 2)
     return packed
 
 
@@ -179,7 +196,7 @@ class TestColdCallGPU(CustomTestCase):
         return hc._weight_and_sum(merged, w, ids, x.shape[0], TOP_K)
 
     @torch.inference_mode()
-    def _check(self, spec, skip_group=None):
+    def _check(self, spec, skip_group=None, tokens_list=TOKENS):
         layer = self._layer(spec)
         singles = [
             one_type(g, *pair) for g, pair in zip(layer.groups, layer.group_weights())
@@ -188,7 +205,7 @@ class TestColdCallGPU(CustomTestCase):
         if skip_group is not None:
             g = layer.groups[skip_group]
             skip = (g.lo, g.hi)
-        for tokens in TOKENS:
+        for tokens in tokens_list:
             x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold, skip)
             _, ids = moe_hc._split_kernel(topk, *remaps)
             want = self._reference(layer, singles, x, ids, w)
@@ -240,6 +257,44 @@ class TestColdCallGPU(CustomTestCase):
             (("iq2s", IQ2_S, 8), ("iq2kt", IQ2_KT, 6), ("iq1kt", IQ1_KT, 6)),
             skip_group=1,
         )
+
+    def test_two_activation_layouts(self):
+        layer = self._check(
+            (("q4k", Q4_K, 8), ("iq4ks", IQ4_KS, 6), ("q5k", Q5_K, 6)),
+            tokens_list=(65, 150, 2048),
+        )
+        for tokens in (65, 150, 2048):
+            plans = hc.select_cold_group_paths(tokens, layer.groups)
+            self.assertEqual([p for p, _ in plans], ["mmq", "mmq", "mmq"])
+        self.assertEqual(
+            [mmq_op.gguf_moe_mmq_layout(t) for t in (Q4_K, IQ4_KS, Q5_K)],
+            ["ds4", "d4", "ds4"],
+        )
+
+    @torch.inference_mode()
+    def test_shared_scratch_of_another_layout_is_refused(self):
+        experts, tokens = 4, 70
+        w = packed_rows(Q4_K, (experts, 256), HIDDEN, self.gen)
+        x = torch.randn(tokens, HIDDEN, generator=self.gen, device="cuda").bfloat16()
+        ids = torch.randint(
+            0, experts, (tokens, TOP_K), generator=self.gen, device="cuda"
+        ).to(torch.int32)
+        s, e, p = hc._mmq_align(ids, 16, experts)
+        scratch = torch.empty(
+            (HIDDEN // 128, tokens, 36), dtype=torch.int32, device="cuda"
+        )
+        args = (x, w, s, e, p, Q4_K, 256, TOP_K, tokens, 16)
+        want = gguf_moe_mmq(*args)
+        got = gguf_moe_mmq(*args, quantized_input=scratch)
+        self.assertTrue(torch.equal(got, want))
+        again = gguf_moe_mmq(*args, quantized_input=scratch, prequantized=True)
+        self.assertTrue(torch.equal(again, want))
+        # a table that put Q4_K in the layout without the block sums
+        with patch.object(mmq_op, "_GGUF_MOE_MMQ_ACT_SUMS_TYPES", frozenset()):
+            with self.assertRaisesRegex(Exception, "layout"):
+                gguf_moe_mmq(*args, quantized_input=scratch, prequantized=True)
+            with self.assertRaisesRegex(Exception, "layout"):
+                gguf_moe_mmq(*args, quantized_input=scratch)
 
     @torch.inference_mode()
     def test_expert_range(self):

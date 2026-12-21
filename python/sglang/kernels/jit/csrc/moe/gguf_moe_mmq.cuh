@@ -26,6 +26,8 @@ namespace sglang {
 /// \param output Zero-initialised [tokens * top_k, N]; only valid routes are written.
 /// \param quantized_input Private scratch, int32 [K / 128, tokens, 36].
 /// \param prequantized Nonzero: quantized_input already holds input's rows in this type's layout.
+/// \param layout The activation layout the caller keeps a shared quantized_input in (1: d4; 2: ds4, with
+///        the block sums; 0: a private scratch): it must be the type's own (MmqTraits kActSums).
 /// \param expert_lo, expert_hi weight holds the experts [expert_lo, expert_hi) of expert_ids (one cold
 /// group of a layer); a block of another expert is skipped.
 template <typename scalar_t, int kQuantType, int kBlock>
@@ -41,10 +43,15 @@ void gguf_moe_mmq(
     int64_t row,
     int64_t tokens,
     int64_t prequantized,
+    int64_t layout,
     int64_t expert_lo,
     int64_t expert_hi) {
   using namespace host;
   using Traits = gguf_mma::MmqTraits<kQuantType>;
+  constexpr int64_t kLayout = gguf_mma::mmq_act_sums<kQuantType>::value ? 2 : 1;
+  CHECK_HOST(layout == 0 || layout == kLayout)
+      << "GGUF MMQ activations in layout " << layout << " for type " << kQuantType << ", whose layout is " << kLayout;
+  CHECK_HOST(prequantized == 0 || layout != 0) << "prequantized GGUF MMQ activations need their layout";
   constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
   CHECK_HOST(tokens >= 0 && tokens <= kMaxIndex && top_k > 0 && top_k <= kMaxIndex);
   CHECK_HOST(row > 0 && row <= kMaxIndex);

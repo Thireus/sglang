@@ -152,9 +152,14 @@ def gguf_moe_mmq(
     ``quantized_input`` int32 [K / 128, tokens, 36] is the scratch of the
     activations in the type's layout (``gguf_moe_mmq_layout``), and with
     ``prequantized`` it already holds them (an earlier call of the same layout on
-    the same input): one launch.
+    the same input): one launch. The kernel checks that layout against the type's
+    own: a call of another layout is refused, not read.
     """
     k = input.shape[1]
+    # the layout a caller's scratch is shared in (0: the op's own scratch)
+    layout = 0
+    if quantized_input is not None:
+        layout = 2 if gguf_moe_mmq_layout(type) == "ds4" else 1
     if out is None:
         output = torch.zeros(
             (tokens * top_k, row), dtype=input.dtype, device=input.device
@@ -180,6 +185,7 @@ def gguf_moe_mmq(
         row,
         tokens,
         int(bool(prequantized)),
+        layout,
         int(lo),
         int(hi),
     )
@@ -188,6 +194,7 @@ def gguf_moe_mmq(
 
 # The types whose product reads the activations' block sums (mmq_classic.cuh, kActSums):
 # their activations are quantised in a layout of their own (ds4), every other type's in d4.
+# The kernel refuses a shared scratch whose layout this table gets wrong for its type.
 _GGUF_MOE_MMQ_ACT_SUMS_TYPES = frozenset({3, 7, 12, 13})
 
 
