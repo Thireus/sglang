@@ -5678,9 +5678,7 @@ class Scheduler(
             # The last chunk merges the request into this running batch. Under PP
             # another micro-batch may have admitted it, so it finishes only in a
             # micro-batch under the cap; a full one runs its decode step instead.
-            adder.chunked_req_can_finish = (
-                running_bs < get_parallel().pp_max_micro_batch_size
-            )
+            adder.chunked_req_can_finish = running_bs < self.get_admission_cap()
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size

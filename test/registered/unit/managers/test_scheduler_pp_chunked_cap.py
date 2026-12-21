@@ -327,6 +327,21 @@ class TestScheduler(CustomTestCase):
         self.assertIsNone(s.chunked_req)
         self.assertEqual(req.extend_len, 260)
 
+    def test_last_chunk_waits_under_a_lowered_admission_cap(self):
+        # /set_internal_state can lower the running-request cap below the
+        # micro-batch size at runtime (upstream #57834): admission counts against
+        # get_admission_cap(), and so does the last chunk.
+        lowered = CAP - 2
+        req = _chunked(remaining=260)
+        s = self._scheduler(req)
+        s.get_max_running_requests = lambda: lowered
+
+        self.assertIsNone(self._pass(s, _running(lowered)))
+        self.assertIs(s.chunked_req, req)
+
+        self.assertEqual(self._pass(s, _running(lowered - 1)), [req])
+        self.assertIsNone(s.chunked_req)
+
     def test_middle_chunk_still_runs_in_a_micro_batch_at_the_cap(self):
         req = _chunked(remaining=4000)
         s = self._scheduler(req)
