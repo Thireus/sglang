@@ -19,7 +19,8 @@ from sglang.kernels.ops.speculative.reject_sampling import (
     speculative_sampling_classic_kernel,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.runtime_context import get_context
