@@ -331,7 +331,8 @@ def gguf_vec_rows_matmul(
 
 # ggml's own types of the vector kernels: id -> (values a block, bytes a block, the
 # address a packed row starts on). A packed row is whole blocks, no header; a block
-# with a half2 (d, m) pair is read 4 bytes at a time there, the others 2.
+# with a half2 (d, m) pair is read 4 bytes at a time there, and so are the codes of
+# IQ4_XS and IQ1_M (their dot products load them as 32-bit words), the others 2.
 GGUF_VEC_GGML_TYPES: Dict[int, Tuple[int, int, int]] = {
     2: (32, 18, 2),  # Q4_0
     3: (32, 20, 4),  # Q4_1
@@ -350,8 +351,8 @@ GGUF_VEC_GGML_TYPES: Dict[int, Tuple[int, int, int]] = {
     20: (32, 18, 2),  # IQ4_NL
     21: (256, 110, 2),  # IQ3_S
     22: (256, 82, 2),  # IQ2_S
-    23: (256, 136, 2),  # IQ4_XS
-    29: (256, 56, 2),  # IQ1_M
+    23: (256, 136, 4),  # IQ4_XS
+    29: (256, 56, 4),  # IQ1_M
 }
 
 

@@ -329,7 +329,8 @@ class TestGgufVecRows(CustomTestCase):
         """A ggml type keeps the AOT vector kernel where the dense one does not take the
         call: with SGLANG_GGUF_VEC_ROWS_PER_PASS=0 (the kernel off: the AOT kernel's
         bits, no exception), and for packed rows 2 bytes off a 4-byte address of a type
-        whose blocks hold a half2 (d, m) pair (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K)."""
+        whose blocks hold a half2 (d, m) pair (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K) or whose
+        dot product loads its codes as 32-bit words (IQ4_XS, IQ1_M)."""
         gen = torch.Generator(device="cuda").manual_seed(167)
         k, n = 512, 8
         for qtype in CLASSIC:
@@ -349,7 +350,7 @@ class TestGgufVecRows(CustomTestCase):
             buf = torch.zeros(n * rb + 8, dtype=torch.uint8, device="cuda")
             for offset in (2, 4):
                 view = buf[offset : offset + n * rb].view(n, rb)
-                served = offset == 4 or qtype not in (3, 7, 10, 12, 13)
+                served = offset == 4 or qtype not in (3, 7, 10, 12, 13, 23, 29)
                 self.assertEqual(
                     gguf_vec_rows_serves(x, view, qtype),
                     served,
