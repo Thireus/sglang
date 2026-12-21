@@ -889,29 +889,30 @@ class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
             self.assertTrue(bool((multi[~written] == 7.0).all()), name)
             self.assertTrue(torch.equal(multi[written], one[written]), name)
 
-        # the staged MMQ: the dense output of its one-tensor launches
-        s, e, p = hc._mmq_align(flat, 64, experts)
-        staged = gguf_moe_mmq_staged_fused(
-            a,
-            weights,
-            types,
-            s,
-            e,
-            p,
-            HIDDEN,
-            1,
-            routes,
-            64,
-            first_expert=first,
-            out=untouched(),
-        )
-        want = untouched()
-        for w, t, r in zip(weights, types, ranges):
-            gguf_moe_mmq_staged(
-                a, w, s, e, p, t, HIDDEN, 1, routes, 64, expert_range=r, out=want
+        # the staged MMQ at both block sizes: the dense output of its one-tensor launches
+        for wide in (32, 64):
+            s, e, p = hc._mmq_align(flat, wide, experts)
+            staged = gguf_moe_mmq_staged_fused(
+                a,
+                weights,
+                types,
+                s,
+                e,
+                p,
+                HIDDEN,
+                1,
+                routes,
+                wide,
+                first_expert=first,
+                out=untouched(),
             )
-        self.assertTrue(torch.equal(staged, want), "staged op")
-        self.assertTrue(bool((staged[~written_by(s)] == 7.0).all()), "staged op")
+            want = untouched()
+            for w, t, r in zip(weights, types, ranges):
+                gguf_moe_mmq_staged(
+                    a, w, s, e, p, t, HIDDEN, 1, routes, wide, expert_range=r, out=want
+                )
+            self.assertTrue(torch.equal(staged, want), f"staged op, {wide}")
+            self.assertTrue(bool((staged[~written_by(s)] == 7.0).all()), f"{wide}")
 
 
 if __name__ == "__main__":
