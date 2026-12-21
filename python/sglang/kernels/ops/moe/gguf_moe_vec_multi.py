@@ -1,25 +1,36 @@
-"""GGUF MoE vector projection that serves several routes of one expert per CTA (IQ2_S).
+"""GGUF MoE vector projection that serves several routes of one expert per CTA.
 
 Same result as ``gguf_moe_a8_vec`` (the same Q8_1 activations, integer sums and float
 expression per row), but the routes come grouped per expert from
-``moe_align_block_size(ids, routes, E, pad_expert_ids=True)`` and a CTA unpacks its
+``moe_align_block_size(ids, routes, E, pad_expert_ids=True)`` and a CTA reads its
 weight rows once for all of its routes: the weights of an expert are read once per
 block of ``routes`` routes instead of once per route.
+
+IQ2_S has a kernel of its own (the weight block is unpacked once, then multiplied
+with each route's activations). Every other type runs one kernel template that calls
+the dot product of the type's single-route kernel once per route.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-GGUF_MOE_VEC_MULTI_TYPES = (22,)
+_IQ2_S = 22
+# The types the op builds: IQ2_S, ggml's Q4_0, and ik_llama.cpp's IQ3_K (138),
+# IQ2_KT (153), IQ3_KS (156) and IQ1_KT (158). The kernel template covers every
+# type of the vector kernel (gguf_moe_vec.py); a type joins this table once its
+# rows have been compared bit for bit with ``gguf_moe_a8_vec``'s
+# (test_gguf_moe_vec_multi_types.py).
+GGUF_MOE_VEC_MULTI_TYPES = (_IQ2_S, 2, 138, 153, 156, 158)
 GGUF_MOE_VEC_MULTI_ROUTES = (2, 4, 8)
 GGUF_MOE_VEC_MULTI_DEFAULT_ROUTES = 4
 GGUF_MOE_VEC_MULTI_DEFAULT_ROWS = 8
@@ -29,13 +40,44 @@ GGUF_MOE_VEC_MULTI_DEFAULT_LANES = 16
 
 
 @cache_once
+def _load_gguf_moe_vec_multi_module(
+    dtype: torch.dtype,
+    quant_type: int,
+    routes: int,
+    rows_per_block: int,
+    prefix: bool,
+    generic: bool,
+) -> Module:
+    args = make_cpp_args(dtype, quant_type, routes, rows_per_block, prefix)
+    if not generic:
+        return load_jit(
+            "gguf_moe_vec_multi",
+            *args,
+            cuda_files=["moe/gguf_moe_vec_multi.cuh"],
+            cuda_wrappers=[("project", f"gguf_moe_vec_multi<{args}>")],
+        )
+    # The flags of the single-route kernel's build (gguf_moe_vec.py), whose
+    # activation quantisation and dot products this module repeats.
+    flags = ["--use_fast_math"] if current_arch().is_sm(9, 0) else []
+    return load_jit(
+        "gguf_moe_vec_multi_gen",
+        *args,
+        cuda_files=["moe/gguf_moe_vec_multi_gen.cuh"],
+        cuda_wrappers=[("project", f"gguf_moe_vec_multi_gen<{args}>")],
+        extra_cuda_cflags=flags,
+    )
+
+
 def _jit_gguf_moe_vec_multi_module(
     dtype: torch.dtype,
     quant_type: int,
     routes: int,
     rows_per_block: int,
     prefix: bool = True,
+    generic: Optional[bool] = None,
 ) -> Module:
+    """``generic``: the kernel template of every type in place of the type's own
+    kernel (None: the own kernel where there is one, which is IQ2_S's)."""
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if quant_type not in GGUF_MOE_VEC_MULTI_TYPES:
@@ -46,12 +88,18 @@ def _jit_gguf_moe_vec_multi_module(
         raise ValueError(f"Unsupported GGUF multi-route block size: {routes}")
     if not 1 <= rows_per_block <= 32:
         raise ValueError(f"rows per CTA must be 1..32, got {rows_per_block}")
-    args = make_cpp_args(dtype, quant_type, routes, rows_per_block, bool(prefix))
-    return load_jit(
-        "gguf_moe_vec_multi",
-        *args,
-        cuda_files=["moe/gguf_moe_vec_multi.cuh"],
-        cuda_wrappers=[("project", f"gguf_moe_vec_multi<{args}>")],
+    if generic is None:
+        generic = quant_type != _IQ2_S
+    elif not generic and quant_type != _IQ2_S:
+        raise ValueError(f"GGUF type {quant_type} has no multi-route kernel of its own")
+    # one cached module whatever the spelling of the defaults
+    return _load_gguf_moe_vec_multi_module(
+        dtype,
+        int(quant_type),
+        int(routes),
+        int(rows_per_block),
+        bool(prefix),
+        bool(generic),
     )
 
 
@@ -72,11 +120,17 @@ def gguf_moe_vec_multi(
     zero_init: bool = True,
     prefix: bool = True,
     quantized_input: Optional[torch.Tensor] = None,
+    *,
+    expert_range: Optional[Tuple[int, int]] = None,
+    out: Optional[torch.Tensor] = None,
+    generic: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Project aligned routes through packed IQ2_S experts; inactive routes stay zero.
+    """Project aligned routes through packed experts; inactive routes stay zero.
 
     ``input`` is [tokens, K] (gate/up) or [tokens * top_k, K] with top_k=1 (down);
-    ``weight`` uint8 [E, row, row_bytes]. The routing tensors come from
+    ``weight`` uint8 [E, row, row_bytes], row_bytes being ggml_row_size (a row
+    header and whole blocks, as ``gguf_moe_a8_vec`` takes them). The routing tensors
+    come from
     ``moe_align_block_size(ids, routes, E, pad_expert_ids=True)``; negative ids, padding
     and blocks past ``num_tokens_post_padded`` are skipped on the device, so the call is
     CUDA-graph safe. The grid is (row / rows_per_block, lanes) whatever the batch: a CTA
@@ -89,29 +143,40 @@ def gguf_moe_vec_multi(
     when the caller already has them for every row a route reads
     (``gguf_moe_cold_swiglu_q8``); the op then makes one launch instead of two and
     takes only the shape and dtype of ``input``.
+
+    ``expert_range`` (lo, hi): ``weight`` holds the experts lo to hi - 1 of the
+    routing, [hi - lo, row, row_bytes]; a block of another expert is skipped and its
+    routes' rows are not written (a layer whose experts sit in several weight tensors
+    makes one call per tensor on the same routing). None: (0, E).
+    ``out`` [tokens * top_k, row]: the rows are written into it and it is returned;
+    it is neither allocated nor zero-filled here. ``generic``: see the module builder.
     """
-    alloc = torch.zeros if zero_init else torch.empty
-    output = alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+    if out is None:
+        alloc = torch.zeros if zero_init else torch.empty
+        out = alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
     padded = (input.shape[1] + 511) // 512 * 512
     prequantized = quantized_input is not None
     if not prequantized:
         quantized_input = torch.empty(
             (tokens, padded // 32 * 9), dtype=torch.int32, device=input.device
         )
+    lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
     _jit_gguf_moe_vec_multi_module(
-        input.dtype, int(type), int(routes), int(rows_per_block), bool(prefix)
+        input.dtype, int(type), int(routes), int(rows_per_block), bool(prefix), generic
     ).project(
         input,
         weight,
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
-        output,
+        out,
         quantized_input,
         top_k,
         row,
         tokens,
         int(lanes),
         int(prequantized),
+        int(lo),
+        int(hi),
     )
-    return output
+    return out

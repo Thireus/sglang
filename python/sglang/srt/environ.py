@@ -2606,7 +2606,9 @@ class Envs:
     # With SGLANG_HOTCOLD_MMQ_WIDE=0: the 16-route kernel's BLOCK is 32 from this
     # many tokens, 16 below; 0 keeps 16 everywhere. Same output bits.
     SGLANG_HOTCOLD_MMQ_WIDE_MIN_TOKENS = EnvInt(0)
-    # The multi-route vector kernel (IQ2_S): the vector kernel's arithmetic with the
+    # The multi-route vector kernel (IQ2_S and the other types of the cold tier's
+    # COLD_PATH_TYPES["vecm"]; the figures here are IQ2_S's): its arithmetic is the
+    # vector kernel's, with the
     # routes grouped per expert in blocks of VECM_ROUTES (2, 4 or 8) routes, a grid
     # of VECM_LANES CTAs per 8 rows whatever the batch (a CTA walks every LANES-th
     # block; the vector kernel launches a CTA per route and 8 rows, also for the

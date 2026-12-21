@@ -105,6 +105,21 @@ _IQ2_S = 22
 _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
+# The cold types each specialised path serves; a group takes a path when both of its
+# types are in the set (cards 03 and 04 add theirs; cold_moe asks it per group).
+COLD_PATH_TYPES: Dict[str, frozenset] = {
+    "vecm": frozenset(
+        {2, 22, 138, 153, 156, 158}
+    ),  # multi-route vector kernel and its decode pack (card 03)
+    "wide": frozenset({22}),  # wide-block MoE MMQ (card 04)
+    "staged": frozenset({22}),  # staged MoE MMQ, compact prefill rows (card 04)
+    "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
+}
+
+
+def cold_path_serves(path: str, w13_type: int, w2_type: int) -> bool:
+    """Whether the specialised path ``path`` is built for both cold types."""
+    return {int(w13_type), int(w2_type)} <= COLD_PATH_TYPES[path]
 
 
 def _cold_kernel_mode() -> str:
@@ -129,9 +144,10 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
     choice never looks at the routes: a captured graph has no data-dependent branch.
 
     auto: MMQ above SGLANG_HOTCOLD_MMQ_MIN_TOKENS tokens when it is built for the
-    types; up to that many tokens, for IQ2_S, the multi-route vector kernel from
-    SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens (SGLANG_HOTCOLD_VEC_MULTI=0 turns it
-    off), else the vector kernel. legacy: the earlier kernels (the vector
+    types; up to that many tokens, for the types of COLD_PATH_TYPES["vecm"], the
+    multi-route vector kernel from SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens
+    (SGLANG_HOTCOLD_VEC_MULTI=0 turns it off), else the vector kernel. legacy:
+    the earlier kernels (the vector
     kernel at one row per CTA, MMQ in blocks of 16). dequant, whatever the mode:
     SGLANG_GGUF_NATIVE_TYPES leaves out one of the layer's types (dequantise and
     multiply expert by expert, eager only)."""
@@ -141,8 +157,11 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
     if mode == "vec":
         return "vec"
     if mode == "vecm":
-        if {int(w13_type), int(w2_type)} != {22}:
-            raise RuntimeError("SGLANG_HOTCOLD_COLD_KERNEL=vecm serves IQ2_S (22) only")
+        if not cold_path_serves("vecm", w13_type, w2_type):
+            raise RuntimeError(
+                "SGLANG_HOTCOLD_COLD_KERNEL=vecm serves types "
+                f"{sorted(COLD_PATH_TYPES['vecm'])} only, not {w13_type}/{w2_type}"
+            )
         return "vecm"
     supported = {int(w13_type), int(w2_type)} <= _mmq_types()
     if mode == "mmq":
@@ -156,7 +175,7 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
         return "mmq"
     if (
         mode == "auto"
-        and {int(w13_type), int(w2_type)} == {_IQ2_S}
+        and cold_path_serves("vecm", w13_type, w2_type)
         and envs.SGLANG_HOTCOLD_VEC_MULTI.get()
         and envs.SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS.get()
         <= tokens
@@ -1409,7 +1428,7 @@ class ColdGGUFExperts(nn.Module):
         # The MMQ build too, when auto or mmq can take it: a prefill above the
         # token threshold then runs a kernel compiled at load, not at its first call.
         mode = _cold_kernel_mode()
-        multi = types == [_IQ2_S] and (
+        multi = cold_path_serves("vecm", w13_type, w2_type) and (
             mode == "vecm" or (mode == "auto" and envs.SGLANG_HOTCOLD_VEC_MULTI.get())
         )
         if multi:
@@ -1418,13 +1437,14 @@ class ColdGGUFExperts(nn.Module):
                 _jit_gguf_moe_vec_multi_module,
             )
 
-            _jit_gguf_moe_vec_multi_module(
-                torch.bfloat16,
-                _IQ2_S,
-                envs.SGLANG_HOTCOLD_VECM_ROUTES.get(),
-                GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
-                True,
-            )
+            for t in types:
+                _jit_gguf_moe_vec_multi_module(
+                    torch.bfloat16,
+                    t,
+                    envs.SGLANG_HOTCOLD_VECM_ROUTES.get(),
+                    GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
+                    True,
+                )
         # The decode pack's kernels (cold_moe, HotColdFusedMoE.split_routes), built here
         # too: the first decode batch compiles nothing.
         pack = []
