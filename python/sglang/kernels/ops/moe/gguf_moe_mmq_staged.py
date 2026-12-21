@@ -53,19 +53,10 @@ def gguf_moe_mmq_staged_blocks(quant_type: int) -> Tuple[int, ...]:
 
 
 @cache_once
-def _jit_gguf_moe_mmq_staged_module(
-    dtype: torch.dtype, quant_type: int, wide: int, generic: bool = False
+def _load_gguf_moe_mmq_staged_module(
+    dtype: torch.dtype, quant_type: int, wide: int, template: bool
 ) -> Module:
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in GGUF_MOE_MMQ_STAGED_TYPES:
-        raise ValueError(f"Unsupported GGUF staged MMQ quantization type: {quant_type}")
-    if wide not in GGUF_MOE_MMQ_STAGED_TYPES[quant_type]:
-        raise ValueError(
-            f"Unsupported GGUF staged MMQ block size for type {quant_type}: {wide}"
-        )
-    # one build a type: only IQ2_S has a kernel of its own beside the template
-    args = make_cpp_args(dtype, quant_type, wide, bool(generic) or quant_type != 22)
+    args = make_cpp_args(dtype, quant_type, wide, template)
     return load_jit(
         "gguf_moe_mmq_staged",
         *args,
@@ -75,6 +66,26 @@ def _jit_gguf_moe_mmq_staged_module(
             ("project_rows", f"gguf_moe_mmq_staged_rows<{args}>"),
             ("project_counted", f"gguf_moe_mmq_staged_counted<{args}>"),
         ],
+    )
+
+
+def _jit_gguf_moe_mmq_staged_module(
+    dtype: torch.dtype, quant_type: int, wide: int, generic: bool = False
+) -> Module:
+    """The staged module of (dtype, type, block). ``generic``: IQ2_S on the template
+    of the other types; the other types have the template only."""
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
+    if quant_type not in GGUF_MOE_MMQ_STAGED_TYPES:
+        raise ValueError(f"Unsupported GGUF staged MMQ quantization type: {quant_type}")
+    if wide not in GGUF_MOE_MMQ_STAGED_TYPES[quant_type]:
+        raise ValueError(
+            f"Unsupported GGUF staged MMQ block size for type {quant_type}: {wide}"
+        )
+    # one cached module whatever the spelling of the defaults (the layer's build at
+    # load and the op's call share it); only IQ2_S has a kernel of its own
+    return _load_gguf_moe_mmq_staged_module(
+        dtype, int(quant_type), int(wide), bool(generic) or int(quant_type) != 22
     )
 
 

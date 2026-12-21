@@ -14,6 +14,8 @@
 * ``cold_moe`` above the MMQ threshold for the types the cold tier stages: its default
   (the staged kernel, compact rows by a device count) against the wide-block and the
   16-route kernels on the dense layout.
+* The staged module a layer builds at load (``check_kernels``) is the one its first
+  prefill calls: no module load in service.
 
 Random packed rows with finite scales at DeepSeek-V4.1 expert shapes, 65, 150 and 2048
 tokens; a small shape whose row count is not a multiple of 128.
@@ -584,6 +586,66 @@ class TestColdMoePathsOfTheTypes(CustomTestCase):
                     counts.add(ref)
             del w13, w2
         counts.done(self, 6 * (len(hc.COLD_PATH_TYPES["staged"]) - 1))
+
+
+class TestStagedModuleBuiltAtLoad(CustomTestCase):
+    """The staged module a layer builds at load (check_kernels) is the one its first
+    prefill above the MMQ threshold calls: no module load in service, for IQ2_S's own
+    kernel and for a type on the template."""
+
+    @torch.inference_mode()
+    def test_the_first_prefill_loads_no_module(self):
+        from sglang.kernels.ops.moe import gguf_moe_mmq_staged as staged_op
+
+        real = staged_op.load_jit
+        for qtype in (IQ2_S, IQ3_KS):
+            gen = torch.Generator(device="cuda").manual_seed(5700 + qtype)
+            layer = hc.ColdGGUFExperts(
+                num_cold=EXPERTS,
+                hidden_size=HIDDEN,
+                intermediate_size=INTER,
+                w13_type=qtype,
+                w2_type=qtype,
+                swiglu_limit=10.0,
+                layer_id=0,
+            ).cuda()
+            layer.w13_qweight.data.copy_(
+                _rows(qtype, (EXPERTS, 2 * INTER), HIDDEN, gen)
+            )
+            layer.w2_qweight.data.copy_(_rows(qtype, (EXPERTS, HIDDEN), INTER, gen))
+            loads = []
+
+            def counting(*args, **kwargs):
+                loads.append(args)
+                return real(*args, **kwargs)
+
+            with _env():
+                self.assertEqual(hc.select_mmq_staged(150, qtype, qtype), 64)
+                layer.check_kernels()
+                ids = _route_cases(150, EXPERTS, gen)["86 % inactive"]
+                x = (
+                    torch.randn(150, HIDDEN, generator=gen, device="cuda") * 0.02
+                ).bfloat16()
+                weights = torch.rand(150, TOP_K, generator=gen, device="cuda") + 0.05
+                with patch.object(staged_op, "load_jit", counting):
+                    hc.cold_moe(
+                        x,
+                        layer.w13_qweight,
+                        layer.w2_qweight,
+                        weights,
+                        ids,
+                        qtype,
+                        qtype,
+                        10.0,
+                    )
+            self.assertEqual(loads, [], f"type {qtype}: staged module loaded again")
+            self.assertIs(
+                staged_op._jit_gguf_moe_mmq_staged_module(torch.bfloat16, qtype, 64),
+                staged_op._jit_gguf_moe_mmq_staged_module(
+                    torch.bfloat16, qtype, 64, False
+                ),
+            )
+            del layer
 
 
 if __name__ == "__main__":
