@@ -536,6 +536,36 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 gguf_moe_vec.gguf_vec_rows_prepare(dtype, {12, 144})
             self.assertEqual(len(built), 2)
 
+    def test_dense_layer_builds_the_moe_vector_kernel_only_when_used(self):
+        """A dense layer of an ik type runs the MoE vector kernel only with
+        SGLANG_GGUF_VEC_ROWS_PER_PASS=0 (else the dense vector kernel): its load
+        builds that kernel then and only then."""
+        dtype = torch.bfloat16
+        method = gguf_runtime.GGUFLinearMethod(GGUFConfig())
+        method.params_dtype = dtype
+        # IQ4_KS: one packed row of two blocks after a 4-byte row header
+        layer = SimpleNamespace(
+            qweight=torch.zeros((4, 4 + 2 * 136), dtype=torch.uint8),
+            qweight_type=SimpleNamespace(weight_type=144),
+        )
+        for rows, expect in ((16, []), (0, [(dtype, 144)])):
+            asked = []
+            with (
+                envs.SGLANG_GGUF_NATIVE_TYPES.override("all"),
+                envs.SGLANG_GGUF_VEC_ROWS_PER_PASS.override(rows),
+                patch.object(gguf_runtime, "gguf_mmq_matmul_prepare"),
+                patch.object(gguf_runtime, "gguf_dequantize_warmup"),
+                patch.object(gguf_runtime, "gguf_dequantize_reserve"),
+                patch.object(gguf_runtime, "gguf_vec_rows_prepare"),
+                patch.object(
+                    gguf_runtime,
+                    "_jit_gguf_moe_vec_module",
+                    lambda d, t: asked.append((d, t)),
+                ),
+            ):
+                method._prepare_jit_dequant(layer)
+            self.assertEqual(asked, expect, rows)
+
     def test_moe_mmq_kernel_of_classic_types_is_built_at_load(self):
         """A MoE layer of classic types builds the tensor-core MMQ kernel of its types
         when its weights are loaded, so its first batch above 64 tokens compiles
