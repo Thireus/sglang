@@ -21,7 +21,9 @@
 * The decode pack (the SwiGLU with the down projection's Q8_1 quantisation as one
   launch, the route weights, the sum and the add into the hot output as one launch,
   the lanes by batch size): the rules, the calls cold_moe makes with each switch on
-  and at 0 (the earlier launches), and the same numbers either way.
+  and at 0 (the earlier launches), and the same numbers either way; the same shape on
+  the vector kernel's own path (``select_decode_vec_pack``: a batch below the
+  multi-route kernel's first size, or with that kernel off).
 
 The kernels' own numerics and their bit equality with the kernels they replace are
 GPU tests (test/registered/kernels/ops/moe/test_gguf_moe_grouped_iq2s.py).
@@ -61,11 +63,13 @@ SWITCHES = (
     "SGLANG_HOTCOLD_DECODE_ALIGN",
     "SGLANG_HOTCOLD_DECODE_SWIGLU_Q8",
     "SGLANG_HOTCOLD_DECODE_SUM_FOLD",
+    "SGLANG_HOTCOLD_DECODE_VEC_PACK",
 )
 # The decode pack's switches at 0: the launches before it.
 PACK_OFF = dict(
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8=0,
     SGLANG_HOTCOLD_DECODE_SUM_FOLD=0,
+    SGLANG_HOTCOLD_DECODE_VEC_PACK=0,
     SGLANG_HOTCOLD_VECM_LANE_TABLE=0,
 )
 
@@ -566,6 +570,23 @@ class TestColdKernelChoice(CustomTestCase):
             with _env(SGLANG_HOTCOLD_COLD_KERNEL="legacy"):
                 self.assertFalse(hc.select_decode_sum_fold(y, 6, hot))
 
+    def test_decode_vec_pack_choice(self):
+        with _env():
+            # every batch the vector kernel takes in one grid (65535 routes)
+            self.assertTrue(hc.select_decode_vec_pack(1, 6))
+            self.assertTrue(hc.select_decode_vec_pack(2, 6))
+            self.assertTrue(hc.select_decode_vec_pack(10922, 6))
+            self.assertFalse(hc.select_decode_vec_pack(10923, 6))  # chunks
+            self.assertTrue(hc.select_decode_vec_pack(65535, 1))
+            self.assertFalse(hc.select_decode_vec_pack(65536, 1))
+        with _env(SGLANG_HOTCOLD_DECODE_VEC_PACK=0):
+            self.assertFalse(hc.select_decode_vec_pack(1, 6))
+        with _env(SGLANG_HOTCOLD_COLD_KERNEL="legacy"):
+            self.assertFalse(hc.select_decode_vec_pack(1, 6))
+        # the SwiGLU's own switch does not turn the shape off (the buffers stay unfilled)
+        with _env(SGLANG_HOTCOLD_DECODE_SWIGLU_Q8=0):
+            self.assertTrue(hc.select_decode_vec_pack(1, 6))
+
     def test_the_pack_does_not_ask_whether_a_graph_is_captured(self):
         # one answer per shape and switch set: a captured graph and its replay run the same launches
         import inspect
@@ -575,6 +596,7 @@ class TestColdKernelChoice(CustomTestCase):
             hc.select_decode_align,
             hc.select_decode_swiglu_q8,
             hc.select_decode_sum_fold,
+            hc.select_decode_vec_pack,
         ):
             self.assertNotIn("is_current_stream_capturing", inspect.getsource(fn))
 
@@ -773,6 +795,7 @@ class TestColdMoeGroupedPaths(CustomTestCase):
         cold = self.cold
         w13_f, w2_f = cold.reference_weights()
         self.lanes_seen = []  # the lanes cold_moe hands to the multi-route kernel (None = the op's own)
+        self.vec_outs = []  # whether each vector-kernel call came with the caller's own buffer
         walk_lanes = lanes  # the stand-ins' own lane count when cold_moe hands none
 
         def align(ids, block, num_experts):
@@ -975,11 +998,30 @@ class TestColdMoeGroupedPaths(CustomTestCase):
                 terms.float().masked_fill(~active.unsqueeze(-1), 0).sum(1).to(y.dtype)
             )
 
-        def vec(x, weight, ids, top_k, qtype, rows, tokens):
+        def vec(x, weight, ids, top_k, qtype, rows, tokens, out=None):
             calls.append(("vec", tokens, top_k, rows, hc._vec_rows_per_block()))
-            return hc._reference_project(
+            self.vec_outs.append(out is not None)
+            result = hc._reference_project(
                 x, w13_f if weight is cold.w13_qweight else w2_f, ids, top_k, rows
             )
+            if out is None:
+                return result
+            # the caller's buffer comes unfilled: the kernel writes every element of
+            # it (zero for a route that is not cold) and hands it back
+            assert tuple(out.shape) == (tokens * top_k, rows)
+            return out.copy_(result)
+
+        def vec_q8(a, quantized, weight, ids, qtype, rows, routes):
+            calls.append(("vec q8", routes, rows))
+            assert weight is cold.w2_qweight and quantized is not a
+            assert tuple(quantized.shape) == tuple(a.shape) == (routes, a.shape[1])
+            active = ids.reshape(-1) >= 0
+            assert not bool(quantized[active].isnan().any()), (
+                "the quantised row of a cold route was not written"
+            )
+            # the projection reads the quantised rows only, and only a cold route's:
+            # the rows of the other routes are NaN here and their output is zero
+            return hc._reference_project(quantized, w2_f, ids, 1, rows)
 
         def weight_and_sum(y, topk_weights, ids, tokens, top_k):
             valid = (ids >= 0).reshape(-1, 1)
@@ -1008,6 +1050,7 @@ class TestColdMoeGroupedPaths(CustomTestCase):
             patch.object(hc, "_swiglu_q8_serves", lambda dtype, dim: dim % 32 == 0),
             patch.object(hc, "_swiglu_q8", swiglu_q8),
             patch.object(hc, "_vecm_project_q8", vecm_q8),
+            patch.object(hc, "_vec_project_q8", vec_q8),
             patch.object(hc, "_dense_sum_fold", dense_sum_fold),
         ]
 
@@ -1067,15 +1110,121 @@ class TestColdMoeGroupedPaths(CustomTestCase):
         self.assertEqual(self._run(7, SGLANG_HOTCOLD_VECM_ROUTES=8)[0], ("align", 8, 4))
 
     def test_small_batches_and_the_switch_stay_on_the_vector_kernel(self):
-        self.assertEqual([c[0] for c in self._run(2)], ["vec", "vec"])
+        # the pack's shape on the vector kernel: w13, the SwiGLU with the Q8_1 rows of
+        # the cold routes, w2 from those rows
+        packed = ["vec", "swiglu q8", "vec q8"]
+        self.assertEqual([c[0] for c in self._run(2)], packed)
+        calls = self._run(7, SGLANG_HOTCOLD_VEC_MULTI=0)
+        self.assertEqual([c[0] for c in calls], packed)
+        self.assertEqual(calls[0], ("vec", 7, 3, 512, None))
+        self.assertEqual(calls[1][:2], ("swiglu q8", 21))
+        self.assertEqual(calls[2], ("vec q8", 21, 256))
+        # the earlier launches
+        self.assertEqual([c[0] for c in self._run(2, **PACK_OFF)], ["vec", "vec"])
         self.assertEqual(
-            self._run(7, SGLANG_HOTCOLD_VEC_MULTI=0),
+            self._run(7, SGLANG_HOTCOLD_VEC_MULTI=0, **PACK_OFF),
             [("vec", 7, 3, 512, None), ("vec", 21, 1, 256, None)],
         )
         self.assertEqual(
             self._run(7, SGLANG_HOTCOLD_COLD_KERNEL="legacy"),
             [("vec", 7, 3, 512, 1), ("vec", 21, 1, 256, 1)],
         )
+
+    def test_the_vector_kernel_takes_the_pack(self):
+        """A batch below the multi-route kernel's first size (one and two tokens),
+        folded into the hot output as the layer calls it: both projections write into
+        buffers the call did not fill, the SwiGLU's launch makes the Q8_1 rows of the
+        cold routes and the down projection reads them. Each switch at 0 gives the
+        launches before it."""
+        packed = ["vec", "swiglu q8", "vec q8", "sum fold"]
+        for tokens in (1, 2):
+            calls, count, _ = self._run_pack(tokens)
+            self.assertEqual([c[0] for c in calls], packed)
+            self.assertEqual(calls[0], ("vec", tokens, 6, 512, None))
+            self.assertEqual(calls[1], ("swiglu q8", tokens * 6, count))
+            self.assertEqual(calls[2], ("vec q8", tokens * 6, 256))
+            self.assertEqual(calls[3], ("sum fold", tokens * 6, count))
+            self.assertEqual(self.vec_outs, [True])  # gate/up into an unfilled buffer
+            # the switch at 0: the two projections fill their own outputs, the
+            # SwiGLU walks every row and the down projection quantises its input
+            calls, _, _ = self._run_pack(tokens, SGLANG_HOTCOLD_DECODE_VEC_PACK=0)
+            self.assertEqual([c[0] for c in calls], ["vec", "vec", "sum fold"])
+            self.assertEqual(self.vec_outs, [False, False])
+            # without the SwiGLU's launch the buffers stay unfilled all the same
+            calls, _, _ = self._run_pack(tokens, SGLANG_HOTCOLD_DECODE_SWIGLU_Q8=0)
+            self.assertEqual([c[0] for c in calls], ["vec", "vec", "sum fold"])
+            self.assertEqual(self.vec_outs, [True, True])
+            calls, _, _ = self._run_pack(tokens, SGLANG_HOTCOLD_DECODE_SUM_FOLD=0)
+            self.assertEqual([c[0] for c in calls], packed[:3])
+            calls, _, _ = self._run_pack(tokens, SGLANG_HOTCOLD_COLD_KERNEL="legacy")
+            self.assertEqual([c[0] for c in calls], ["vec", "vec"])
+            self.assertEqual(self.vec_outs, [False, False])
+        # no branch on the routes: the same launches whatever is cold
+        every = torch.randint(0, 4, (2, 6), generator=self.gen, dtype=torch.int32)
+        one = torch.full((2, 6), -1, dtype=torch.int32)
+        one[1, 3] = 2
+        for ids in (every, one, torch.full((2, 6), -1, dtype=torch.int32)):
+            calls, count, _ = self._run_pack(2, cold_ids=ids)
+            self.assertEqual([c[0] for c in calls], packed)
+            self.assertEqual(calls[1], ("swiglu q8", 12, count))
+        # a batch the multi-route kernel takes is not concerned
+        calls, _, _ = self._run_pack(3)
+        self.assertEqual(calls[0], ("align", 4, 4))
+        self.assertEqual(self.vec_outs, [])
+
+    def test_the_packed_vector_call_keeps_the_collector_and_a_layer_without_a_limit(
+        self,
+    ):
+        """The imatrix collector reads the activations of every route's row, and a
+        layer without a SwiGLU limit has no SwiGLU with Q8_1: both keep the two
+        launches, into buffers the call does not fill."""
+        tokens, top_k = 2, 6
+        x = torch.randn(tokens, 256, generator=self.gen)
+        cold_ids = torch.randint(
+            0, 4, (tokens, top_k), generator=self.gen, dtype=torch.int32
+        )
+        cold_ids[0, :3] = -1
+        w = torch.rand(tokens, top_k, generator=self.gen) + 0.1
+
+        class Collector:
+            seen = []
+
+            def accumulate(self, layer_id, x, a, ids):
+                assert not bool(a.isnan().any())
+                self.seen.append((tuple(x.shape), tuple(a.shape), tuple(ids.shape)))
+
+        for limit, collector in ((None, None), (LIMIT, Collector())):
+            args = (
+                x,
+                self.cold.w13_qweight,
+                self.cold.w2_qweight,
+                w,
+                cold_ids,
+                22,
+                22,
+                limit,
+            )
+            expect = hc.cold_moe(
+                *args,
+                reference_weights=self.cold.reference_weights(),
+                use_kernels=False,
+            )
+            calls = []
+            with _env():
+                ctx = self._seams(calls)
+                for c in ctx:
+                    c.start()
+                try:
+                    got = hc.cold_moe(*args, use_kernels=True, collector=collector)
+                finally:
+                    for c in ctx:
+                        c.stop()
+            torch.testing.assert_close(
+                got, expect, rtol=0, atol=1e-5 * max(expect.abs().max().item(), 1e-6)
+            )
+            self.assertEqual([c[0] for c in calls], ["vec", "vec"])
+            self.assertEqual(self.vec_outs, [True, True])
+        self.assertEqual(Collector.seen, [((2, 256), (12, 256), (2, 6))])
 
     def test_the_dequantise_path_takes_both_projections(self):
         """kernel "dequant": dequantise-and-multiply for each type the dequantise
@@ -1520,7 +1669,9 @@ class TestColdMoeGroupedPaths(CustomTestCase):
         self.assertEqual([c[0] for c in calls], rest)
         # a batch the multi-route kernel does not serve never reads it
         calls, _, _ = self._run_pack(2, aligned_block=4)
-        self.assertEqual([c[0] for c in calls], ["vec", "vec", "sum fold"])
+        self.assertEqual(
+            [c[0] for c in calls], ["vec", "swiglu q8", "vec q8", "sum fold"]
+        )
         calls, _, _ = self._run_pack(70, aligned_block=4)
         self.assertEqual(calls[0], ("align", 64, 4))
         none = torch.full((6, 6), -1, dtype=torch.int32)
@@ -1555,9 +1706,11 @@ class TestColdMoeGroupedPaths(CustomTestCase):
         calls, _, _ = self._run_pack(
             2
         )  # below the multi-route kernel's first batch size
-        self.assertEqual([c[0] for c in calls], ["vec", "vec", "sum fold"])
+        self.assertEqual(
+            [c[0] for c in calls], ["vec", "swiglu q8", "vec q8", "sum fold"]
+        )
         calls, _, _ = self._run_pack(2, SGLANG_HOTCOLD_DECODE_SUM_FOLD=0)
-        self.assertEqual([c[0] for c in calls], ["vec", "vec"])
+        self.assertEqual([c[0] for c in calls], ["vec", "swiglu q8", "vec q8"])
         calls, count, _ = self._run_pack(
             70
         )  # a prefill: its own compact sum, then add_
