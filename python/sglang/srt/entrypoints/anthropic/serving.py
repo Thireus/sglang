@@ -12,7 +12,7 @@ import binascii
 import json
 import logging
 import uuid
-from typing import Any, AsyncGenerator, Optional, Union
+from typing import Any, AsyncGenerator, Callable, Optional, Union
 
 import msgspec
 from fastapi import HTTPException, Request
@@ -86,6 +86,7 @@ from sglang.srt.entrypoints.search.web_tools import (
 )
 from sglang.srt.glp_alpha import GLP_ALPHA_PARAM
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.parser import prompt_piece_cache
 
 logger = logging.getLogger(__name__)
 
@@ -779,6 +780,15 @@ class AnthropicServing:
         self.openai_serving_chat = openai_serving_chat
         self._merge_inline_system = not openai_serving_chat.supports_inline_system
 
+    @staticmethod
+    async def _converted(convert: Callable[..., Any], *args: Any) -> Any:
+        """`convert(*args)`: off the event loop while the prompt piece cache is on,
+        so that a long prompt seen for the first time holds up no other stream, as
+        `OpenAIServingBase.handle_request` does; else in place."""
+        if prompt_piece_cache.active():
+            return await asyncio.to_thread(convert, *args)
+        return convert(*args)
+
     async def handle_messages(
         self,
         request: AnthropicMessagesRequest,
@@ -786,7 +796,9 @@ class AnthropicServing:
     ) -> Union[JSONResponse, StreamingResponse]:
         """Main entry point for /v1/messages endpoint."""
         try:
-            chat_request = self._convert_to_chat_completion_request(request)
+            chat_request = await self._converted(
+                self._convert_to_chat_completion_request, request
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1630,10 +1642,10 @@ class AnthropicServing:
 
         try:
             # Convert to internal request
-            adapted_request, processed_request = (
-                self.openai_serving_chat._convert_to_internal_request(
-                    chat_request, raw_request
-                )
+            adapted_request, processed_request = await self._converted(
+                self.openai_serving_chat._convert_to_internal_request,
+                chat_request,
+                raw_request,
             )
             adapted_request.received_time = received_time
 
@@ -1898,10 +1910,10 @@ class AnthropicServing:
             )
 
         try:
-            adapted_request, processed_request = (
-                self.openai_serving_chat._convert_to_internal_request(
-                    chat_request, raw_request
-                )
+            adapted_request, processed_request = await self._converted(
+                self.openai_serving_chat._convert_to_internal_request,
+                chat_request,
+                raw_request,
             )
             adapted_request.received_time = received_time
         except asyncio.CancelledError:
@@ -2510,7 +2522,9 @@ class AnthropicServing:
                 tool_choice=request.tool_choice,
                 output_config=request.output_config,
             )
-            chat_request = self._convert_to_chat_completion_request(messages_request)
+            chat_request = await self._converted(
+                self._convert_to_chat_completion_request, messages_request
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -2525,8 +2539,8 @@ class AnthropicServing:
             is_multimodal = (
                 self.openai_serving_chat.tokenizer_manager.model_config.is_multimodal
             )
-            processed = self.openai_serving_chat._process_messages(
-                chat_request, is_multimodal
+            processed = await self._converted(
+                self.openai_serving_chat._process_messages, chat_request, is_multimodal
             )
 
             if isinstance(processed.prompt_ids, list):

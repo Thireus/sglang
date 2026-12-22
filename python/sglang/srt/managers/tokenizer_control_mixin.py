@@ -103,6 +103,7 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.parser import prompt_piece_cache
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1100,6 +1101,10 @@ class TokenizerControlMixin:
     async def set_internal_state(
         self: TokenizerManager, obj: SetInternalStateReq
     ) -> List[bool]:
+        if prompt_piece_cache.CONTROL_KEYS & obj.server_args.keys():
+            # This process holds the cache; other tokenizer workers would not see it.
+            alone = get_serving().tokenizer_worker_num == 1
+            return [alone and prompt_piece_cache.update(obj.server_args)]
         self.auto_create_handle_loop()
         responses: List[
             SetInternalStateReqOutput
