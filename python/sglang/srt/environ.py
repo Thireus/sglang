@@ -2117,6 +2117,13 @@ class Envs:
     SGLANG_PP_ROUND_TRACE = EnvStr(None)
     # A stage stops writing its file at this size.
     SGLANG_PP_ROUND_TRACE_MAX_MB = EnvInt(512)
+    # Measurement only: a folder of known texts. For the requests that name one the
+    # last stage says the text's next tokens in place of its own and writes the
+    # log-probabilities of every row that predicted them, so that a KLD or a PPL
+    # judges the verify rounds (speculative/dspark_components/dspark_pp_forced.py).
+    # Refused on a launch that steers or that listens beyond this host. Unset:
+    # nothing is read.
+    SGLANG_PP_DSPARK_FORCED_TEXT = EnvStr(None)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.

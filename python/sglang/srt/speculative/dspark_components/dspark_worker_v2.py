@@ -997,6 +997,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         logits_output = batch_output.logits_output
         next_token_ids = batch_output.next_token_ids
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_TARGET, next_token_ids)
+        if self.pp_last_stage is not None and self.pp_last_stage.forced is not None:
+            # SGLANG_PP_DSPARK_FORCED_TEXT: a known text goes on from its prompt.
+            self.pp_last_stage.forced.first_tokens(batch, next_token_ids)
         new_seq_lens = batch.seq_lens
         batch_output.new_seq_lens = new_seq_lens
         if on_publish is not None:
