@@ -38,8 +38,10 @@ if TYPE_CHECKING:
 
 GGUF_MOE_VEC_DOWN_SUM_TYPES = frozenset({*GGUF_VEC_GGML_TYPES, *GGUF_MOE_VEC_IK_TYPES})
 GGUF_MOE_VEC_DOWN_SUM_ROWS = (1, 2, 4, 8)
-# rows of an expert a warp takes
+# Rows of an expert a warp takes: more for the IQ1 types, which are bound by their
+# unpacking and read the activations of a block once for the rows (moe_vec_iq1.cuh).
 GGUF_MOE_VEC_DOWN_SUM_DEFAULT_ROWS = 2
+_DOWN_SUM_ROWS_BY_TYPE = {19: 4, 29: 4, 219: 4, 229: 8}
 
 
 def _vector_flags() -> list:
@@ -89,15 +91,20 @@ def _load_gguf_moe_vec_down_sum_module(
     )
 
 
+def _down_sum_rows(quant_type: int) -> int:
+    return _DOWN_SUM_ROWS_BY_TYPE.get(
+        int(quant_type), GGUF_MOE_VEC_DOWN_SUM_DEFAULT_ROWS
+    )
+
+
 def _jit_gguf_moe_vec_down_sum_module(
     dtype: torch.dtype, quant_type: int, top_k: int, rows: int | None = None
 ) -> Module:
+    if rows is None:
+        rows = _down_sum_rows(quant_type)
     # one cached module whatever the spelling of the default
     return _load_gguf_moe_vec_down_sum_module(
-        dtype,
-        int(quant_type),
-        int(GGUF_MOE_VEC_DOWN_SUM_DEFAULT_ROWS if rows is None else rows),
-        int(top_k),
+        dtype, int(quant_type), int(rows), int(top_k)
     )
 
 
@@ -111,7 +118,7 @@ def gguf_moe_decode_serves(
         gguf_moe_cold_sum_serves(dtype, top_k)
         and int(w2_type) in GGUF_MOE_VEC_DOWN_SUM_TYPES
         and gate_up % 64 == 0
-        and hidden % GGUF_MOE_VEC_DOWN_SUM_DEFAULT_ROWS == 0
+        and hidden % _down_sum_rows(w2_type) == 0
     )
 
 
@@ -158,7 +165,7 @@ def gguf_moe_vec_down_sum(
     packed rows of ``type`` as ``gguf_moe_a8_vec`` takes them. ``topk_ids`` int32
     [tokens, top_k], contiguous, negative = inactive; ``topk_weights`` [tokens, top_k]
     (taken as fp32). ``rows`` rows of an expert a warp (``hidden`` is a multiple of it;
-    None: the default) and ``ctas``, a bound of the grid (0: by the GPU,
+    None: the type's) and ``ctas``, a bound of the grid (0: by the GPU,
     moe_vec_grid.cuh), shape the launch; the output does not depend on them."""
     if topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
         topk_weights = topk_weights.float().contiguous()

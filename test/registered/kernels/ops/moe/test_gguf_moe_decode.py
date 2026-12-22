@@ -41,7 +41,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=180, stage="nightly", runner_config="1-gpu-large")
 
 SMALL = (1024, 512, 128)  # hidden, rows of gate, experts
-IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4 = 144, 138, 153, 229
+IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, IQ1_S = 144, 138, 153, 229, 19
 Q8_0, Q4_K, IQ4_XS, IQ3_KS = 8, 12, 23, 156
 POISON = 0x5A5A5A5A
 
@@ -118,7 +118,7 @@ class TestGgufMoeDecode(CustomTestCase):
     @torch.inference_mode()
     def test_down_with_the_sum_in_every_launch_shape(self):
         hidden, inter, experts = SMALL
-        for qtype in (IQ4_KS, Q8_0):
+        for qtype in (IQ4_KS, Q8_0, IQ1_M_R4, IQ1_S):
             gen = torch.Generator(device="cuda").manual_seed(8200 + qtype)
             w2 = kernel_rows(qtype, (experts, hidden), inter, gen)
             for tokens, inactive in ((1, 0.0), (3, 0.3), (20, 0.1), (2, 1.0)):

@@ -14,16 +14,32 @@
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include "moe_vec_iq1.cuh"
 #include "moe_vec_types.cuh"
 #include <cstdint>
 
 namespace sglang {
 namespace gguf {
 
-// kN rows of weights with one row of activations, by the threads of one warp.
+// The types of moe_vec_iq1.cuh.
+constexpr bool is_iq1_vector_type(const int type) {
+  return type == 19 || type == 29 || type == 219 || type == 229;
+}
+
+// kN rows of weights with one row of activations, by the threads of one warp. An IQ1 type looks its
+// codebook up in the shared memory of the CTA, `table` (moe_vec_iq1.cuh); the others have none.
 template <int kQuantType>
 struct MoeVecRows {
   using Format = MoeVecFormat<kQuantType>;
+  static constexpr bool kIq1 = is_iq1_vector_type(kQuantType);
+  static constexpr int kTableWords = kIq1 ? kIq1GridEntries : 1;
+
+  static __device__ __forceinline__ void prepare(uint32_t* table) {
+    if constexpr (kIq1) {
+      iq1_copy_grid(table);
+      __syncthreads();
+    }
+  }
 
   // Bytes of a packed row of k values.
   static __device__ __forceinline__ int64_t row_bytes(const int k) {
@@ -34,7 +50,15 @@ struct MoeVecRows {
   // rounding to the output dtype; y: the Q8_1 row. Every thread of the warp has the sums.
   template <int kN>
   static __device__ __forceinline__ void
-  dot(const char* const (&rows)[kN], const block_q8_1* __restrict__ y, const int k, float (&sums)[kN]) {
+  dot(const char* const (&rows)[kN],
+      const block_q8_1* __restrict__ y,
+      const int k,
+      const uint32_t* __restrict__ table,
+      float (&sums)[kN]) {
+    if constexpr (kIq1) {
+      iq1_rows_dot<kQuantType>(rows, y, k, table, sums);
+      return;  // the rest is the other types'
+    }
     constexpr int kThreadsPerBlock = Format::kWords / Format::kVdr;
     constexpr int kBlocksPerWarp = Format::kVdr * WARP_SIZE / Format::kWords;
     const int blocks = k / Format::kBlockSize;
@@ -79,6 +103,8 @@ static __global__ void moe_vec_down_sum(
   using Rows = MoeVecRows<kQuantType>;
   using device::cast;
   __shared__ float s_term[kTopK][kRows];
+  __shared__ uint32_t s_table[Rows::kTableWords];
+  Rows::prepare(s_table);
   const int groups = k / kRows;
   const int64_t row_bytes = Rows::row_bytes(m);
   const int slot = threadIdx.y;
@@ -95,7 +121,7 @@ static __global__ void moe_vec_down_sum(
       for (int r = 0; r < kRows; ++r) {
         rows[r] = w + ((int64_t)expert * k + row + r) * row_bytes;
       }
-      Rows::template dot<kRows>(rows, q + (int64_t)route * q_blocks, m, sums);
+      Rows::template dot<kRows>(rows, q + (int64_t)route * q_blocks, m, s_table, sums);
     }
     if (threadIdx.x == 0) {
       const float weight = expert >= 0 ? weights[route] : 0.0f;
