@@ -44,7 +44,8 @@ static __device__ __forceinline__ void load_tiles_q8_k_r16(
   }
 }
 
-// IQ3_KS_R16: load_tiles_iq3_ks with the float row scale.
+// IQ3_KS_R16: load_tiles_iq3_ks with the float row scale and the codebook as immediates (the same
+// values and scales).
 template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq3_ks_r16(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -66,27 +67,24 @@ static __device__ __forceinline__ void load_tiles_iq3_ks_r16(
     const float d = gguf::iq3_ks_r16_row_scale(row);
     const block_iq3_ks* bxi = (const block_iq3_ks*)(row + IQ3_KS_R16_ROW_META) + kbx0;
 
-    int qh = mmq_get_int_b2(bxi->qh, kqsx);
+    uint32_t qh = mmq_get_int_b2(bxi->qh, kqsx);
 
-    uint32_t extra32 = uint32_t(bxi->extra >> 8) * 0x01010101;
+    const uint32_t pages = bxi->extra >> 8;
 
 #pragma unroll
     for (int l = 0; l < qstep / 4; ++l) {
-      const int ql = mmq_get_int_b2(bxi->qs, kqsx + qstep * l);
-      const uint32_t val1 = ((ql >> 0) & 0x33333333) | ((qh << 2) & 0x04040404) | ((extra32 << 3) & 0x08080808) |
-                            ((qh << 4) & 0x40404040) | ((extra32 << 5) & 0x80808080);
-      const uint32_t val2 = ((ql >> 2) & 0x33333333) | ((qh << 1) & 0x04040404) | ((extra32 << 2) & 0x08080808) |
-                            ((qh << 3) & 0x40404040) | ((extra32 << 4) & 0x80808080);
-      const int2 v1 = iqk_get_int_from_table_16(val1, iqk_iq3nl_values);
-      const int2 v2 = iqk_get_int_from_table_16(val2, iqk_iq3nl_values);
+      const uint32_t ql = mmq_get_int_b2(bxi->qs, kqsx + qstep * l);
+      const uint2 v1 =
+          gguf::iq3_ks_r16_first_page(((ql >> 0) & 0x33333333) | ((qh << 2) & 0x04040404) | ((qh << 4) & 0x40404040));
+      const uint2 v2 =
+          gguf::iq3_ks_r16_first_page(((ql >> 2) & 0x33333333) | ((qh << 1) & 0x04040404) | ((qh << 3) & 0x40404040));
 
-      extra32 >>= 4;
       qh >>= 4;
 
-      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 0] = v1.x;
-      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 8] = v2.x;
-      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 16] = v1.y;
-      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 24] = v2.y;
+      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 0] = v1.x + gguf::iq3_ks_r16_page(pages, 4 * l + 0);
+      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 8] = v2.x + gguf::iq3_ks_r16_page(pages, 4 * l + 1);
+      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 16] = v1.y + gguf::iq3_ks_r16_page(pages, 4 * l + 2);
+      x_qs[i * kTileXK_Q8_0 + kqsx + 32 * l + 24] = v2.y + gguf::iq3_ks_r16_page(pages, 4 * l + 3);
     }
 
     x_df[i * kTileXK_Q8_0 + kqsx] =

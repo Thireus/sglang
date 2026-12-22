@@ -30,8 +30,9 @@ static __device__ __forceinline__ void vec_dot_q8_k_r16_q8_1(
   *result += bq8->d * __low2float(bq8_1[ib32].ds) * sumi;
 }
 
-// IQ3_KS_R16: vec_dot_iq3_ks_q8_1 with the float row scale (the same integer sums, the same
-// float expression): a thread takes 8 values of each of four 32-value sub-blocks.
+// IQ3_KS_R16: vec_dot_iq3_ks_q8_1 with the float row scale and the codebook as immediates (the same
+// integer sums, the same float expression): a thread takes 8 values of each of four 32-value
+// sub-blocks.
 static __device__ __forceinline__ void vec_dot_iq3_ks_r16_q8_1(
     const void* __restrict__ vbq,
     const block_q8_1* __restrict__ bq8_1,
@@ -48,11 +49,10 @@ static __device__ __forceinline__ void vec_dot_iq3_ks_r16_q8_1(
   const uint16_t* ql = (const uint16_t*)bq3->qs + 16 * ib128 + 4 * il8;
   const uint16_t* qh = (const uint16_t*)bq3->qh + 4 * il8;
 
-  // the codebook pages of the four sub-blocks at bits 3 and 7 of the codes' bytes
+  // bits 0...3: the top scale bits of the four sub-blocks, bits 8...11: their codebook pages
   const uint16_t extra = bq3->extra >> 4 * ib128;
-  const uint32_t extra_v = uint32_t(extra >> 8) * 0x01010101;
-  const uint32_t extra32_1 = ((extra_v << 3) & 0x08080808) | ((extra_v << 5) & 0x80808080);
-  const uint32_t extra32_2 = ((extra_v << 2) & 0x08080808) | ((extra_v << 4) & 0x80808080);
+  const uint32_t page[4] = {
+      iq3_ks_r16_page(extra, 8), iq3_ks_r16_page(extra, 9), iq3_ks_r16_page(extra, 10), iq3_ks_r16_page(extra, 11)};
 
   int sumi[4] = {0, 0, 0, 0};
 #pragma unroll
@@ -60,17 +60,17 @@ static __device__ __forceinline__ void vec_dot_iq3_ks_r16_q8_1(
     const uint32_t vl = ql[2 * i + 0] | (uint32_t(ql[2 * i + 1]) << 16);
     const uint32_t vh = (qh[2 * i + 0] | (uint32_t(qh[2 * i + 1]) << 16)) >> 4 * ib128;
 
-    const uint32_t val1 = ((vl >> 0) & 0x33333333) | extra32_1 | ((vh << 2) & 0x04040404) | ((vh << 4) & 0x40404040);
-    const uint32_t val2 = ((vl >> 2) & 0x33333333) | extra32_2 | ((vh << 1) & 0x04040404) | ((vh << 3) & 0x40404040);
-    const int2 v1 = iqk_get_int_from_table_16(val1, iqk_iq3nl_values);
-    const int2 v2 = iqk_get_int_from_table_16(val2, iqk_iq3nl_values);
+    const uint2 v1 =
+        iq3_ks_r16_first_page(((vl >> 0) & 0x33333333) | ((vh << 2) & 0x04040404) | ((vh << 4) & 0x40404040));
+    const uint2 v2 =
+        iq3_ks_r16_first_page(((vl >> 2) & 0x33333333) | ((vh << 1) & 0x04040404) | ((vh << 3) & 0x40404040));
 
     const int* q8 = (const int*)bq8_1[4 * ib128 + 0].qs + 2 * il8 + i;
     constexpr int kNext = sizeof(block_q8_1) / 4;
-    sumi[0] = __dp4a(v1.x, q8[0 * kNext], sumi[0]);
-    sumi[1] = __dp4a(v2.x, q8[1 * kNext], sumi[1]);
-    sumi[2] = __dp4a(v1.y, q8[2 * kNext], sumi[2]);
-    sumi[3] = __dp4a(v2.y, q8[3 * kNext], sumi[3]);
+    sumi[0] = __dp4a(static_cast<int>(v1.x + page[0]), q8[0 * kNext], sumi[0]);
+    sumi[1] = __dp4a(static_cast<int>(v2.x + page[1]), q8[1 * kNext], sumi[1]);
+    sumi[2] = __dp4a(static_cast<int>(v1.y + page[2]), q8[2 * kNext], sumi[2]);
+    sumi[3] = __dp4a(static_cast<int>(v2.y + page[3]), q8[3 * kNext], sumi[3]);
   }
   const uint16_t* sl16 = (const uint16_t*)bq3->scales;
   const int32_t aux32 = __vsub4(((sl16[0] | (uint32_t(sl16[1]) << 16)) >> 4 * ib128) & 0x0f0f0f0f, 0x10101010);

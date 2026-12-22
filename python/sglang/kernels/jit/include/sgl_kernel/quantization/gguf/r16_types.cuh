@@ -47,5 +47,24 @@ static __device__ __forceinline__ float iq3_ks_r16_row_scale(const void* __restr
   return __uint_as_float(h[0] | (uint32_t(h[1]) << 16));
 }
 
+// The codebook of IQ3_KS's blocks (iqk_iq3nl_values) in two words: its second page is the first plus
+// 4, value by value, so eight codes take four byte permutes where a table of sixteen values takes
+// eight, and the page is added to the bytes (no byte carries: the values are -63 ... 51).
+constexpr uint32_t kIq3nlLow = 0xF6E9D8C1u;   // -63, -40, -23, -10
+constexpr uint32_t kIq3nlHigh = 0x2F1C0D01u;  // 1, 13, 28, 47
+
+// Eight 3-bit codes, one a nibble (its top bit clear) -> their values of the first page: the low
+// nibbles' in the first word, the high nibbles' in the second.
+static __device__ __forceinline__ uint2 iq3_ks_r16_first_page(const uint32_t codes) {
+  const uint32_t a = __byte_perm(kIq3nlLow, kIq3nlHigh, codes);
+  const uint32_t b = __byte_perm(kIq3nlLow, kIq3nlHigh, codes >> 16);
+  return make_uint2(__byte_perm(a, b, 0x6420), __byte_perm(a, b, 0x7531));
+}
+
+// What page bit `bit` of `pages` adds to four values.
+static __device__ __forceinline__ uint32_t iq3_ks_r16_page(const uint32_t pages, const int bit) {
+  return ((pages >> bit) & 1u) * 0x04040404u;
+}
+
 }  // namespace gguf
 }  // namespace sglang
