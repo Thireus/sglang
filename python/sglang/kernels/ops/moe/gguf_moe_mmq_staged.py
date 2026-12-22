@@ -18,11 +18,16 @@ grid table in shared memory). The other types of ``GGUF_MOE_MMQ_STAGED_TYPES`` r
 one template: the packed rows staged the same way, then the type's own tile loader
 of ``gguf_moe_mmq`` on the staged copy (its tables stay where they are) and the
 type's product; ``generic=True`` runs IQ2_S on that template too.
+
+``gguf_moe_mmq_staged_fused`` is the same projection for a layer whose experts sit in
+several packed tensors, each of a type of its own, in one launch instead of one per
+tensor: a CTA finds the tensor of its block of routes from the block's expert and
+runs that tensor's kernel (one module per list of types).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
 
@@ -223,3 +228,132 @@ def gguf_moe_mmq_staged(
         hi,
     )
     return output
+
+
+# The types a fused launch serves: IQ2_S and ik_llama.cpp's IQ2_KT (153), IQ3_KS (156)
+# and IQ1_KT (158), at the block sizes of GGUF_MOE_MMQ_STAGED_TYPES. A type joins once
+# its rows in a fused launch have been compared bit for bit with the one-tensor
+# launches' (test_dsv41_hotcold_cold_call_gpu.py).
+GGUF_MOE_MMQ_STAGED_FUSED_TYPES = frozenset({22, 153, 156, 158})
+GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS = 4
+
+
+def gguf_moe_mmq_staged_fused_serves(types: Sequence[int], wide: int) -> bool:
+    """Whether one staged launch serves weight tensors of ``types`` (one type a
+    tensor) at ``wide`` routes of one expert per CTA."""
+    return (
+        2 <= len(types) <= GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS
+        and set(types) <= GGUF_MOE_MMQ_STAGED_FUSED_TYPES
+        and all(wide in gguf_moe_mmq_staged_blocks(t) for t in types)
+    )
+
+
+@cache_once
+def _load_gguf_moe_mmq_staged_fused_module(
+    dtype: torch.dtype, types: Tuple[int, ...], wide: int
+) -> Module:
+    args = make_cpp_args(dtype, wide, *types)
+    cls = f"GgufMoeMmqStagedFused<{args}>"
+    return load_jit(
+        "gguf_moe_mmq_staged_fused",
+        *args,
+        cuda_files=["moe/gguf_moe_mmq_staged_fused.cuh"],
+        cuda_wrappers=[
+            ("project", f"{cls}::run"),
+            ("project_rows", f"{cls}::run_rows"),
+            ("project_counted", f"{cls}::run_counted"),
+        ],
+    )
+
+
+def _jit_gguf_moe_mmq_staged_fused_module(
+    dtype: torch.dtype, types: Sequence[int], wide: int
+) -> Module:
+    """The fused staged module for weight tensors of ``types``, in the tensors'
+    order, at ``wide`` routes of one expert per CTA."""
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
+    key = tuple(int(t) for t in types)
+    if not gguf_moe_mmq_staged_fused_serves(key, int(wide)):
+        raise ValueError(
+            f"a fused GGUF staged MMQ launch takes 2 to "
+            f"{GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS} weight tensors of the types "
+            f"{sorted(GGUF_MOE_MMQ_STAGED_FUSED_TYPES)} at a block size each is built "
+            f"for; got {key} at {wide}"
+        )
+    return _load_gguf_moe_mmq_staged_fused_module(dtype, key, int(wide))
+
+
+@debug_kernel_api
+def gguf_moe_mmq_staged_fused(
+    input: torch.Tensor,
+    weights: Sequence[torch.Tensor],
+    types: Sequence[int],
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    row: int,
+    top_k: int,
+    tokens: int,
+    wide: int = GGUF_MOE_MMQ_STAGED_DEFAULT_BLOCK,
+    zero_init: bool = True,
+    sorted_rows: Optional[torch.Tensor] = None,
+    out_rows: Optional[int] = None,
+    row_count: Optional[torch.Tensor] = None,
+    *,
+    first_expert: int = 0,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``gguf_moe_mmq_staged`` for several weight tensors in one launch.
+
+    ``weights[g]`` uint8 [E_g, row, row_bytes of ``types[g]``] (each as
+    ``gguf_moe_mmq_staged`` takes its weight); the tensors hold consecutive ranges of
+    the routing's experts: the first the experts ``first_expert`` to
+    ``first_expert + E_0 - 1``, each next one the E_g that follow. The other
+    arguments are ``gguf_moe_mmq_staged``'s (the routing over all experts,
+    ``sorted_rows`` with ``out_rows``, ``row_count``, ``zero_init``, ``out``). The
+    activations are quantised once. The row of a route is the one
+    ``gguf_moe_mmq_staged`` writes for its tensor alone; the rows of the routes of an
+    expert in no tensor are not written.
+    """
+    if len(types) != len(weights):
+        raise ValueError(f"{len(weights)} weight tensors for {len(types)} types")
+    k = input.shape[1]
+    module = _jit_gguf_moe_mmq_staged_fused_module(input.dtype, types, int(wide))
+    if sorted_rows is not None:
+        if row_count is not None:
+            raise ValueError(
+                "row_count is for a compact input: its sorted ids are the rows already"
+            )
+        if out_rows is None:
+            raise ValueError("sorted_rows needs out_rows")
+        shape = (int(out_rows), row)
+    else:
+        shape = (tokens * top_k, row)
+    if out is None:
+        alloc = torch.zeros if zero_init else torch.empty
+        out = alloc(shape, dtype=input.dtype, device=input.device)
+    quantized_input = torch.empty(
+        (k // 128, tokens, 36), dtype=torch.int32, device=input.device
+    )
+    routing = (sorted_token_ids, expert_ids, num_tokens_post_padded)
+    tail = (top_k, row, tokens, int(first_expert))
+    if row_count is not None:
+        module.project_counted(
+            input, *weights, *routing, out, quantized_input, row_count, *tail
+        )
+    elif sorted_rows is not None:
+        module.project_rows(
+            input,
+            *weights,
+            sorted_token_ids,
+            sorted_rows,
+            expert_ids,
+            num_tokens_post_padded,
+            out,
+            quantized_input,
+            *tail,
+        )
+    else:
+        module.project(input, *weights, *routing, out, quantized_input, *tail)
+    return out
