@@ -100,6 +100,17 @@ def declares_prism_hadamard(fields) -> bool:
     return fields.get(KEY + "version") is not None
 
 
+def rotated_tensors(fields) -> set:
+    """The tensors a file says are stored rotated (none if it declares nothing)."""
+    if not declares_prism_hadamard(fields):
+        return set()
+    return {
+        str(name)
+        for key in ("weight_names", "inverse_weight_names")
+        for name in _field(fields, KEY + key, []) or []
+    }
+
+
 def read_prism_hadamard(
     fields,
     tensor_ne0: Dict[str, int],

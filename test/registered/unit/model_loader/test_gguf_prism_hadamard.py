@@ -8,7 +8,9 @@
   orders) give the unrotated model's products through GGUFLinearMethod;
 - the plan finds the fused module of every listed tensor, refuses a fused
   module rotated in part, gives a tied output head the rotation, and slices the
-  signs of a tensor-parallel shard.
+  signs of a tensor-parallel shard;
+- a rotated matrix the file stores unquantised is never built as a dense layer
+  that would not rotate its input.
 """
 
 import unittest
@@ -25,7 +27,10 @@ from sglang.srt.layers.quantization.gguf import (
     GGUFEmbeddingMethod,
     GGUFLinearMethod,
 )
+from sglang.srt.layers.quantization.gguf_dense import GGUFFileMatrices
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_loader import gguf_hadamard as P
+from sglang.srt.model_loader.gguf_ik import TensorInfo, open_gguf
 from sglang.srt.model_loader.gguf_name_maps import Qwen3_5GGUFWeightTransform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -512,6 +517,55 @@ class TestDraftHandOver(CustomTestCase):
             self.assertEqual(attach.call_count, 2)  # the table and the tied head
 
 
+class TestUnquantisedMatrices(CustomTestCase):
+    """The packed method rotates its input, a dense layer does not: a rotated F16
+    or BF16 matrix keeps the packed method, everything else unquantised goes dense."""
+
+    def test_rotated_matrices_are_not_built_dense(self):
+        import gguf
+
+        T = gguf.GGMLQuantizationType
+        names = {
+            f"blk.0.{g}.weight": f"model.layers.0.{h}.weight"
+            for g, h in (
+                ("ffn_down", "mlp.down_proj"),
+                ("ssm_out", "linear_attn.out_proj"),
+                ("attn_output", "self_attn.o_proj"),
+                ("ssm_beta", "linear_attn.in_proj_b"),
+                ("ssm_alpha", "linear_attn.in_proj_a"),
+            )
+        }
+        kinds = dict.fromkeys(names, T.F32)
+        kinds["blk.0.ffn_down.weight"] = T.BF16
+        kinds["blk.0.ssm_out.weight"] = T.F16
+        infos = [TensorInfo(n, t, (64, 64), 0) for n, t in kinds.items()]
+        m = GGUFFileMatrices(infos, names)
+        m.keep_packed(
+            [
+                "blk.0.ffn_down.weight",
+                "blk.0.ssm_out.weight",
+                "blk.0.attn_output.weight",
+            ]
+        )
+        self.assertFalse(m.build_dense("model.layers.0.mlp.down_proj"))
+        self.assertFalse(m.build_dense("model.layers.0.linear_attn.out_proj"))
+        self.assertTrue(m.build_dense("model.layers.0.linear_attn.in_proj_ba"))
+        # a rotated F32 matrix: its layer is dense, and refused by name
+        self.assertTrue(m.build_dense("model.layers.0.self_attn.o_proj"))
+        dense = FakeLinear(np.zeros((8, 64), np.float32))
+        dense.quant_method = UnquantizedLinearMethod()
+        p = prism_of(["blk.0.attn_output.weight"], 64, 64)
+        with self.assertRaisesRegex(P.PrismHadamardError, "UnquantizedLinearMethod"):
+            P.attach_rotation(
+                dense,
+                "model.layers.0.self_attn.o_proj",
+                p,
+                p.tensors["blk.0.attn_output.weight"],
+                None,
+                "cpu",
+            )
+
+
 class TestPrepareReadsAFile(CustomTestCase):
     """The loader's first hook on a real GGUF file (gguf-py writes it)."""
 
@@ -554,12 +608,14 @@ class TestPrepareReadsAFile(CustomTestCase):
             self.assertEqual(p.tensors["blk.0.attn_q.weight"].width, HIDDEN)
             self.assertEqual(float(p.signs[HIDDEN][0]), -1.0)
             self.assertEqual(tr.prism_out_proj, {"model.layers.1.linear_attn.out_proj"})
+            self.assertEqual(P.rotated_tensors(open_gguf(path).fields), set(p.tensors))
             other = os.path.join(d, "o.gguf")
             self.write(other, arch="qwen35moe")
             with self.assertRaises(P.PrismHadamardError):
                 P.prepare(other, cfg, GGUF_TO_HF, tr)
             plain = os.path.join(d, "p.gguf")
             self.write(plain, keys=False)
+            self.assertEqual(P.rotated_tensors(open_gguf(plain).fields), set())
             self.assertIsNone(
                 P.prepare(
                     plain, cfg, GGUF_TO_HF, Qwen3_5GGUFWeightTransform(make_config())

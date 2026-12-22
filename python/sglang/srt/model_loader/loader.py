@@ -3473,7 +3473,8 @@ class GGUFModelLoader(BaseModelLoader):
         ] and is_plain_dflash_gguf(local_model_path)
         if not plain_dflash:
             gguf_weights_map = self._get_gguf_weights_map(model_config)
-            tensor_infos = open_gguf(local_model_path).tensor_infos()
+            gguf_file = open_gguf(local_model_path)
+            tensor_infos = gguf_file.tensor_infos()
             # we can only know if tie word embeddings after mapping weights
             if "lm_head.weight" in get_gguf_extra_tensor_names(
                 local_model_path, gguf_weights_map, tensor_infos
@@ -3489,6 +3490,10 @@ class GGUFModelLoader(BaseModelLoader):
                     gguf_weights_map,
                     getattr(model_class, "packed_modules_mapping", None),
                 )
+                # the packed method is the one that rotates its input
+                from sglang.srt.model_loader.gguf_hadamard import rotated_tensors
+
+                matrices.keep_packed(rotated_tensors(gguf_file.fields))
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
