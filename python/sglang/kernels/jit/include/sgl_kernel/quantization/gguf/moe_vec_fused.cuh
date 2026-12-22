@@ -56,7 +56,7 @@ static __device__ __forceinline__ const void* moe_vec_fused_row(
 // unpacked once for the routes) in place of the template's, and for a trellis type the body of
 // its kernel (moe_vec_multi_kt_routes) in a launch built for the blocks of kBlock routes that
 // kernel is taken for.
-template <typename scalar_t, int kQuantType, int kN, bool kOwnBody, int kBlock = 4>
+template <typename scalar_t, int kQuantType, int kN, bool kOwnBody, int kBlock>
 static __device__ __forceinline__ void moe_vec_fused_type_routes(
     const void* __restrict__ x,
     const void* __restrict__ vy,
@@ -143,7 +143,7 @@ static __device__ __forceinline__ void moe_vec_multi_fused_block(
 #pragma unroll 1
   for (int r = 0; r < kRoutes; ++r) {
     if (sids[r] >= 0 && sids[r] < numel) {
-      moe_vec_fused_type_routes<scalar_t, kType, 1, true>(
+      moe_vec_fused_type_routes<scalar_t, kType, 1, true, kRoutes>(
           x, vy, dst, sids + r, blocks_per_row, nrows, token_stride, top_k, row);
     }
   }
@@ -208,7 +208,7 @@ static __device__ __forceinline__ void moe_vec_fused_route(
   int blocks_per_row;
   const void* x = moe_vec_fused_row<kType, false>(
       tensors.weight[kIndex], expert - tensors.lo[kIndex], ncols, nrows, row, &blocks_per_row);
-  moe_vec_fused_type_routes<scalar_t, kType, 1, false>(
+  moe_vec_fused_type_routes<scalar_t, kType, 1, false, 1>(
       x, vy, dst, route, blocks_per_row, nrows, token_stride, top_k, row);
 }
 
