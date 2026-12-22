@@ -300,6 +300,8 @@ def native_mmq_types() -> frozenset:
 _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS = 2
 _NATIVE_VEC_DEFAULT_MAX_ROWS = {
     133: 6,
+    39: 4,  # MXFP4 and NVFP4_KS: RTX PRO 6000, 17408 x 5120 and 5120 x 17408
+    168: 5,
     137: 3,
     138: 3,
     139: 5,
@@ -393,6 +395,7 @@ _NATIVE_DENSE_MMQ_DEFAULT_MAX_ROWS: dict = {
     139: 768,
     140: 512,
     141: 512,
+    168: 1024,  # NVFP4_KS, the same tile: 1024 rows 0.71 against 0.83 ms, 2048 1.43 against 1.22
 }
 
 

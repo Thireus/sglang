@@ -21,6 +21,8 @@ GGUF_TYPE_FAMILIES: Dict[int, str] = {
     # q2: the 2-bit and ternary types
     # tq: the trellis types over a codebook of points
     # fp: the 4-bit and 8-bit float types
+    39: "fp",  # MXFP4
+    168: "fp",  # NVFP4_KS
 }
 
 _TABLE_HEADERS: Dict[str, str] = {

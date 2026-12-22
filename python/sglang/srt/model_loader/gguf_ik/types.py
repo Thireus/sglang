@@ -300,6 +300,9 @@ NT_EXACT_COLUMNS = 4
 # converts them; MXFP4_R8 is restored to MXFP4 (REPACKS).
 GGUF_DEQUANT_IDS |= frozenset({39, 168, 169, 170})
 FP_LOAD_AS = {"NVFP4": "NVFP4_KS", "F8_E4M3": "F8_E4M3_KS"}
+# MXFP4 and NVFP4_KS have the matmul kernels as well, in the GGUF model path only.
+GGUF_ONLY_NATIVE_IDS |= frozenset({39, 168})
+GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 
 class GGMLType(int):

@@ -61,6 +61,10 @@ def kernel_rows(qtype: int, shape: tuple, k: int, gen: torch.Generator) -> torch
     )
     values = _BLOCK_SCALE_VALUES.get(qtype)
     blocks = k // values if values else 1
+    if qtype == 39:  # MXFP4: an E8M0 exponent (2^-17 to 2^-7) before 16 bytes of codes
+        e = torch.randint(111, 122, (n, rb // 17), device="cuda", generator=gen)
+        raw.view(n, rb // 17, 17)[..., 0] = e.to(torch.uint8)
+        return raw.view(*shape, rb)
     if qtype in _TERNARY:
         lo, hi = 1e-2, 1e-1
     elif meta >= 4:  # a value times its sub-block scale reaches 16,000 there

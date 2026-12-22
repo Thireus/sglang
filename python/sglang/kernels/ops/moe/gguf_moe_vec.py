@@ -47,6 +47,10 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     # behind 8 bytes of header (the kernel wants a row on the header's size)
     133: (0, 208, 2),  # Q6_0
     151: (8, 256, 8),  # Q8_KV
+    # the FP4 types: eight 17-byte blocks of 32 values, and four 36-byte blocks of 64
+    # values behind a float
+    39: (0, 136, 4),  # MXFP4
+    168: (4, 144, 4),  # NVFP4_KS
     # the row-group formats, as the rows the loader regroups (gguf_ik/rowgroups.py):
     # a half scale a row, then eight 6-byte blocks of 32 values
     219: (2, 48, 2),  # IQ1_S_R4
