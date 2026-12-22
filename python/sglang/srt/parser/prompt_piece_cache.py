@@ -18,8 +18,9 @@ bounds its memory; the pieces used longest ago leave first.
 A wrong id is a silently wrong prompt, so the ids are compared with the whole
 encoding twice: at start, on conversations full of spelled-out control tokens, where a
 difference refuses the cache; and on SGLANG_PROMPT_PIECE_CACHE_VERIFY of the requests,
-where a difference serves the whole encoding, is counted, empties the table and turns
-the cache off until the server restarts.
+the first one after the server is up included, where a difference serves the whole
+encoding, is counted, empties the table and turns the cache off until the server
+restarts.
 
 SGLANG_PROMPT_PIECE_CACHE turns it on. `/set_internal_state` can pause it, resume it
 and set the checked share (`prompt_piece_cache`, `prompt_piece_cache_verify`).
@@ -168,9 +169,8 @@ class PromptPieceEncoder:
         self.enabled = True
         self.distrusted = False
         self.verify_share = verify_share
-        # The first request is always one of the verified share.
-        self._verify_credit = 1.0
         self._lock = threading.Lock()
+        self.compare_next()
         self.results = dict.fromkeys(("served", "verified", "mismatch", "failed"), 0)
         self._failures_logged: set[str] = set()
 
@@ -264,6 +264,11 @@ class PromptPieceEncoder:
         self.table.add(encoded)
         return encoded
 
+    def compare_next(self) -> None:
+        """Have the next prompt compared, whatever the share, unless it is 0."""
+        with self._lock:
+            self._verify_credit = 1.0
+
     def _takes_sample(self) -> bool:
         with self._lock:
             if self.verify_share <= 0:
@@ -304,6 +309,9 @@ class PromptPieceEncoder:
         self.distrusted = True
         self.set_enabled(False)
         self.table.clear()
+        metrics = _metrics_or_none()
+        if metrics is not None:
+            metrics.table_bytes.set(0)
         logger.error(
             "Prompt piece cache: wrong ids for a prompt (%d ids, whole encoding %d). "
             "The whole encoding was served and the cache is off until a restart.",
@@ -412,6 +420,14 @@ def active() -> bool:
     return any(encoder and encoder.enabled for encoder in list(_encoders.values()))
 
 
+def compare_next_prompt() -> None:
+    """Called when the server is up: the prompts encoded until then were its own (the
+    adapters' defaults, the warmup) and took the sample meant for the first request."""
+    for encoder in list(_encoders.values()):
+        if encoder is not None:
+            encoder.compare_next()
+
+
 def update(values: Mapping[str, Any]) -> bool:
     """Apply `/set_internal_state` values; False, and nothing changed, if one of them
     is unknown or invalid or the cache was not started, or was turned off by a
@@ -423,7 +439,7 @@ def update(values: Mapping[str, Any]) -> bool:
         not encoders
         or values.keys() - CONTROL_KEYS
         or enable not in (0, 1)
-        or share is None
+        or not isinstance(share, (int, float))
         or not 0 <= share <= 1
         or (enable and any(encoder.distrusted for encoder in encoders))
     ):

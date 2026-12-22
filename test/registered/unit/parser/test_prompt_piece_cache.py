@@ -8,8 +8,9 @@ import random
 import threading
 import tracemalloc
 import unittest
+from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import SetInternalStateReq
@@ -295,6 +296,20 @@ class TestChecks(PieceCacheCase):
         self.assertFalse(prompt_piece_cache.update({"prompt_piece_cache": 1}))
         self.assertFalse(prompt_piece_cache.active())
 
+    def test_the_bytes_gauge_reads_zero_after_a_mismatch(self):
+        recipe = self.recipe()
+        encoder = recipe._piece_encoder
+        metrics = Mock(requests=defaultdict(Mock), tokens=defaultdict(Mock))
+        with patch.object(prompt_piece_cache, "_metrics_or_none", lambda: metrics):
+            recipe.encode(self.body)
+            self.assertGreater(metrics.table_bytes.set.call_args.args[0], 0)
+            self.corrupt(encoder)
+            encoder.verify_share = 1.0
+            recipe.encode(self.body)
+        self.assertEqual(encoder.results["mismatch"], 1)
+        metrics.table_bytes.set.assert_called_with(0)
+        metrics.active.set.assert_called_with(False)
+
     def test_a_failure_serves_the_whole_encoding(self):
         whole, pieces = self.recipe(enabled=False), self.recipe()
         encoder = pieces._piece_encoder
@@ -345,6 +360,64 @@ class TestVerifiedShare(PieceCacheCase):
         self.assertEqual(sum(verified), 3)
 
 
+class TestFirstRequestAfterTheStart(PieceCacheCase):
+    share = 0.01
+
+    def server_up(self):
+        from sglang.srt.entrypoints import http_server
+
+        state = SimpleNamespace(tokenizer_manager=SimpleNamespace(server_status=None))
+        serving = SimpleNamespace(checkpoint_prepare_on_startup=False)
+        with (
+            patch.object(http_server, "_global_state", state),
+            patch.object(http_server, "get_serving", return_value=serving),
+        ):
+            http_server._mark_server_up(None)
+        self.assertEqual(
+            state.tokenizer_manager.server_status, http_server.ServerStatus.Up
+        )
+
+    def adapter(self):
+        from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+            DeepSeekRecipeChatEncodingAdapter,
+        )
+
+        with (
+            envs.SGLANG_PROMPT_PIECE_CACHE.override(True),
+            envs.SGLANG_PROMPT_PIECE_CACHE_VERIFY.override(self.share),
+        ):
+            return DeepSeekRecipeChatEncodingAdapter(
+                chat_encoding_spec="dsv41",
+                tokenizer=SimpleNamespace(backend_tokenizer=toy_tokenizer()),
+                reasoning_parser=None,
+                tool_call_parser=None,
+                chat_hooks=None,
+                default_chat_template_kwargs=None,
+            )
+
+    def test_compared_though_the_server_encoded_prompts_of_its_own(self):
+        # One adapter for each route and one for the warmup, each encoding its defaults.
+        recipes = [self.adapter().deepseek_recipe for _ in range(4)]
+        encoder = recipes[0]._piece_encoder
+        recipes[3].encode(TestChecks.body)
+        self.server_up()
+        verified = []
+        for index in range(150):
+            before = encoder.results["verified"]
+            recipes[index % 3].encode(TestChecks.body)
+            verified.append(encoder.results["verified"] - before)
+        self.assertEqual(verified[0], 1)
+        self.assertEqual(sum(verified), 2)
+        self.assertEqual(encoder.results["mismatch"] + encoder.results["failed"], 0)
+
+    def test_a_share_of_zero_compares_nothing(self):
+        self.share = 0.0
+        recipe = self.recipe()
+        self.server_up()
+        recipe.encode(TestChecks.body)
+        self.assertEqual(recipe._piece_encoder.results["verified"], 0)
+
+
 class TestControl(PieceCacheCase):
     def set_state(self, values, workers=1):
         manager = SimpleNamespace(
@@ -388,6 +461,9 @@ class TestControl(PieceCacheCase):
             {"prompt_piece_cache": None},
             {"prompt_piece_cache_verify": 1.5},
             {"prompt_piece_cache_verify": None},
+            {"prompt_piece_cache_verify": "0.5"},
+            {"prompt_piece_cache_verify": [0.5]},
+            {"prompt_piece_cache_verify": float("nan")},
             {"prompt_piece_cache": 0, "pp_max_micro_batch_size": 2},
         ):
             with self.subTest(values=values):
