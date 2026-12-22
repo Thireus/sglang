@@ -692,9 +692,9 @@ def recorded_launches(store):
         yield
 
 
-P2S = (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8))
-P3 = (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8), ("iq1kt", IQ1_KT, 6))
-P4 = (
+TWO_TYPES = (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8))
+THREE_TYPES = (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8), ("iq1kt", IQ1_KT, 6))
+FOUR_TYPES = (
     ("iq2s", IQ2_S, 8),
     ("iq3ks", IQ3_KS, 6),
     ("iq2kt", IQ2_KT, 6),
@@ -714,9 +714,9 @@ class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
     test_multi_route_template_off_256 = None
 
     # the poison run, the prefill plan and the graph replays of the class above
-    POISON_SPECS = (P2S, P3, P4)
-    GRAPH_SPECS = (P2S, P3, P4)
-    PREFILL_SPECS = (P2S, P3, P4)
+    POISON_SPECS = (TWO_TYPES, THREE_TYPES, FOUR_TYPES)
+    GRAPH_SPECS = (TWO_TYPES, THREE_TYPES, FOUR_TYPES)
+    PREFILL_SPECS = (TWO_TYPES, THREE_TYPES, FOUR_TYPES)
 
     @torch.inference_mode()
     def test_rows_and_outputs(self):
@@ -726,7 +726,7 @@ class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
         and 2 tokens, the multi-route one from 3, the staged MMQ above the MMQ
         threshold (the compact rows, and the dense layout with the compact rows off).
         With the switch off every group launches its own, with the same bits."""
-        for spec in (P2S, P3, P4):
+        for spec in (TWO_TYPES, THREE_TYPES, FOUR_TYPES):
             layer = self._layer(spec)
             singles = [
                 one_type(g, *pair)
@@ -913,6 +913,194 @@ class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
                 )
             self.assertTrue(torch.equal(staged, want), f"staged op, {wide}")
             self.assertTrue(bool((staged[~written_by(s)] == 7.0).all()), f"{wide}")
+
+
+IQ3KS_THEN_IQ2S = (("iq3ks", IQ3_KS, 8), ("iq2s", IQ2_S, 12))
+
+
+class TestColdCallOneLaunchMoreGPU(TestColdCallOneLaunchGPU):
+    """The one launch in the layer beside what the class above runs: one projection
+    in one launch and the other a launch a group in the same call, the staged MMQ at
+    32 routes a block, the multi-route kernel at 2 and 8 routes a block, and IQ3_KS
+    before IQ2_S (also at 156 and 22 slots), with the launches recorded and the rows
+    of the routes compared, not only the sums."""
+
+    test_poisoned_buffers = test_default_prefill_plan = None
+    test_graph_replay_at_the_decode_buckets = test_rows_and_outputs = None
+    test_a_one_group_layer_and_other_types_keep_their_launches = None
+    test_ops_against_the_one_tensor_ops = None
+
+    @torch.inference_mode()
+    def _one_launch_case(self, spec, tokens_list, block_of, fused):
+        """The output and the rows of the cold routes against the one-type layers at
+        each token count, with and without the route split's grouping, folded and
+        plain, the switch on and off, and on the staged path the compact rows on and
+        off. ``block_of``: tokens -> (path, block) every group takes; ``fused``: the
+        projections in one launch when the switch is on."""
+        layer = self._layer(spec)
+        singles = [
+            one_type(g, *pair) for g, pair in zip(layer.groups, layer.group_weights())
+        ]
+        for tokens in tokens_list:
+            path, block = block_of(tokens)
+            self.assertEqual(
+                hc.select_cold_group_paths(tokens, layer.groups, top_k=TOP_K),
+                ((path, block),) * len(spec),
+            )
+            x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
+            _, ref_ids = moe_hc._split_kernel(topk, *remaps)
+            rows_want = self._reference_rows(layer, singles, x, ref_ids, w)
+            want = hc._weight_and_sum(rows_want.clone(), w, ref_ids, tokens, TOP_K)
+            for split_align, fold, one_launch, compact in (
+                (s, f, o, c)
+                for s in (False, True)
+                for f in (False, True)
+                for o in (True, False)
+                for c in ((True, False) if path == "staged" else (True,))
+            ):
+                ids, aligned = self._split(layer, topk, remaps, split_align)
+                flat = ids.reshape(-1)
+                label = (
+                    f"{[g[0] for g in spec]} T={tokens} {path} {block} "
+                    f"{split_align} {fold} {one_launch} {compact}"
+                )
+                launches, sums = [], []
+                into = base.clone() if fold else None
+                with (
+                    envs.SGLANG_HOTCOLD_GROUP_FUSED.override(one_launch),
+                    envs.SGLANG_HOTCOLD_PREFILL_COMPACT.override(compact),
+                    recorded_launches(launches),
+                    recorded_sums(sums),
+                ):
+                    got = layer(x, w, ids, fold_into=into, aligned=aligned)
+                expect = base.clone().add_(want) if fold else want
+                self.assertTrue(torch.equal(got, expect), f"{label}: output")
+                self.assertEqual(
+                    launches, [path] * fused if one_launch else [], f"{label}"
+                )
+                ((name, y),) = sums
+                if name == "_compact_weight_and_sum":
+                    # the compact rows hold the cold routes in route order
+                    n = int((flat >= 0).sum())
+                    rows = y[:n]
+                else:
+                    rows = y[flat >= 0]
+                self.assertTrue(
+                    torch.equal(rows, rows_want[flat >= 0]), f"{label}: route rows"
+                )
+            print(
+                f"one launch {[g[0] for g in spec]} T={tokens}: {path} {block}: equal"
+            )
+
+    @staticmethod
+    def _default_block(tokens):
+        if tokens < 3:
+            return "vec", 0
+        return ("vecm", 4) if tokens <= 64 else ("staged", 64)
+
+    def test_one_projection_in_one_launch_the_other_a_launch_a_group(self):
+        """IQ2_S + IQ3_K/IQ2_S: the gate/up types (IQ2_S, IQ3_K) have no fused
+        kernel, the down types (IQ2_S, IQ2_S) do: the down projection alone is one
+        launch, in the same call as the gate/up projection's launch a group."""
+        spec = (("iq2s", IQ2_S, 12), ("iq3k-iq2s", IQ3_K, IQ2_S, 8))
+        self._one_launch_case(spec, (1, 6, 150), self._default_block, fused=1)
+
+    def test_staged_at_32_routes_a_block(self):
+        """The staged MMQ at 32 routes a block through the layer (compact rows and
+        counted input, and the dense layout)."""
+        with envs.SGLANG_HOTCOLD_MMQ_STAGED.override(32):
+            for spec in (TWO_TYPES, IQ3KS_THEN_IQ2S, THREE_TYPES):
+                self._one_launch_case(
+                    spec, (65, 150, 2048), lambda t: ("staged", 32), fused=2
+                )
+
+    def test_multi_route_at_2_and_8_routes_a_block(self):
+        for routes in (2, 8):
+            with envs.SGLANG_HOTCOLD_VECM_ROUTES.override(routes):
+                for spec in (TWO_TYPES, IQ3KS_THEN_IQ2S, THREE_TYPES):
+                    self._one_launch_case(
+                        spec,
+                        (3, 6, 18, 54, 64),
+                        lambda t, r=routes: ("vecm", r),
+                        fused=2,
+                    )
+
+    def test_iq3ks_then_iq2s(self):
+        """IQ3_KS's slots before IQ2_S's, as a checkpoint orders them: both
+        projections in one launch on every path, at the test's slot counts and at
+        156 and 22 slots."""
+        tokens = (1, 2, 3, 6, 8, 18, 54, 64, 65, 150, 2048)
+        for spec in (
+            IQ3KS_THEN_IQ2S,
+            (("iq3ks", IQ3_KS, 156), ("iq2s", IQ2_S, 22)),
+        ):
+            self._one_launch_case(spec, tokens, self._default_block, fused=2)
+
+    @torch.inference_mode()
+    def test_groups_out_of_order_or_apart_keep_a_launch_a_group(self):
+        """cold_moe_groups given groups whose slot ranges do not follow each other
+        from the first one up (the ranges reversed; a gap between them): the one
+        launch, which finds a route's tensor from the first group's first expert and
+        the tensors' shapes, is not taken, and the launches a group (each with its
+        own range) give the one-type layers' rows, compact rows on and off."""
+        layer = self._layer(IQ3KS_THEN_IQ2S)
+        a, b = layer.groups
+        pa, pb = layer.group_weights()
+        moved = ColdGroupSlots(b.name, b.w13_type, b.w2_type, b.lo + 3, b.hi + 3)
+        cases = (
+            ("reversed", ((b, pb), (a, pa)), None),
+            ("gap", ((a, pa), (moved, pb)), (a.hi, moved.lo)),
+        )
+        for name, pairs, skip in cases:
+            groups = tuple(g for g, _ in pairs)
+            weights = tuple(pair for _, pair in pairs)
+            singles = [one_type(g, *pair) for g, pair in pairs]
+            num_cold = max(g.hi for g in groups)
+            for tokens in (1, 6, 150, 2048):
+                x, topk, w, base, *remaps = self._inputs(tokens, num_cold, skip)
+                _, ids = moe_hc._split_kernel(topk, *remaps)
+                plans = hc.select_cold_group_paths(tokens, groups, top_k=TOP_K)
+                # without the ranges' check these would be one launch
+                self.assertIsNotNone(
+                    hc.select_group_fused(plans, [g.w13_type for g in groups])
+                )
+                merged = None
+                for g, single in zip(groups, singles):
+                    local = torch.where(
+                        (ids >= g.lo) & (ids < g.hi), ids - g.lo, -1
+                    ).to(torch.int32)
+                    rows = hc.cold_moe(
+                        x,
+                        single.w13_qweight,
+                        single.w2_qweight,
+                        w,
+                        local,
+                        g.w13_type,
+                        g.w2_type,
+                        LIMIT,
+                        rows_only=True,
+                    )
+                    mask = (local >= 0).view(-1, 1)
+                    merged = rows if merged is None else torch.where(mask, rows, merged)
+                want = hc._weight_and_sum(merged, w, ids, tokens, TOP_K)
+                for compact in (True, False):
+                    launches = []
+                    with (
+                        envs.SGLANG_HOTCOLD_PREFILL_COMPACT.override(compact),
+                        recorded_launches(launches),
+                    ):
+                        got = hc.cold_moe_groups(
+                            x, groups, weights, None, w, ids, LIMIT
+                        )
+                    label = f"{name} T={tokens} {plans} {compact}"
+                    self.assertTrue(torch.equal(got, want), f"{label}: output")
+                    self.assertEqual(launches, [], label)
+                print(f"groups {name} T={tokens}: {plans}: a launch a group, equal")
+            for proj in (0, 1):
+                self.assertFalse(
+                    hc._groups_in_one_range(groups, [p[proj] for p in weights])
+                )
+        self.assertTrue(hc._groups_in_one_range(layer.groups, [p[0] for p in (pa, pb)]))
 
 
 if __name__ == "__main__":
