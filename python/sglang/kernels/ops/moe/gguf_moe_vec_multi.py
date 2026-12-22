@@ -36,6 +36,10 @@ _IQ2_S = 22
 # and ik_llama.cpp's. The rows of each are compared bit for bit with
 # ``gguf_moe_a8_vec``'s in test_gguf_moe_vec_multi_types.py.
 GGUF_MOE_VEC_MULTI_TYPES = (*GGUF_VEC_GGML_TYPES, *GGUF_MOE_VEC_IK_TYPES)
+# ik_llama.cpp's nibble trellis types IQ4_NT and IQ3_NT, compared the same way in a
+# test of their own (test_gguf_nt_kernels.py): their packed rows are not a header and
+# whole blocks (gguf_moe_vec.py GGUF_MOE_VEC_NT_TYPES).
+GGUF_MOE_VEC_MULTI_NT_TYPES = (171, 172)
 GGUF_MOE_VEC_MULTI_ROUTES = (2, 4, 8)
 GGUF_MOE_VEC_MULTI_DEFAULT_ROUTES = 4
 GGUF_MOE_VEC_MULTI_DEFAULT_ROWS = 8
@@ -110,6 +114,7 @@ def _jit_gguf_moe_vec_multi_module(
     if (
         quant_type not in GGUF_MOE_VEC_MULTI_TYPES
         and quant_type not in GGUF_MOE_VEC_MULTI_OWN_TYPES
+        and quant_type not in GGUF_MOE_VEC_MULTI_NT_TYPES
     ):
         raise ValueError(
             f"Unsupported GGUF multi-route vector quantization type: {quant_type}"

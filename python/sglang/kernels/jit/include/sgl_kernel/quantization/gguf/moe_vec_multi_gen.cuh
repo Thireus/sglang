@@ -15,6 +15,7 @@
 #pragma once
 
 #include "moe_vec_types.cuh"
+#include "vec_row_layout.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -45,15 +46,17 @@ static __device__ __forceinline__ void moe_vec_multi_gen_routes(
     tmp[r] = 0.0f;
   }
 
+  const int ncols = blocks_per_row * Dot::kBlockSize;
   for (int i = threadIdx.x / kThreads; i < blocks_per_row; i += kBlocksPerWarp) {
 #pragma unroll
     for (int r = 0; r < kN; ++r) {
-      Dot::add(x, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
+      vec_row_add<Dot>(x, ncols, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
     }
   }
 
 #pragma unroll
   for (int r = 0; r < kN; ++r) {
+    vec_row_finish<Dot>(x, ncols, y[r], &tmp[r]);
     float t = tmp[r];
 #pragma unroll
     for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
@@ -95,7 +98,7 @@ static __global__ void moe_vec_multi_gen(
   }
   const int num_blocks = min(num_post_padded[0] / kRoutes, max_blocks);
   const int blocks_per_row = ncols / Dot::kBlockSize;
-  const int64_t row_size = Dot::kRowMeta + (int64_t)blocks_per_row * Dot::kBlockBytes;
+  const int64_t row_size = vec_row_bytes<Dot>(ncols);
 
   for (int jb = blockIdx.y; jb < num_blocks; jb += gridDim.y) {
     const int expert = expert_ids[jb];
@@ -161,12 +164,15 @@ static __global__ void moe_vec_multi_gen(
         if (route[r] < 0) {
           continue;
         }
-        Dot::add(x, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
+        vec_row_add<Dot>(x, ncols, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
       }
     }
 
 #pragma unroll
     for (int r = 0; r < kRoutes; ++r) {
+      if (route[r] >= 0) {
+        vec_row_finish<Dot>(x, ncols, y[r], &tmp[r]);
+      }
       float t = tmp[r];
 #pragma unroll
       for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {

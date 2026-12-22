@@ -7,6 +7,7 @@
 
 #include <sgl_kernel/quantization/gguf/moe_vec_types.cuh>
 #include <sgl_kernel/quantization/gguf/quantize_q8_1.cuh>
+#include <sgl_kernel/quantization/gguf/vec_row_layout.cuh>
 #include <sgl_kernel/quantization/gguf/vecdotq.cuh>
 
 #include <cstdint>
@@ -47,7 +48,7 @@ void gguf_moe_a8_vec(
   TensorMatcher({tokens, columns}).with_dtype<scalar_t>().template with_device<kDLGPU>(device).verify(input);
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k <= kMaxIndex - 511 && k % Format::kBlockSize == 0);
-  const int64_t packed_columns = Format::kRowMeta + k / Format::kBlockSize * Format::kBlockBytes;
+  const int64_t packed_columns = gguf::vec_row_bytes<Format>(k);
   constexpr int kWeightAlignment = std::max({2, Format::kAlignment, Format::kRowMeta});
   TensorMatcher({experts, row, packed_columns})
       .with_dtype<uint8_t>()
