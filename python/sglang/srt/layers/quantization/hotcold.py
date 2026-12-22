@@ -1270,6 +1270,20 @@ def select_group_fused(plans: tuple, types) -> Optional[str]:
     return path if gguf_moe_vec_fused_serves(types) else None
 
 
+def _groups_in_one_range(groups, weights) -> bool:
+    """Whether the groups' slots follow each other from the first group's first slot
+    up and each weight tensor (``weights``: one a group) holds its group's experts:
+    the one launch takes the first group's first expert and finds every tensor's
+    range from the tensors' shapes. ColdGGUFExperts' groups always do; for any other
+    list each group launches with its own range instead. Static per layer."""
+    lo = groups[0].lo
+    for g, weight in zip(groups, weights):
+        if g.lo != lo or g.hi <= g.lo or weight.shape[0] != g.hi - g.lo:
+            return False
+        lo = g.hi
+    return True
+
+
 def _mmq_staged_fused_project(
     x,
     weights,
@@ -1324,8 +1338,8 @@ def _fused_project(
 ):
     """One projection of every cold group in one launch (select_group_fused): the
     rows of all cold routes, [tokens * top_k, rows] (not zero-filled, as the groups'
-    own launches leave it). The groups' slots are consecutive ranges (ColdGGUFExperts
-    checks it), which is what the kernels take."""
+    own launches leave it). The groups' slots are consecutive ranges in ascending
+    order (_groups_in_one_range), which is what the kernels take."""
     first = groups[0].lo
     if path == "staged":
         return _mmq_staged_fused_project(
@@ -1392,7 +1406,7 @@ def _project_groups(
     On the vector kernels and the staged MMQ one launch writes every group's rows
     when the fused kernels serve the groups' types (select_group_fused)."""
     fused = select_group_fused(plans, types)
-    if fused is not None:
+    if fused is not None and _groups_in_one_range(groups, weights):
         return _fused_project(
             fused,
             inp,
@@ -1511,7 +1525,7 @@ def _cold_moe_one_call(
     """cold_moe_groups' call on the kernels (plans: select_cold_group_paths)."""
     tokens, top_k = ids.shape
     routes = tokens * top_k
-    num_cold = groups[-1].hi
+    num_cold = max(g.hi for g in groups)
     inter2, rows2 = weights[0][0].shape[1], weights[0][1].shape[1]
     paths = [path for path, _ in plans]
     # One alignment over all cold slots a block size (one for the groups of one kernel
@@ -1541,7 +1555,9 @@ def _cold_moe_one_call(
         # calls write the compact rows of its routes
         rows, sorted_rows, count = _compact_row_map(ids, sorted_ids, post_padded)
         first = groups[0].lo
-        if select_group_fused(plans, t13) is not None:
+        if select_group_fused(plans, t13) is not None and _groups_in_one_range(
+            groups, w13s
+        ):
             # one launch for the groups (and one quantisation of x)
             h = _mmq_staged_fused_project(
                 x,
@@ -1578,7 +1594,9 @@ def _cold_moe_one_call(
                     out=h,
                 )
         a = _counted_swiglu(h, count, swiglu_limit)
-        if select_group_fused(plans, t2) is not None:
+        if select_group_fused(plans, t2) is not None and _groups_in_one_range(
+            groups, w2s
+        ):
             y = _mmq_staged_fused_project(
                 a,
                 w2s,

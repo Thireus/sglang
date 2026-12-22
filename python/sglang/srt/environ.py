@@ -2660,8 +2660,13 @@ class Envs:
     # routes, from its expert and runs the code of that group's type; one module a
     # list of types: kernels/ops/moe/gguf_moe_vec_fused.py, gguf_moe_mmq_staged.py)
     # instead of one launch a group, each walking the whole grid, and the staged
-    # path quantises its activations once. Same output bits. 0 = one launch a
-    # group. A one-type layer is not concerned.
+    # path quantises its activations once. Same output bits, with one exception
+    # on SM 9.0: there the multi-route module of a list that mixes IQ2_S with
+    # another type is built with fast math (the flag of the multi-route template)
+    # while IQ2_S's own multi-route module is not, so an IQ2_S partial sum in the
+    # denormal range can round differently (flush to zero) at 3 to 64 tokens. On
+    # other architectures no module of these paths takes fast math. 0 = one launch
+    # a group. A one-type layer is not concerned.
     SGLANG_HOTCOLD_GROUP_FUSED = EnvBool(True)
     # The multi-route kernel's lanes by batch size: "tokens:lanes,..." with
     # ascending token counts; a batch takes the lanes of the first entry whose token
