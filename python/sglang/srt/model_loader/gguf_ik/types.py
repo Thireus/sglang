@@ -161,6 +161,7 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
 # no file holds. All of these are refused like any type without a kernel.
 REPACKS: Dict[str, Tuple[str, int]] = {
     "Q4_0_R8": ("Q4_0", 8),
+    "MXFP4_R8": ("MXFP4", 8),
     "Q5_0_R4": ("Q5_0", 4),
     "Q6_0_R4": ("Q6_0", 4),
     "Q8_0_R8": ("Q8_0", 8),
@@ -292,6 +293,13 @@ NT_TYPES = {"IQ4_NT": 64, "IQ3_NT": 48}  # name -> code bytes a block
 # row splits. The dequantiser adds the corrections to their columns.
 NT_EXACT_BYTES = 16
 NT_EXACT_COLUMNS = 4
+
+# The FP4 and FP8 types (gguf_ik/fp.py). MXFP4, NVFP4_KS, F8_E4M3_KS and
+# F8_E4M3_B128 are served by dequantising; NVFP4 and F8_E4M3 are converted at load
+# into NVFP4_KS and F8_E4M3_KS rows with their ``.scale`` companions, as ik_llama.cpp
+# converts them; MXFP4_R8 is restored to MXFP4 (REPACKS).
+GGUF_DEQUANT_IDS |= frozenset({39, 168, 169, 170})
+FP_LOAD_AS = {"NVFP4": "NVFP4_KS", "F8_E4M3": "F8_E4M3_KS"}
 
 
 class GGMLType(int):

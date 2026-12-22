@@ -1177,6 +1177,19 @@ _INV_SCRAMBLED = np.zeros(128, np.uint8)
 _INV_SCRAMBLED[np.asarray(_SCRAMBLED_SIGN)] = np.arange(128, dtype=np.uint8)
 
 
+def _fwd_mxfp4(x, t, R=8):  # repack_mxfp4 -> block_mxfp4_r8 {e[8], qs[128]}
+    y = [_Sym() for _ in range(R * 17)]
+    for k in range(R):
+        _put(y, k, x[k][0])
+        for l in range(4):
+            for i in range(4):
+                _put(y, R + 32 * l + 4 * k + i, x[k][1 + 4 * l + i])
+    return y
+
+
+_FORWARD["MXFP4_R8"] = _fwd_mxfp4
+
+
 def _apply(src: np.ndarray, g: _Gather) -> np.ndarray:
     """src [..., M] uint8 -> [..., g.nbytes] uint8."""
     out = np.zeros(src.shape[:-1] + (g.nbytes,), np.uint8)

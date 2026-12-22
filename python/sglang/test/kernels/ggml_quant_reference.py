@@ -117,6 +117,10 @@ _TYPE_LIST = (
     QType(156, "IQ3_KS", QK_K, 102, header=2),
     QType(157, "IQ2_KL", QK_K, 86, header=2),
     QType(158, "IQ1_KT", QK_K, 56, header=4),
+    QType(39, "MXFP4", 32, 17),
+    QType(168, "NVFP4_KS", 64, 36, header=4),
+    QType(169, "F8_E4M3_KS", 1, 1, header=16),
+    QType(170, "F8_E4M3_B128", 128, 132),
     QType(171, "IQ4_NT", 128, 65, header=4, scales_in_header=True),
     QType(172, "IQ3_NT", 128, 49, header=4, scales_in_header=True),
     QType(219, "IQ1_S_R4", 32, 6, header=2, rows=4),
@@ -1015,6 +1019,10 @@ def dequantize(
     rows = _as_rows(t, data, k, nrows)
     n = rows.shape[0]
     fused = t.fused if fused is None else fused
+    if t.type_id in (39, 168, 169, 170):  # FP4 / FP8 (ggml_quant_reference_fp)
+        from sglang.test.kernels.ggml_quant_reference_fp import dequantize_fp
+
+        return dequantize_fp(t.type_id, rows, k)
     if t.rows > 1:
         groups = rows.reshape(n // t.rows, t.rows * rows.shape[1])
         return _GROUP_FN[t.type_id](groups, k).reshape(n, k)
@@ -1073,6 +1081,10 @@ def random_rows(
     if nrows % t.rows:
         raise ValueError(f"{t.name}: rows come in groups of {t.rows}")
     a = rng.integers(0, 256, size=(nrows, rb), dtype=np.uint8)
+    if t.type_id in (39, 168, 169, 170):  # FP4 / FP8 (ggml_quant_reference_fp)
+        from sglang.test.kernels.ggml_quant_reference_fp import fill_rows
+
+        return fill_rows(t.type_id, a, k, rng)
     nb = k // t.block
     if t.scales_in_header:  # NT: a float row scale; the block scale bytes stay random
         _put_f32(a[:, 0:4], _scales(rng, (nrows,), 1e-4, 1e-2))

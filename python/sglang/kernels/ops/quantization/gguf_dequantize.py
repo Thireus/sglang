@@ -58,6 +58,10 @@ GGUF_DEQUANTIZE_TYPES: Dict[int, Tuple[str, int, int, int]] = {
     156: ("IQ3_KS", 256, 102, 2),
     157: ("IQ2_KL", 256, 86, 2),
     158: ("IQ1_KT", 256, 56, 4),
+    39: ("MXFP4", 32, 17, 0),
+    168: ("NVFP4_KS", 64, 36, 4),
+    169: ("F8_E4M3_KS", 1, 1, 16),
+    170: ("F8_E4M3_B128", 128, 132, 0),
     171: ("IQ4_NT", 128, 65, 4),
     172: ("IQ3_NT", 128, 49, 4),
     219: ("IQ1_S_R4", 32, 6, 2),
@@ -125,6 +129,9 @@ def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
             f"{NT_EXACT_BYTES} bytes of exact columns"
         )
     blocks, rest = divmod(row_bytes - meta, block_bytes)
+    if int(quant_type) == 169 and blocks % 8:
+        # F8_E4M3_KS has no block: its kernel format decodes units of 8 values
+        raise ValueError(f"{name}: a row of {blocks} values is not a multiple of 8")
     if blocks <= 0 or rest:
         raise ValueError(
             f"{name}: a row of {row_bytes} bytes is not a {meta}-byte row header "

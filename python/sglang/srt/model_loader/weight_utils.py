@@ -1812,6 +1812,11 @@ def gguf_quant_weights_iterator(
     companions = {}
 
     def exact(tensor):
+        from sglang.srt.model_loader.gguf_ik.fp import companions_of
+
+        fp_pair = companions_of(tensor, companions)
+        if fp_pair is not None:
+            return fp_pair
         cols, vals = companion_names(tensor.name)
         if cols in companions or vals in companions:
             return companions.get(cols), companions.get(vals)
@@ -1828,6 +1833,9 @@ def gguf_quant_weights_iterator(
     for tensor in source.tensors():
         tensor_name = tensor.name
         if tensor_name.endswith((".nt_cols", ".nt_vals")):
+            companions[tensor_name] = tensor
+        elif tensor_name.endswith((".scale", ".input_scale")):
+            # the scales of FP4 / FP8 tensors (gguf_ik/fp.py)
             companions[tensor_name] = tensor
 
         # Check if this is a MoE expert weight (packed format)

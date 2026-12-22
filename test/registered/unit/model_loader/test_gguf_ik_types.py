@@ -204,19 +204,21 @@ class TestTypeTable(CustomTestCase):
         # retired ids are refused by name
         with self.assertRaisesRegex(T.GGMLTypeError, "id 31 is Q4_0_4_4.*retired"):
             T.by_id(31)
-        # the fp4 / fp8 types of ik 77183881 are read and refused by name
+        # the fp4 / fp8 types: NVFP4 and F8_E4M3 are converted at load (gguf_ik/fp.py),
+        # the others are served by dequantising
+        for tid, name in ((40, "NVFP4"), (43, "F8_E4M3")):
+            self.assertEqual(T.by_id(tid).name, name)
+            self.assertFalse(T.served_today(T.by_id(tid)), name)
+            self.assertIn(name, T.FP_LOAD_AS)
         for tid, name in (
-            (40, "NVFP4"),
-            (43, "F8_E4M3"),
+            (39, "MXFP4"),
             (168, "NVFP4_KS"),
             (169, "F8_E4M3_KS"),
             (170, "F8_E4M3_B128"),
         ):
             self.assertEqual(T.by_id(tid).name, name)
-            self.assertFalse(T.served_today(T.by_id(tid)), name)
-            msg = T.why_not_served(tid)
-            self.assertIn(name, msg)
-            self.assertIn("no dequantise or matmul kernel", msg)
+            self.assertTrue(T.served_today(T.by_id(tid)), name)
+            self.assertIn("dequantising on the GPU", T.why_not_served(tid))
         self.assertEqual(T.row_size(T.BY_NAME["NVFP4_KS"], 5120), 4 + 80 * 36)
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_KS"], 5120), 16 + 5120)
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_B128"], 5120), 40 * 132)

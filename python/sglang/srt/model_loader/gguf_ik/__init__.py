@@ -100,6 +100,10 @@ def served_type(tensor):
     if not is_ik_type(t):
         return t
     st = resolve_type(int(t.repack_of[0])) if t.name in REPACKS else t
+    if t.name in ("NVFP4", "F8_E4M3"):
+        from sglang.srt.model_loader.gguf_ik.types import BY_NAME, FP_LOAD_AS
+
+        st = BY_NAME[FP_LOAD_AS[t.name]]
     if not served_today(st):
         raise _refuse(tensor.name, t)
     ne0 = int(tensor.shape[0])
@@ -116,13 +120,19 @@ def served_type(tensor):
 def served_tensor(tensor, exact: Optional[Tuple] = None) -> Tuple[object, np.ndarray]:
     """(type, data) of a ReaderTensor as the GGUF model path loads it.
 
-    ``exact`` is the (cols, vals) pair of companion ReaderTensors of an IQ4_NT /
-    IQ3_NT tensor (``companion_names``), or None when the file has none.
+    ``exact`` is the pair of companion ReaderTensors of the tensor, or None when
+    the file has none: (cols, vals) of an IQ4_NT / IQ3_NT tensor
+    (``companion_names``), (scale, input_scale) of an FP4 / FP8 tensor
+    (``fp.companions_of``; either may be None).
     """
     t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t, tensor.data
     st = served_type(tensor)
+    if int(st) in (39, 168, 169, 170):
+        from sglang.srt.model_loader.gguf_ik import fp
+
+        return st, fp.served_rows(t, tensor.name, tensor.data, exact)
     if t.name in NT_TYPES:
         return st, with_exact_columns(
             t, tensor.name, tensor.data, *(exact or (None, None))
