@@ -16,7 +16,9 @@ bits of every fast kernel against the kernel whose arithmetic it keeps.
   the same kernel with the one launch.
 * "auto" gives the bits of the kernel ``select_moe_kernel`` names.
 * One CUDA-graph capture per path, replayed on new routes and activations.
-* A layer builds at load every module its forwards call: no module load in service.
+* A layer builds at load every module its forwards call, the activation and the route
+  alignment among them: no module load in service; a layer without ``top_k`` says that
+  it does not.
 """
 
 import unittest
@@ -26,6 +28,17 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.activation import activation
+from sglang.kernels.ops.moe import (
+    gguf_moe_cold_sum,
+    gguf_moe_mmq,
+    gguf_moe_mmq_staged,
+    gguf_moe_mmq_wide,
+    gguf_moe_vec,
+    gguf_moe_vec_multi,
+    moe_align,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import gguf as layer
 from sglang.srt.layers.quantization.gguf import GGUFConfig, fused_moe_gguf
@@ -41,6 +54,17 @@ IQ2_XS = 17
 TYPES = (IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K, IQ4_XS)
 TOKENS = (1, 3, 16, 64, 65, 512)
 BATCHED = ("mmq", "wide", "staged")
+# the module cache of every op a layer's forward calls
+MODULE_CACHES = (
+    (activation, "activation_module"),
+    (gguf_moe_cold_sum, "_jit_gguf_moe_cold_sum_module"),
+    (gguf_moe_mmq, "_jit_gguf_moe_mmq_module"),
+    (gguf_moe_mmq_staged, "_load_gguf_moe_mmq_staged_module"),
+    (gguf_moe_mmq_wide, "_jit_gguf_moe_mmq_wide_module"),
+    (gguf_moe_vec, "_jit_gguf_moe_vec_module"),
+    (gguf_moe_vec_multi, "_load_gguf_moe_vec_multi_module"),
+    (moe_align, "_jit_moe_align_module"),
+)
 
 
 def _experts(qtype, gen):
@@ -83,6 +107,40 @@ def _choice(tokens, top_k, w13, w2, qtype, mode="auto"):
         *served,
         *layer.moe_fast_kernels(w13, w2, qtype, qtype, *served),
     )
+
+
+def _moe_layer(w13, w2, qtype, **attrs):
+    return SimpleNamespace(
+        w13_qweight=w13,
+        w13_qweight_type=SimpleNamespace(weight_type=qtype),
+        w2_qweight=w2,
+        w2_qweight_type=SimpleNamespace(weight_type=qtype),
+        **attrs,
+    )
+
+
+class _ModuleLoads:
+    """The names of the JIT modules loaded inside the block, in ``names``. The ops start
+    with empty module caches there, whatever ran before in the process."""
+
+    def __enter__(self):
+        self.names = []
+        self._stack = ExitStack()
+        for op, cache in MODULE_CACHES:
+
+            def counting(*args, _real=op.load_jit, **kwargs):
+                self.names.append(args[0])
+                return _real(*args, **kwargs)
+
+            self._stack.enter_context(patch.object(op, "load_jit", counting))
+            fresh = cache_once(getattr(op, cache).__wrapped__)
+            self._stack.enter_context(patch.object(op, cache, fresh))
+            if hasattr(layer, cache):
+                self._stack.enter_context(patch.object(layer, cache, fresh))
+        return self
+
+    def __exit__(self, *exc):
+        return self._stack.__exit__(*exc)
 
 
 class TestSelectMoeKernel(CustomTestCase):
@@ -245,61 +303,68 @@ class TestGgufMoeFastPaths(CustomTestCase):
 
     @torch.inference_mode()
     def test_the_layer_builds_its_modules_at_load(self):
-        from sglang.kernels.ops.moe import (
-            gguf_moe_cold_sum,
-            gguf_moe_mmq,
-            gguf_moe_mmq_staged,
-            gguf_moe_mmq_wide,
-            gguf_moe_vec,
-            gguf_moe_vec_multi,
-        )
-
-        ops = (
-            gguf_moe_cold_sum,
-            gguf_moe_mmq,
-            gguf_moe_mmq_staged,
-            gguf_moe_mmq_wide,
-            gguf_moe_vec,
-            gguf_moe_vec_multi,
-        )
         top_k = 8
         method = layer.GGUFMoEMethod(GGUFConfig())
         for qtype in (IQ3_K, Q4_K):
             gen = torch.Generator(device="cuda").manual_seed(7300 + qtype)
             w13, w2 = _experts(qtype, gen)
-            moe = SimpleNamespace(
-                w13_qweight=w13,
-                w13_qweight_type=SimpleNamespace(weight_type=qtype),
-                w2_qweight=w2,
-                w2_qweight_type=SimpleNamespace(weight_type=qtype),
-                top_k=top_k,
-            )
-            method.process_weights_after_loading(moe)
-            loads = []
-            patches = []
-            for op in ops:
-                real = op.load_jit
-
-                def counting(*args, _real=real, **kwargs):
-                    loads.append(args[0])
-                    return _real(*args, **kwargs)
-
-                patches.append(patch.object(op, "load_jit", counting))
-            for p in patches:
-                p.start()
-            try:
+            with _ModuleLoads() as loads:
+                method.process_weights_after_loading(
+                    _moe_layer(w13, w2, qtype, top_k=top_k)
+                )
+                at_load = len(loads.names)
                 kernels = set()
                 # 32 experts, top-8: one token, one and two routes per expert, a prefill
+                # of 2400 routes (more than the one-CTA alignment takes)
                 for tokens in (1, 4, 8, 300):
                     x, weights, ids = _batch(tokens, top_k, gen)
                     kernels.add(_choice(tokens, top_k, w13, w2, qtype)[0])
                     fused_moe_gguf(x, w13, w2, weights, ids, qtype, qtype, "silu")
-            finally:
-                for p in patches:
-                    p.stop()
             self.assertEqual(kernels, {"vec", "vecm", "staged"}, qtype)
-            self.assertEqual(loads, [], f"type {qtype}: modules loaded in service")
+            self.assertGreater(at_load, 0)
+            self.assertEqual(
+                loads.names[at_load:], [], f"type {qtype}: modules loaded in service"
+            )
             del w13, w2
+
+    @torch.inference_mode()
+    def test_the_modules_of_a_batch_past_the_mmq_bound_are_built_at_load(self):
+        """IQ2_XS takes the MMQ kernel from the load the multi-route kernel starts at: only
+        a batch of more routes than the MMQ launcher holds runs the multi-route kernel."""
+        qtype, top_k, tokens = IQ2_XS, 8, 40
+        gen = torch.Generator(device="cuda").manual_seed(7500)
+        w13, w2 = _experts(qtype, gen)
+        x, weights, ids = _batch(tokens, top_k, gen)
+        method = layer.GGUFMoEMethod(GGUFConfig())
+        run = lambda: fused_moe_gguf(x, w13, w2, weights, ids, qtype, qtype, "silu")
+        with _ModuleLoads() as loads:
+            method.process_weights_after_loading(
+                _moe_layer(w13, w2, qtype, top_k=top_k)
+            )
+            at_load = len(loads.names)
+            self.assertEqual(_choice(tokens, top_k, w13, w2, qtype)[0], "staged")
+            run()
+            # the same batch where the bound is below its routes
+            bound = tokens * top_k * w13.shape[1] - 1
+            with patch.object(layer, "_CLASSIC_MMQ_MAX_INDEX", bound):
+                self.assertEqual(_choice(tokens, top_k, w13, w2, qtype)[0], "vecm")
+                got = run()
+        self.assertEqual(loads.names[at_load:], [], "modules loaded in service")
+        want = _run("vec", x, w13, w2, weights, ids, qtype)
+        self.assertTrue(torch.equal(got, want))
+
+    def test_a_layer_without_top_k_says_what_it_does_not_build(self):
+        gen = torch.Generator(device="cuda").manual_seed(7400)
+        w13, w2 = _experts(IQ3_K, gen)
+        method = layer.GGUFMoEMethod(GGUFConfig())
+        moe = _moe_layer(w13, w2, IQ3_K)
+        with self.assertLogs(layer.logger, "WARNING") as logs:
+            method.process_weights_after_loading(moe)
+        self.assertIn("no top_k", logs.output[0])
+        # nothing is left out for the earlier launches: no warning
+        with envs.SGLANG_GGUF_MOE_KERNEL.override("legacy"):
+            with self.assertNoLogs(layer.logger, "WARNING"):
+                method.process_weights_after_loading(moe)
 
 
 if __name__ == "__main__":

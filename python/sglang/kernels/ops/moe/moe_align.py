@@ -76,6 +76,29 @@ def _jit_moe_align_module(
     )
 
 
+def moe_align_prepare(
+    dtype: torch.dtype,
+    num_buckets: int,
+    *,
+    device_index: int | None = None,
+    write_inactive_prefix_count: bool = False,
+    map_invalid_experts_to_sentinel: bool = False,
+    pad_expert_ids: bool = False,
+) -> None:
+    """Load the modules ``moe_align_block_size`` runs for these options at any number of
+    routes: the one-CTA kernel, which takes the batches whose routes and buckets fit one
+    thread block, and the kernel for the larger ones."""
+    options = (
+        dtype,
+        write_inactive_prefix_count,
+        map_invalid_experts_to_sentinel,
+        pad_expert_ids,
+    )
+    if select_single_cta_threads(1, num_buckets, device_index=device_index) is not None:
+        _jit_moe_align_module(*options, single_cta=True)
+    _jit_moe_align_module(*options)
+
+
 def moe_align_single_cta(
     topk_ids: torch.Tensor,
     num_buckets: int,

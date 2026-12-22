@@ -56,7 +56,11 @@ if _is_cuda:
         ggml_mul_mat_vec_a8,
     )
 
-    from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
+    from sglang.kernels.ops.activation.activation import (
+        activation_module,
+        gelu_and_mul,
+        silu_and_mul,
+    )
     from sglang.kernels.ops.moe.gguf_moe_cold_sum import (
         _jit_gguf_moe_cold_sum_module,
         gguf_moe_cold_sum,
@@ -108,6 +112,7 @@ if _is_cuda:
         gguf_moe_vec_multi,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+    from sglang.kernels.ops.moe.moe_align import moe_align_prepare
     from sglang.kernels.ops.quantization.gguf_dequantize import (
         GGUF_DEQUANTIZE_CLASSIC_TYPES,
         GGUF_DEQUANTIZE_TYPES,
@@ -602,17 +607,20 @@ def _classic_whole_steps(qweight: torch.Tensor, qweight_type: int) -> bool:
     return (qweight.shape[-1] // type_size * block_size) % 256 == 0
 
 
+# The largest index the MoE MMQ launcher of the classic types holds.
+_CLASSIC_MMQ_MAX_INDEX = 2**31 - 1
+
+
 def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -> bool:
     """Whether the MoE MMQ kernel takes experts [E, rows, row_bytes] of a classic type
     for ``routes`` (tokens x top_k) routes: rows of whole 256-value steps, and the
     sizes its launcher's int32 offsets hold (gguf_moe_mmq.cuh: an expert's rows x row
     bytes, routes x rows)."""
     rows, row_bytes = qweight.shape[-2], qweight.shape[-1]
-    limit = 2**31 - 1
     return (
         _classic_whole_steps(qweight, qweight_type)
-        and rows * row_bytes <= limit
-        and routes <= limit // rows
+        and rows * row_bytes <= _CLASSIC_MMQ_MAX_INDEX
+        and routes <= _CLASSIC_MMQ_MAX_INDEX // rows
     )
 
 
@@ -1620,7 +1628,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         projection of the layer runs on it, and every kernel fused_moe_gguf can take
         for the layer at some batch size (moe_kernels_in_use: the vector kernels of
         both types, the multi-route vector kernel, the staged or the wide-block MMQ
-        kernel, the one-launch sum)."""
+        kernel, the one-launch sum), with the alignment that groups the routes per
+        expert in front of every kernel but the vector kernel, and the activation."""
         types = set()
         weights = []
         for name in ("w13", "w2"):
@@ -1655,34 +1664,72 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     if u == t
                 )
             )
+
+        def prepare_alignment() -> None:
+            # moe_align_block_size as fused_moe_gguf calls it, for any number of routes
+            moe_align_prepare(
+                torch.int32,
+                qweight.shape[0] + 1,
+                device_index=qweight.get_device(),
+                pad_expert_ids=True,
+            )
+
+        activation_module(dtype, fast_math=True)  # the SiLU between the projections
         if types and types <= native_mmq_types() | classic:
             for qweight_type in sorted(types):
                 _jit_gguf_moe_mmq_module(
                     dtype, qweight_type, gguf_moe_mmq_block_size(qweight_type)
                 )
+            prepare_alignment()
+        elif types and types <= MMQ_QUANT_TYPES:
+            prepare_alignment()  # the wheel's MMQ kernel, above 64 tokens
         mode = moe_kernel_mode()
         w2 = getattr(layer, "w2_qweight", None)
-        top_k = getattr(layer, "top_k", None)
         if (
             mode == "legacy"
             or len(weights) != 2
             or w2 is None
             or isinstance(w2, UninitializedParameter)
-            or not top_k
         ):
             return
         (w13_type, _), (w2_type, _) = weights
+        # a batch's load, and with it its kernel, follows from the routes of a token
+        top_k = getattr(layer, "top_k", None)
+        if not top_k:
+            if any(moe_native_kernels(qweight, w2, w13_type, w2_type, 1)):
+                logger.warning_once(
+                    f"{type(layer).__name__} has GGUF experts and no top_k: the "
+                    "kernels its batches take are not built at load, the first batch "
+                    "that takes one compiles it."
+                )
+            return
         experts = qweight.shape[0]
-        vec, mmq = moe_native_kernels(qweight, w2, w13_type, w2_type, top_k)
-        in_use = moe_kernels_in_use(
-            mode,
-            top_k,
-            experts,
-            w13_type,
-            w2_type,
-            vec,
-            mmq,
-            *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
+        served = {moe_native_kernels(qweight, w2, w13_type, w2_type, top_k)}
+        if mode == "auto":
+            # A batch of more routes than the int32 offsets of a classic type's MMQ
+            # launcher hold leaves the MMQ kernels (_classic_mmq_serves): what it takes
+            # then is built too. For IQ2_XXS and IQ2_XS, on MMQ from the load the
+            # multi-route kernel starts at, no smaller batch takes that kernel. (A
+            # kernel named by the switch has no other to fall back to.)
+            served.add(
+                moe_native_kernels(
+                    qweight, w2, w13_type, w2_type, _CLASSIC_MMQ_MAX_INDEX + 1
+                )
+            )
+        in_use = frozenset().union(
+            *(
+                moe_kernels_in_use(
+                    mode,
+                    top_k,
+                    experts,
+                    w13_type,
+                    w2_type,
+                    vec,
+                    mmq,
+                    *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
+                )
+                for vec, mmq in served
+            )
         )
         for kernel, block in sorted(in_use):
             for qweight_type in sorted(types):
@@ -1702,6 +1749,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     _jit_gguf_moe_mmq_wide_module(dtype, qweight_type, block, True)
                 elif kernel == "mmq":
                     _jit_gguf_moe_mmq_module(dtype, qweight_type, block)
+        if any(block for _, block in in_use):
+            prepare_alignment()
         if gguf_moe_cold_sum_serves(dtype, top_k):
             _jit_gguf_moe_cold_sum_module(dtype, top_k, True, False)
 
