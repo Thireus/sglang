@@ -31,7 +31,7 @@ __device__ __forceinline__ float kvalue_mxfp4(uint32_t q) {
   return static_cast<float>((q & 8) ? -m : m);  // an int, as ik's table: index 8 is +0
 }
 
-// ggml_e8m0_to_fp32_half: 2^(e - 128); e = 0 and 1 are the subnormals 2^-129 and 2^-128.
+// ggml_e8m0_to_fp32_half: 2^(e - 128); e = 0 and 1 are the subnormals 2^-128 and 2^-127.
 __device__ __forceinline__ float e8m0_half(uint32_t e) {
   return __uint_as_float(e >= 2 ? (e - 1) << 23 : (e == 1 ? 0x00400000u : 0x00200000u));
 }

@@ -3,31 +3,42 @@
 The GGUF types MXFP4 (39), NVFP4_KS (168), F8_E4M3_KS (169) and F8_E4M3_B128 (170)
 hold the same values as the checkpoints SGLang already serves with Marlin's
 weight-only kernels; only the byte layout differs. At load a GGUF layer whose
-weights are all of one of these types is repacked exactly into what the native
-method expects, and multiplied there instead of dequantising at every call:
+weights are all of one of these types is repacked into what the native method
+expects, and multiplied there instead of dequantising at every call:
 
 * MXFP4: value j of a 32-block sits in the low nibble of byte j and value j + 16 in
   the high one; the native layout keeps value 2i in the low nibble of byte i and
   value 2i + 1 in the high one. The E8M0 byte is the OCP scale as it is (GGUF's
-  ``2^(e - 128) * kvalues`` is ``2^(e - 127) * E2M1``); e = 255 (2^127 in ik, NaN
-  in E8M0) keeps the layer on the GGUF path. Dense: the MXFP4 W4A16 Marlin linear;
-  MoE: the Marlin MoE kernel production's MXFP4 experts run on.
-* NVFP4_KS: the four UE4M3 scales of a 64-block are the E4M3 block scales of 16
-  values (a scale byte with bit 7 set, or 0x7f, keeps the layer on the GGUF path),
-  the nibbles are reordered from (j, j + 8) a 16-group to (2i, 2i + 1), and the row
-  scale is applied to the output columns in fp32 (dense only; an NVFP4_KS MoE layer
-  stays on the GGUF path, whose kernels take a scale a row).
+  ``2^(e - 128) * kvalues`` is ``2^(e - 127) * E2M1``). Two kinds of block keep the
+  layer on the GGUF path: e = 255 (2^127 in ik, NaN in E8M0), and nonzero codes
+  under an e below MXFP4_MIN_EXPONENT, which the bf16 kernel does not hold.
+  Dense: the MXFP4 W4A16 Marlin linear; MoE: the Marlin MoE kernel.
+* NVFP4_KS (dense only): the four UE4M3 scales of a 64-block are the block scales of
+  16 values, the nibbles are reordered from (j, j + 8) a 16-group to (2i, 2i + 1),
+  and the row scale is applied to the output columns in fp32. The kernel reads a
+  nonzero block scale right from 2^-6 up only, and GGUF files hold smaller ones
+  (E4M3's subnormals), so every row is moved by a power of two: its largest block
+  scale into 2^8 .. 480, its row scale the other way. Both moves are exact. A row
+  whose block scales span more than 15 powers of two does not fit and keeps the
+  layer on the GGUF path, and so does a row scale that is not finite or too small to
+  move. Experts stay on the GGUF path: no native MoE kernel takes a scale a row.
 * F8_E4M3_KS: the E4M3 bytes as they are, unit channel scales, and the row scale
   applied to the output columns in fp32. F8_E4M3_B128: the E4M3 bytes and one scale
   for 128 values of a row, Marlin's FP8 group scales of 128 (held in bf16).
 
-The rounding rule of these paths (what the tests hold them to): activations in the
-layer's 16-bit dtype as on the GGUF path, every weight decoded exactly into it but
-for the scales Marlin holds in that dtype (F8_E4M3_B128 and the MoE FP8 scales:
-a relative 2^-9 at most in bf16), fp32 accumulation, the output rounded once to
-the 16-bit dtype, and once more after a row scale.
+SGLANG_GGUF_FP_NATIVE says which layers go there:
 
-SGLANG_GGUF_FP_NATIVE=none keeps every such layer on the GGUF path.
+* ``auto`` (the default): the types whose weights the native kernel holds as ik's
+  dequantiser gives them: dense MXFP4, NVFP4_KS and F8_E4M3_KS, and MXFP4 experts.
+* ``all``: also dense F8_E4M3_B128, F8_E4M3_KS experts and F8_E4M3_B128 experts,
+  whose scales Marlin holds in bf16 (a relative 2^-9 at most from the file's).
+* ``none``: every layer on the GGUF path.
+
+The rounding of these paths (what the tests hold them to): bf16 activations, as on
+the GGUF path; every weight decoded exactly into bf16 but for the scales above; fp32
+accumulation and Marlin's fp32 reduce, dense and MoE; the output rounded once to
+bf16, and once more after a row scale. A row scale applied to the output instead of
+the weights can end one bf16 step from ik's product.
 """
 
 from __future__ import annotations
@@ -44,8 +55,36 @@ SWITCH = "SGLANG_GGUF_FP_NATIVE"
 FP_TYPES = (39, 168, 169, 170)
 
 
+# The layers on the native kernels by the value of SGLANG_GGUF_FP_NATIVE (docstring).
+_SERVED = {
+    "none": {"dense": frozenset(), "moe": frozenset()},
+    "auto": {"dense": frozenset({39, 168, 169}), "moe": frozenset({39})},
+    "all": {"dense": frozenset(FP_TYPES), "moe": frozenset({39, 169, 170})},
+}
+
+# The smallest E8M0 exponent whose blocks the bf16 kernel multiplies as ik does.
+MXFP4_MIN_EXPONENT = 1
+# The block scales the NVFP4 kernel reads right with bf16 activations: zero, and
+# 2^-6 .. 480 (E4M3's normal range, with ik's 480 for 0x7f).
+NVFP4_MIN_SCALE = 2.0**-6
+
+
+def mode() -> str:
+    """SGLANG_GGUF_FP_NATIVE, checked: ``none``, ``auto`` or ``all``."""
+    value = os.environ.get(SWITCH, "").strip().lower() or "auto"
+    value = {"0": "none", "off": "none"}.get(value, value)
+    if value not in _SERVED:
+        raise ValueError(f"{SWITCH}={value!r}: one of {', '.join(_SERVED)}")
+    return value
+
+
 def enabled() -> bool:
-    return os.environ.get(SWITCH, "auto").strip().lower() not in ("none", "0", "off")
+    return mode() != "none"
+
+
+def serves(kind: str, qtype: Optional[int]) -> bool:
+    """Whether the switch puts a ``kind`` ("dense" or "moe") layer of ``qtype`` here."""
+    return qtype in _SERVED[mode()][kind]
 
 
 # ------------------------------------------------------------------ repacks
@@ -72,16 +111,50 @@ def mxfp4_to_native(rows: torch.Tensor, k: int):
     return _pair_nibbles(v).reshape(lead + (k // 2,)), b[..., 0].contiguous()
 
 
+def _pow2(p: torch.Tensor) -> torch.Tensor:
+    """2^p as float32, exact, for int ``p`` in -126 .. 127."""
+    return ((p.to(torch.int32) + 127) << 23).view(torch.float32)
+
+
+def _ue4m3(b: torch.Tensor) -> torch.Tensor:
+    """UE4M3 bytes -> float32 as ik reads them: bit 7 ignored, 0x7f is 480."""
+    c = torch.arange(256, dtype=torch.int32, device=b.device) & 0x7F
+    e, m = c >> 3, (c & 7).float()
+    table = torch.where(e > 0, (1 + m / 8) * _pow2(e - 7), m / 512)
+    return table[b.long()]
+
+
+def nvfp4_row_scales(codes: torch.Tensor, rs: torch.Tensor):
+    """(block scales, row scales, fits) of NVFP4_KS rows in the kernel's range.
+
+    ``codes`` uint8 [..., blocks] are the UE4M3 bytes of a row and ``rs`` float32 [...]
+    its row scale. A power of two a row moves the largest block scale into 2^8 .. 480
+    and leaves every product (row scale) x (block scale) as it is. ``fits`` [...] is
+    False where that is not exact or a nonzero scale stays below NVFP4_MIN_SCALE.
+    """
+    s = _ue4m3(codes)
+    top = s.amax(-1)
+    # top = f * 2^e with f in 0.5 .. 0.9375; 480 is 0.9375 * 2^9
+    p = torch.where(top > 0, 9 - torch.frexp(top)[1], 0)
+    s = s * _pow2(p)[..., None]
+    moved = rs * _pow2(-p)
+    low = torch.where(s > 0, s, NVFP4_MIN_SCALE).amin(-1)
+    fits = (low >= NVFP4_MIN_SCALE) & torch.isfinite(rs) & (moved * _pow2(p) == rs)
+    return s, moved, fits
+
+
 def nvfp4_ks_to_native(rows: torch.Tensor, k: int):
-    """NVFP4_KS rows uint8 [..., 4 + k / 64 * 36] -> (weight uint8 [..., k / 2],
-    E4M3 block scales uint8 [..., k / 16], row scale float32 [...])."""
+    """NVFP4_KS rows uint8 [..., 4 + k / 64 * 36] -> (weight uint8 [..., k / 2], block
+    scales float32 [..., k / 16], row scale float32 [...]), the scales moved by
+    ``nvfp4_row_scales``."""
     lead = _lead(rows)
     rs = _f32(rows[..., :4])
     b = rows[..., 4:].reshape(lead + (k // 64, 36))
     qs = b[..., 4:].reshape(lead + (k // 64, 4, 8))
     v = torch.cat([qs & 0xF, qs >> 4], dim=-1)  # a 16-group: values 0..7, then 8..15
     w = _pair_nibbles(v).reshape(lead + (k // 2,))
-    return w, b[..., :4].reshape(lead + (k // 16,)).contiguous(), rs
+    s, rs, _ = nvfp4_row_scales(b[..., :4].reshape(lead + (k // 16,)), rs)
+    return w, s, rs
 
 
 def f8_ks_to_native(rows: torch.Tensor, k: int):
@@ -98,16 +171,37 @@ def f8_b128_to_native(rows: torch.Tensor, k: int):
 
 def _why_not(qtype: int, rows: torch.Tensor, k: int) -> Optional[str]:
     """Why these rows cannot take the native path exactly, or None."""
+    lead = _lead(rows)
     if qtype == 39:
-        e = rows.reshape(_lead(rows) + (k // 32, 17))[..., 0]
+        b = rows.reshape(lead + (k // 32, 17))
+        e = b[..., 0]
         if bool((e == 255).any()):
             return "an E8M0 exponent of 255 (2^127 in GGUF, NaN in E8M0)"
-    elif qtype == 168:
-        s = rows[..., 4:].reshape(_lead(rows) + (k // 64, 36))[..., :4]
-        if bool(((s & 0x80) != 0).any() or (s == 0x7F).any()):
+        # an all-zero block, which ik's quantiser writes with exponent 0, is exact
+        small = b[e < MXFP4_MIN_EXPONENT]
+        n = int(((small[:, 1:] & 0x77) != 0).any(-1).sum())
+        if n:
             return (
-                "UE4M3 scale bytes with bit 7 set or 0x7f, which E4M3 reads otherwise"
+                f"{n} blocks of nonzero codes under an E8M0 exponent below "
+                f"{MXFP4_MIN_EXPONENT}, which bf16 does not hold"
             )
+    elif qtype == 168:
+        codes = rows[..., 4:].reshape(lead + (k // 64, 36))[..., :4]
+        rs = _f32(rows[..., :4])
+        fits = nvfp4_row_scales(codes.reshape(lead + (k // 16,)), rs)[2]
+        if not bool(fits.all()):
+            return (
+                f"{int((~fits).sum())} of {fits.numel()} rows do not fit the kernel: "
+                f"block scales over more than 15 powers of two, or a row scale that "
+                f"is not finite or cannot be moved exactly"
+            )
+    elif qtype == 169:
+        if not bool(torch.isfinite(_f32(rows[..., :4])).all()):
+            return "a row scale that is not finite"
+    elif qtype == 170:
+        s = _f32(rows.reshape(lead + (k // 128, 132))[..., :4])
+        if not bool(torch.isfinite(s.to(torch.bfloat16)).all()):
+            return "a block scale that is not finite in bf16"
     return None
 
 
@@ -134,7 +228,7 @@ class NativeDense:
             M4.prepare_mxfp4_layer_for_marlin(h)
         elif qtype == 168:
             w, s, rs = nvfp4_ks_to_native(rows, k)
-            h.weight, h.weight_scale = w, s.view(torch.float8_e4m3fn)
+            h.weight, h.weight_scale = w, s
             h.weight_global_scale = torch.ones(
                 (), dtype=torch.float32, device=rows.device
             )
@@ -202,25 +296,28 @@ def _dense_type(layer) -> Optional[int]:
 def attach_dense(layer, dtype: torch.dtype) -> bool:
     """Move a GGUF dense layer of one FP type onto Marlin (``layer.gguf_native``).
 
-    Returns False, leaving the layer as it is, when the switch is off, the layer is
-    not all of one FP type, the rows cannot be taken exactly, or the native helpers
-    refuse its shape or GPU.
+    Returns False, leaving the layer as it is, when the layer is not all of one FP
+    type, the switch leaves that type on the GGUF path, the rows cannot be taken
+    exactly, or the native helpers refuse its shape or GPU.
     """
     from torch.nn.parameter import UninitializedParameter
 
     qweight = getattr(layer, "qweight", None)
-    if not enabled() or qweight is None or isinstance(qweight, UninitializedParameter):
+    if qweight is None or isinstance(qweight, UninitializedParameter):
         return False
     qtype = _dense_type(layer)
-    if qtype not in FP_TYPES or not qweight.is_cuda or qweight.dim() != 2:
+    if qtype not in FP_TYPES or not serves("dense", qtype):
+        return False
+    if not qweight.is_cuda or qweight.dim() != 2:
         return False
     from sglang.kernels.ops.quantization.gguf_dequantize import gguf_dequantize_columns
 
     try:
         k = gguf_dequantize_columns(qtype, qweight.shape[-1])
         why = _why_not(qtype, qweight, k)
-        if why is None and qtype == 39 and dtype != torch.bfloat16:
-            why = "the MXFP4 Marlin linear takes bf16 activations only"
+        if why is None and dtype != torch.bfloat16:
+            # MXFP4 has no fp16 kernel; the products before a row scale pass fp16's range
+            why = f"the native path takes bf16 activations only, not {dtype}"
         if why is None:
             native = NativeDense(qtype, qweight.data, k, dtype)
     except Exception as e:  # a shape or GPU the native helpers refuse
@@ -288,6 +385,7 @@ class NativeMoE:
             gating_output=x.new_empty((x.shape[0], 0)),
             topk_weights=topk_weights, topk_ids=topk_ids,
             workspace=None, num_bits=self.num_bits, quant_type_id=self.quant_type_id,
+            use_atomic_add=False,  # the fp32 reduce, as the dense layers
         )  # fmt: skip
         return out[..., : self.hidden] if out.shape[-1] != self.hidden else out
 
@@ -298,7 +396,7 @@ def attach_moe(layer, dtype: torch.dtype = torch.bfloat16) -> bool:
     from torch.nn.parameter import UninitializedParameter
 
     w13, w2 = getattr(layer, "w13_qweight", None), getattr(layer, "w2_qweight", None)
-    if not enabled() or w13 is None or w2 is None:
+    if w13 is None or w2 is None:
         return False
     if isinstance(w13, UninitializedParameter) or isinstance(
         w2, UninitializedParameter
@@ -306,7 +404,9 @@ def attach_moe(layer, dtype: torch.dtype = torch.bfloat16) -> bool:
         return False
     t13 = int(getattr(layer.w13_qweight_type, "weight_type", 0))
     t2 = int(getattr(layer.w2_qweight_type, "weight_type", 0))
-    if t13 != t2 or t13 not in (39, 169, 170) or not w13.is_cuda or w13.dim() != 3:
+    if t13 != t2 or t13 not in FP_TYPES or not serves("moe", t13):
+        return False
+    if not w13.is_cuda or w13.dim() != 3:
         return False
     cfg = getattr(layer, "moe_runner_config", None)
     if cfg is not None and (
