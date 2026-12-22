@@ -56,7 +56,11 @@ if _is_cuda:
         ggml_mul_mat_vec_a8,
     )
 
-    from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
+    from sglang.kernels.ops.activation.activation import (
+        activation_module,
+        gelu_and_mul,
+        silu_and_mul,
+    )
     from sglang.kernels.ops.moe.gguf_moe_cold_sum import (
         _jit_gguf_moe_cold_sum_module,
         gguf_moe_cold_sum,
@@ -108,6 +112,7 @@ if _is_cuda:
         gguf_moe_vec_multi,
     )
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+    from sglang.kernels.ops.moe.moe_align import moe_align_prepare
     from sglang.kernels.ops.quantization.gguf_dequantize import (
         GGUF_DEQUANTIZE_CLASSIC_TYPES,
         GGUF_DEQUANTIZE_TYPES,
@@ -1620,7 +1625,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         projection of the layer runs on it, and every kernel fused_moe_gguf can take
         for the layer at some batch size (moe_kernels_in_use: the vector kernels of
         both types, the multi-route vector kernel, the staged or the wide-block MMQ
-        kernel, the one-launch sum)."""
+        kernel, the one-launch sum), with the alignment that groups the routes per
+        expert in front of every kernel but the vector kernel, and the activation."""
         types = set()
         weights = []
         for name in ("w13", "w2"):
@@ -1655,11 +1661,25 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     if u == t
                 )
             )
+
+        def prepare_alignment() -> None:
+            # moe_align_block_size as fused_moe_gguf calls it, for any number of routes
+            moe_align_prepare(
+                torch.int32,
+                qweight.shape[0] + 1,
+                device_index=qweight.get_device(),
+                pad_expert_ids=True,
+            )
+
+        activation_module(dtype, fast_math=True)  # the SiLU between the projections
         if types and types <= native_mmq_types() | classic:
             for qweight_type in sorted(types):
                 _jit_gguf_moe_mmq_module(
                     dtype, qweight_type, gguf_moe_mmq_block_size(qweight_type)
                 )
+            prepare_alignment()
+        elif types and types <= MMQ_QUANT_TYPES:
+            prepare_alignment()  # the wheel's MMQ kernel, above 64 tokens
         mode = moe_kernel_mode()
         w2 = getattr(layer, "w2_qweight", None)
         top_k = getattr(layer, "top_k", None)
@@ -1702,6 +1722,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     _jit_gguf_moe_mmq_wide_module(dtype, qweight_type, block, True)
                 elif kernel == "mmq":
                     _jit_gguf_moe_mmq_module(dtype, qweight_type, block)
+        if any(block for _, block in in_use):
+            prepare_alignment()
         if gguf_moe_cold_sum_serves(dtype, top_k):
             _jit_gguf_moe_cold_sum_module(dtype, top_k, True, False)
 
