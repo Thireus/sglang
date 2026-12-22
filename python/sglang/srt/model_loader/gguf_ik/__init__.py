@@ -115,6 +115,10 @@ def served_type(tensor):
             f"blocks of the trellis types, which SGLang's dequantiser does not "
             f"read (it reads whole blocks of {QK_K})."
         )
+    if t.name in ROW_GROUPS:
+        from sglang.srt.model_loader.gguf_ik.rowgroups import check_row_groups
+
+        check_row_groups(t, tensor.name, tensor.shape)
     return st
 
 

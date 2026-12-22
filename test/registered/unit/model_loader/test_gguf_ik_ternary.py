@@ -406,6 +406,48 @@ class TestFiles(CustomTestCase):
             self.assertEqual(int(got[base + ".qweight_type"]), 135)
             np.testing.assert_array_equal(got[base + ".qweight"].numpy(), served[x])
 
+    def test_16_row_groups_refused_by_name_before_any_weight(self):
+        rs, rng = T.row_size, np.random.default_rng(7)
+
+        def raw(n):
+            return rng.integers(0, 256, n, dtype=np.uint8).tobytes()
+
+        cases = [
+            ("Q8_K_R16", (256, 8), 397, 8 * rs(397, 256), "8 rows of 256 values"),
+            ("Q8_K_R16", (256, 24, 2), 397, 48 * rs(397, 256), "24 rows of 256"),
+            ("IQ3_KS_R16", (256, 8), 346, 8 * rs(346, 256), "8 rows of 256 values"),
+            ("IQ3_KS_R16", (288, 16), 346, 16 * rs(346, 288), "blocks of 256 values"),
+        ]
+        names = {
+            "blk.0.attn_k.weight": "k.weight",
+            "blk.0.attn_q.weight": "q.weight",
+        }
+        for tname, ne, tid, n, msg in cases:
+            with self.subTest(tname=tname, ne=ne):
+                write_gguf(
+                    self.p("g.gguf"),
+                    [
+                        ("blk.0.attn_k.weight", (32, 2), 8, raw(2 * 34)),
+                        ("blk.0.attn_q.weight", ne, tid, raw(n)),
+                    ],
+                )
+                seen = []
+                with self.assertRaisesRegex(
+                    GGMLTypeError,
+                    rf"blk\.0\.attn_q\.weight: type {tname} .*groups of 16,.*{msg}",
+                ):
+                    for name, _ in gguf_quant_weights_iterator(self.p("g.gguf"), names):
+                        seen.append(name)
+                # refused in the first pass, before any weight is handed over
+                self.assertEqual(seen, ["k.qweight_type"])
+        for ne in ((256, 16), (512, 32, 2)):
+            for tid in (346, 397):
+                n = int(np.prod(ne[1:])) * rs(tid, ne[0])
+                write_gguf(self.p("ok.gguf"), [("a.weight", ne, tid, raw(n))])
+                (a,) = IkGGUFReader(self.p("ok.gguf")).tensors
+                self.assertIs(served_type(a), T.BY_ID[tid])
+                self.assertEqual(served_tensor(a)[1].shape, a.data.shape)
+
     def test_prism_files_refused_without_the_rotations(self):
         import importlib.util
 
