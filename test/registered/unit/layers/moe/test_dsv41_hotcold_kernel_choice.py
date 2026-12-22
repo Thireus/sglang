@@ -185,6 +185,74 @@ class TestColdKernelChoice(CustomTestCase):
             self.assertEqual(hc.cold_dequant_types(133, 151), {151})
             self.assertEqual(hc.cold_dequant_types(133, 22), frozenset())
 
+    def test_the_classic_types(self):
+        """ggml's classic types: the vector kernel up to the MMQ threshold, the MoE MMQ
+        kernel's classic build above it where the GGUF model path runs them on it
+        (classic_mmq_types: sm_80 or newer, not SGLANG_GGUF_CLASSIC_MMQ=legacy nor
+        SGLANG_GGUF_NATIVE_TYPES=none), the vector kernel at every size otherwise and in
+        the cold tier's legacy mode; no other type's choice moves."""
+        from sglang.kernels.ops.moe.gguf_moe_mmq import (
+            GGUF_MOE_MMQ_CLASSIC_TYPES,
+            GGUF_MOE_MMQ_TYPES,
+        )
+        from sglang.srt.layers.quantization import gguf as gguf_layer
+
+        classic = sorted(GGUF_MOE_MMQ_CLASSIC_TYPES)
+        self.assertEqual(len(classic), 18)
+
+        def sel(n, qtype, served, **kv):
+            # the real _mmq_types over the GGUF path's answer (sm_80+: every classic
+            # type and IQ2_S; else none)
+            with (
+                _env(**kv),
+                patch.object(gguf_layer, "classic_mmq_types", lambda: served),
+            ):
+                return hc.select_cold_kernel(n, qtype, qtype)
+
+        mma = frozenset(classic) | {22}
+        for qtype in classic:
+            self.assertEqual({sel(n, qtype, mma) for n in (1, 6, 54, 64)}, {"vec"})
+            self.assertEqual({sel(n, qtype, mma) for n in (65, 2048)}, {"mmq"})
+            # below sm_80, SGLANG_GGUF_CLASSIC_MMQ=legacy or NATIVE_TYPES=none: none served
+            self.assertEqual(
+                {sel(n, qtype, frozenset()) for n in (1, 65, 4096)}, {"vec"}
+            )
+            legacy = dict(SGLANG_HOTCOLD_COLD_KERNEL="legacy")
+            self.assertEqual(
+                {sel(n, qtype, mma, **legacy) for n in (1, 65, 4096)}, {"vec"}
+            )
+            with self.assertRaises(RuntimeError):
+                sel(6, qtype, mma, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            self.assertEqual(hc.cold_dequant_types(qtype, qtype), frozenset())
+            # a classic type never takes IQ2_S's wide, staged or float builds
+            self.assertEqual(hc.select_mmq_wide(2048, qtype, qtype), 0)
+            self.assertEqual(hc.select_mmq_staged(2048, qtype, qtype), 0)
+        # the GGUF path's own switches, through classic_mmq_types on an sm_80+ stand-in
+        with (
+            patch.object(gguf_layer, "_CLASSIC_MMQ_TYPES", mma),
+            patch.object(gguf_layer, "_mma_capable", lambda: True),
+        ):
+            with _env():
+                self.assertEqual(hc._classic_cold_mmq_types(), frozenset(classic))
+            for kv in (
+                dict(SGLANG_GGUF_CLASSIC_MMQ="legacy"),
+                dict(SGLANG_GGUF_NATIVE_TYPES="none"),
+            ):
+                with _env(**kv):
+                    self.assertEqual(hc._classic_cold_mmq_types(), frozenset())
+        # IQ2_S and the ik types keep their choice whatever the classic answer
+        for served in (mma, frozenset()):
+            self.assertEqual(sel(2048, 22, served), "mmq")
+            self.assertEqual(sel(6, 22, served), "vecm")
+            self.assertEqual(sel(2048, 144, served), "mmq")
+            self.assertEqual(
+                sel(2048, 22, served, SGLANG_HOTCOLD_COLD_KERNEL="legacy"), "mmq"
+            )
+        with _env(), patch.object(gguf_layer, "classic_mmq_types", lambda: mma):
+            self.assertEqual(
+                hc._mmq_types(), frozenset(GGUF_MOE_MMQ_TYPES) | set(classic)
+            )
+
     def test_the_ik_types_with_kernels_of_their_own(self):
         """IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ2_KT, IQ3_KT, IQ1_KT: the
         vector kernel up to the MMQ threshold and MMQ above; a type

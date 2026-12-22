@@ -121,6 +121,27 @@ class TestManifestRules(CustomTestCase):
             self.assertEqual(m.row_bytes["w1"], cold_row_bytes(w13, HID))
             self.assertEqual(m.row_bytes["w2"], cold_row_bytes(w2, INTER))
 
+    def test_the_classic_cold_types_parse(self):
+        """Each of ggml's classic types as the cold type of both tensors, and two side
+        by side: whole blocks a row, no header (DeepSeek-V4.1-Flash's widths too)."""
+        per256 = {2: 144, 3: 160, 6: 176, 7: 192, 8: 272, 10: 84, 11: 110, 12: 144}
+        per256.update({13: 176, 14: 210, 16: 66, 17: 74, 18: 98, 19: 50, 20: 144})
+        per256.update({21: 110, 23: 136, 29: 56})
+        for t, size in per256.items():
+            self.assertEqual(cold_row_bytes(t, 5120), 20 * size)
+            self.assertEqual(cold_row_bytes(t, 2304), 9 * size)
+        for w13, w2 in [(t, t) for t in per256] + [(23, 21), (12, 22), (22, 14)]:
+            raw = copy.deepcopy(self.good)
+            raw["cold_quant"]["ggml_type"].update(w1=w13, w3=w13, w2=w2)
+            raw["cold_quant"]["row_bytes"].update(
+                w1=cold_row_bytes(w13, HID),
+                w3=cold_row_bytes(w13, HID),
+                w2=cold_row_bytes(w2, INTER),
+            )
+            m = parse(raw)
+            self.assertEqual((m.w13_type, m.w2_type), (w13, w2))
+            self.assertEqual(m.row_bytes["w2"], per256[w2] if w2 != 22 else 82)
+
     def test_row_bytes_match_ggml_row_size(self):
         # DeepSeek-V4.1-Flash's widths: hidden 5120, moe_intermediate 2304.
         self.assertEqual(cold_row_bytes(22, 5120), 1640)
@@ -164,7 +185,7 @@ class TestManifestRules(CustomTestCase):
         self.assertEqual(cold_row_bytes(158, 5120), 1124)
         self.assertEqual(cold_row_bytes(158, 2304), 508)
         with self.assertRaises(HotColdManifestError):
-            cold_row_bytes(23, 5120)
+            cold_row_bytes(1, 5120)  # F16: not a cold type
         with self.assertRaises(HotColdManifestError):
             cold_row_bytes(22, 64)
 
@@ -193,7 +214,7 @@ class TestManifestRules(CustomTestCase):
             ),
             "forced_hot": lambda r: r["layers"]["0"].update(forced_hot=[1]),
             "n_routed_experts": lambda r: r.update(n_routed_experts=16),
-            "ggml_type.w1": lambda r: r["cold_quant"]["ggml_type"].update(w1=23),
+            "ggml_type.w1": lambda r: r["cold_quant"]["ggml_type"].update(w1=1),
             "outside [0, 2)": lambda r: r["layers"].update({"5": r["layers"]["0"]}),
             "format": lambda r: r.update(format="dsv41-hotcold/0"),
             "at least one": lambda r: r["layers"]["0"].update(
