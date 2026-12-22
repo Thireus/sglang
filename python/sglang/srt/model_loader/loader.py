@@ -3492,6 +3492,16 @@ class GGUFModelLoader(BaseModelLoader):
                 )
 
                 transform = get_gguf_weight_transform(model_config.hf_config)
+                # weights stored Hadamard-rotated (prism.hadamard.*): read and
+                # checked before any weight moves
+                from sglang.srt.model_loader import gguf_hadamard
+
+                prism = gguf_hadamard.prepare(
+                    local_model_path,
+                    model_config.hf_config,
+                    gguf_weights_map,
+                    transform,
+                )
                 _load_validated_weights(
                     model,
                     self._get_weights_iterator(
@@ -3503,6 +3513,9 @@ class GGUFModelLoader(BaseModelLoader):
             finish_loading = getattr(transform, "finish_loading", None)
             if finish_loading is not None:
                 finish_loading(model)
+            if not plain_dflash and prism is not None:
+                # the layers of rotated weights rotate their input
+                prism.attach(model, target_device)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)

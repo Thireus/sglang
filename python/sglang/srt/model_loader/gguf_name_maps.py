@@ -437,6 +437,11 @@ class Qwen3_5GGUFWeightTransform:
 
         if ".linear_attn.out_proj." in name:
             self._count("out_proj")
+            from sglang.srt.model_loader.gguf_hadamard import keep_rotated_out_proj
+
+            kept = keep_rotated_out_proj(self, name, tensor)
+            if kept is not None:
+                return kept
             return self._permute_columns(name, tensor, weight_type)
 
         return tensor

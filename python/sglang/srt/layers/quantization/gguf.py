@@ -1221,6 +1221,10 @@ class GGUFLinearMethod(LinearMethodBase):
             # the input is gathered into that order instead.
             x = x.index_select(-1, input_index)
         shard_id = layer.qweight.shard_id
+        rotation = getattr(layer, "gguf_hadamard", None)
+        if rotation is not None:
+            # weights stored Hadamard-rotated (prism.hadamard): rotate the input
+            x = rotation.rotate_input(x)
 
         merged_type = getattr(layer, "gguf_merged_type", None)
         if merged_type is not None:
@@ -1412,6 +1416,12 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
         qweight = layer.qweight
         qweight_type = layer.qweight_type.weight_type
         hidden_size = qweight.tensor_shape[1]
+        rotation = getattr(layer, "gguf_hadamard", None)
+        if rotation is not None:
+            # rows stored Hadamard-rotated (prism.hadamard): looked up in fp32
+            # and turned back
+            rows = rotation.lookup(x, qweight, qweight_type, hidden_size)
+            return rotation.unrotate_rows(rows).to(self.params_dtype)
 
         return apply_gguf_embedding(
             x, qweight, qweight_type, hidden_size, dtype=self.params_dtype
