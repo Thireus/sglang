@@ -297,6 +297,11 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
+from sglang.srt.managers.scheduler_components.decode_turns import (
+    PrefillDecodeTurns,
+    build_decode_turns,
+    read_decode_turn_tokens,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -604,6 +609,9 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    # SGLANG_PREFILL_DECODE_TURN_TOKENS (init_decode_turns); None: prefill first.
+    # A class-level default, so stub schedulers built via __new__ read None.
+    decode_turns: Optional[PrefillDecodeTurns] = None
 
     def __init__(
         self,
@@ -1704,6 +1712,41 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        )
+        self.init_decode_turns()
+
+    def init_decode_turns(self) -> None:
+        """Build the decode turns from the launch (SGLANG_PREFILL_DECODE_TURN_TOKENS)."""
+        self.decode_turns = None
+        budget_tokens = read_decode_turn_tokens()
+        if budget_tokens == 0:
+            return
+        self.decode_turns = build_decode_turns(
+            budget_tokens,
+            require_mlp_sync=self.require_mlp_sync,
+            is_mixed_chunk=self.is_mixed_chunk,
+            disaggregated=self.disaggregation_mode != DisaggregationMode.NULL,
+            prefill_decode_interval=self.prefill_decode_interval > 0,
+        )
+
+    def _decode_turn_slot(self) -> int:
+        """The running batch this round serves: the pipeline's micro-batch, else 0."""
+        for slot, batch in enumerate(getattr(self, "running_mbs", ())):
+            if batch is self.running_batch:
+                return slot
+        return 0
+
+    def _decode_turn_due(self, running_batch: ScheduleBatch) -> bool:
+        """Whether this round decodes ``running_batch`` before any prefill."""
+        turns = self.decode_turns
+        if turns is None:
+            return False
+        return turns.due(
+            self._decode_turn_slot(),
+            decodes=not running_batch.is_empty() and not running_batch.is_prefill_only,
+            prefill_pending=self.chunked_req is not None or len(self.waiting_queue) > 0,
+            prefill_tokens=self.processed_tokens_counter,
+            num_slots=getattr(self, "pp_loop_size", 1),
         )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
@@ -5268,6 +5311,9 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
+        elif self._decode_turn_due(running_batch):
+            # The running batch decodes this round; the prefill waits one round.
+            new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
@@ -5298,6 +5344,10 @@ class Scheduler(
                     if decode_batch is not None and not decode_batch.is_empty()
                     else None
                 )
+                if ret is not None and self.decode_turns is not None:
+                    self.decode_turns.note_decode(
+                        self._decode_turn_slot(), self.processed_tokens_counter
+                    )
             else:
                 ret = None
 
