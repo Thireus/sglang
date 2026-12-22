@@ -37,7 +37,7 @@ register_cuda_ci(est_time=300, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, EXPERTS = 1024, 512, 32
 IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K, IQ4_XS, Q8_0 = 144, 138, 153, 229, 12, 23, 8
-IQ2_XS = 17
+IQ2_XS, IQ4_KT = 17, 155
 TYPES = (IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K, IQ4_XS)
 TOKENS = (1, 3, 16, 64, 65, 512)
 BATCHED = ("mmq", "wide", "staged")
@@ -108,6 +108,9 @@ class TestSelectMoeKernel(CustomTestCase):
         self.assertEqual(self._select(32, types=(IQ4_XS, IQ3_K)), ("vecm", 4))
         self.assertEqual(self._select(64, types=(IQ4_KS, IQ4_KS)), ("vecm", 4))
         self.assertEqual(self._select(128, types=(IQ4_KS, IQ4_KS)), ("staged", 64))
+        # IQ4_KT: 2.4
+        self.assertEqual(self._select(76, types=(IQ4_KT, IQ4_KT)), ("vecm", 4))
+        self.assertEqual(self._select(77, types=(IQ4_KT, IQ4_KT)), ("staged", 64))
         self.assertEqual(self._select(16, types=(IQ2_XS, IQ2_XS)), ("staged", 64))
         self.assertEqual(self._select(15, types=(IQ2_XS, IQ2_XS)), ("vec", 0))
         self.assertEqual(layer.moe_mmq_min_load(IQ4_XS, IQ3_K), 2.0)
@@ -173,7 +176,8 @@ class TestSelectMoeKernel(CustomTestCase):
         self.assertEqual(in_use("legacy"), {("vec", 0), ("mmq", 16)})
         self.assertEqual(in_use("staged"), {("staged", 64)})
         # what a brute-force walk over the batch sizes finds
-        for types in ((IQ3_K, IQ3_K), (Q8_0, Q8_0), (IQ1_M_R4, IQ1_M_R4)):
+        for qtype in (IQ3_K, Q8_0, IQ1_M_R4, IQ4_KT):
+            types = (qtype, qtype)
             for experts, top_k in ((256, 8), (128, 8), (384, 6), (60, 4), (8, 2)):
                 walk = {
                     self._select(t, top_k=top_k, experts=experts, types=types)
