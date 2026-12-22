@@ -2400,6 +2400,14 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # DeepSeek-V4 / V4.1: encode only the pieces of a prompt not encoded before, and
+    # convert Messages requests off the event loop (prompt_piece_cache.py).
+    SGLANG_PROMPT_PIECE_CACHE = EnvBool(False)
+    # Memory of the kept ids, per server process: 128 MB hold some 25 million tokens
+    # of agent conversations.
+    SGLANG_PROMPT_PIECE_CACHE_MB = EnvInt(128)
+    # Share of the requests that are also encoded whole and compared (0 to 1).
+    SGLANG_PROMPT_PIECE_CACHE_VERIFY = EnvFloat(0.0)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
