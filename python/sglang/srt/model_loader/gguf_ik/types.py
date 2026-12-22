@@ -286,6 +286,12 @@ GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
 
+# The Gyro trellis types have such kernels too, and are not cold types: no quantiser
+# but their maker's writes them.
+_GYRO_NATIVE_IDS = frozenset({162, 163, 164, 165, 166, 167})
+GGUF_ONLY_NATIVE_IDS |= _GYRO_NATIVE_IDS
+GGUF_NATIVE_IDS |= _GYRO_NATIVE_IDS
+
 # The nibble trellis types. A row is a float scale, one byte of block scale for
 # every block of 128 values, two bytes and the padding to 4 bytes, then the codes
 # (ggml_row_size); a block's scale byte is counted in its type_size but stored in

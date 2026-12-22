@@ -97,6 +97,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
 from sglang.srt.model_loader.gguf_ik import types as T
 from sglang.srt.model_loader.gguf_ik.rowgroups import split_row_groups
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.ggml_quant_reference_tq import gyro_int8_weights
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=600, stage="nightly", runner_config="1-gpu-large")
@@ -126,6 +127,11 @@ GGUF_ONLY = (219, 229, 399)  # IQ1_S_R4, IQ1_M_R4, Q8_K_R8
 TERNARY = (135, 134)
 GGUF_ONLY += TERNARY
 EXACT_EIGHTHS = (219, 229)
+# and the Gyro trellis types TQK6, TQK7, TQ2_T, TQP5, TQP6 and TQP7. Their kernels read ik's int8
+# copy of the codebook of halves the dequantiser reads, with one scale for the whole table that
+# is no power of two: no input makes their products exact (test_gguf_moe_tq.py has their values).
+GYRO = (162, 163, 164, 165, 166, 167)
+GGUF_ONLY += GYRO
 TYPES += GGUF_ONLY
 TOKENS = (1, 6, 18, 54, 2048)
 # (K, N): one block and one row, one block and a height off the 128-row MMQ tile,
@@ -183,7 +189,7 @@ def packed_rows(qtype, shape, k, gen, exact=False):
     else:
         # a value of these rows times its scale reaches 16,000: smaller row scales there
         lo, hi = (1e-5, 1e-4) if meta == 4 else (1e-4, 1e-3)
-        if qtype in TERNARY:
+        if qtype in TERNARY + GYRO:
             lo, hi = 1e-2, 1e-1
         u = torch.rand(count, generator=gen, device="cuda")
         d = torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
@@ -248,7 +254,9 @@ def iq6k_decode(w, values):
 
 def kernel_weights(w, qtype, dtype=torch.float32):
     """The weights the matmul kernels multiply: the dequantise kernel's, except for
-    IQ6_K, whose kernels read ik's int8 table (the module docstring)."""
+    IQ6_K and the Gyro types, whose kernels read ik's int8 tables."""
+    if qtype in GYRO:
+        return gyro_int8_weights(w, qtype).to(dtype)
     if qtype != IQ6_K:
         return dequant(w, qtype, dtype)
     return iq6k_decode(w, _iq6k_tables()[1]).to(dtype)
@@ -392,7 +400,7 @@ class TestGgufMoeIkNative(CustomTestCase):
         """Both kernels give the exact result, bit for bit, in fp32 and bf16."""
         gen = torch.Generator(device="cuda").manual_seed(156)
         unit = EXACT_WEIGHT_SCALE * EXACT_ACT_SCALE
-        for qtype in TYPES:
+        for qtype in (t for t in TYPES if t not in GYRO):
             checked = exact = 0
             for k, n in SHAPES:
                 w = packed_rows(qtype, (EXPERTS, n), k, gen, exact=True)
@@ -583,7 +591,7 @@ class TestGgufMoeIkNative(CustomTestCase):
         rng = np.random.default_rng(159)
         x = rng.standard_normal((96, 1024)).astype(np.float32) * 0.05
         x[rng.random(x.shape) < 0.3] = 0.0
-        for qtype in TYPES:
+        for qtype in (t for t in TYPES if t not in GYRO):  # ik cannot quantise to these
             packed = lib.quantize(qtype, x)
             if (
                 T.by_id(qtype).name in T.ROW_GROUPS

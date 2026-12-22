@@ -312,6 +312,14 @@ _NATIVE_VEC_DEFAULT_MAX_ROWS = {
     152: 4,
     153: 4,
     154: 4,
+    # the Gyro trellis types, on the gate / up and down matrices of the same model (RTX PRO
+    # 6000 Blackwell): 3 rows 0.07 to 0.08 ms on either kernel, 4 rows 0.09 against 0.08
+    162: 3,
+    163: 3,
+    164: 3,
+    165: 3,
+    166: 3,
+    167: 3,
     155: 4,
     156: 3,
     157: 3,
@@ -757,6 +765,15 @@ _MOE_MMQ_MIN_LOAD = {
     int(WeightType.Q5_0): 4.0,
     int(WeightType.Q8_0): 4.0,
     133: 4.0,  # Q6_0
+    # the Gyro trellis types (RTX PRO 6000 Blackwell, 128 and 256 experts): the
+    # multi-route kernel is 1 to 8 % faster at 2 routes per expert, the staged one 1.4
+    # to 1.5 times as fast at 4
+    162: 4.0,  # TQK6
+    163: 4.0,  # TQK7
+    164: 4.0,  # TQ2_T
+    165: 4.0,  # TQP5
+    166: 4.0,  # TQP6
+    167: 4.0,  # TQP7
     135: 4.0,  # IQ2_BN
     144: 4.0,  # IQ4_KS
     399: 4.0,  # Q8_K_R8

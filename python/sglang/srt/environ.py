@@ -2511,6 +2511,10 @@ class Envs:
     # types too. IQ6_K's kernels multiply ik's int8 value table, its dequantise path
     # the unrounded cubic of ik's dequantiser: the two differ by that rounding as well.
     # Q6_0 and Q8_KV, the scalar types, are such types too (rows of whole 256 values).
+    # The Gyro trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 are too. Their kernels
+    # multiply ik's int8 copy of their codebook, as ik's own GPU backend does, and their
+    # dequantise path reads its fp16 values: the copy is 0.85 % off, which adds less than
+    # 1 % to the error their quantisation leaves in a product.
     # The row-group formats IQ1_S_R4, IQ1_M_R4 and Q8_K_R8 are such types in a dense layer
     # and an all-GGUF MoE layer (on the rows the loader regroups), not in a cold tier.
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.

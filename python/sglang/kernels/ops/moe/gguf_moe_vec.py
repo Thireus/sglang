@@ -43,6 +43,13 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     156: (2, 102, 2),  # IQ3_KS
     157: (2, 86, 2),  # IQ2_KL
     158: (4, 56, 4),  # IQ1_KT
+    # the Gyro trellis types: two blocks of 128 values, a half scale at the start of each
+    162: (0, 52, 4),  # TQK6
+    163: (0, 60, 4),  # TQK7
+    164: (0, 68, 4),  # TQ2_T
+    165: (0, 84, 4),  # TQP5
+    166: (0, 100, 4),  # TQP6
+    167: (0, 116, 4),  # TQP7
     # the scalar types: eight 26-byte blocks of 32 values, and a row of int8 values
     # behind 8 bytes of header (the kernel wants a row on the header's size)
     133: (0, 208, 2),  # Q6_0

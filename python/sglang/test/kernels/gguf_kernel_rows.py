@@ -31,6 +31,11 @@ _BLOCK_SCALE_VALUES = {133: 32, 137: 256, 138: 256, 139: 256, 140: 256, 141: 256
 _TERNARY = (134, 135)
 
 KERNEL_TYPES = (*CLASSIC_LAYOUT, *GGUF_MOE_VEC_IK_TYPES)
+# the Gyro trellis types: a half scale at the start of every block of 128 values, times
+# values of the size of 1, so scales of the size of a weight as well
+_GYRO = (162, 163, 164, 165, 166, 167)
+_BLOCK_SCALE_VALUES |= {t: 128 for t in _GYRO}
+_TERNARY += _GYRO
 # IQ4_KS, IQ3_K, IQ2_K, IQ3_KT, IQ2_KT, IQ1_M_R4, IQ5_K, IQ5_KS, IQ1_KT, IQ4_KT, IQ4_NL,
 # IQ4_XS, IQ6_K, Q8_0, IQ1_S_R4, IQ2_KS, IQ1_S, IQ2_KL, IQ2_XS
 _RECIPE_TYPES = (144, 138, 137, 154, 153, 229, 140, 152, 158, 155, 20, 23, 141, 8, 219, 145, 19, 157, 17)  # fmt: skip

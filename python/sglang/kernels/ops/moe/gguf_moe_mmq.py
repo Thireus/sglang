@@ -45,6 +45,12 @@ GGUF_MOE_MMQ_TYPES = {
     156: (2, 102),  # IQ3_KS
     157: (2, 86),  # IQ2_KL
     158: (4, 56),  # IQ1_KT
+    162: (0, 52),  # TQK6 (two blocks of 128 values)
+    163: (0, 60),  # TQK7 (the same)
+    164: (0, 68),  # TQ2_T (the same)
+    165: (0, 84),  # TQP5 (the same)
+    166: (0, 100),  # TQP6 (the same)
+    167: (0, 116),  # TQP7 (the same)
     133: (0, 208),  # Q6_0 (eight blocks of 32 values)
     151: (8, 256),  # Q8_KV
     219: (2, 48),  # IQ1_S_R4 (rows as the loader regroups them, eight blocks of 32)

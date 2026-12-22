@@ -20,7 +20,23 @@ GGUF_TYPE_FAMILIES: Dict[int, str] = {
     # r16: the types ik_llama.cpp stores sixteen rows together
     # q2: the 2-bit and ternary types
     # tq: the trellis types over a codebook of points
+    162: "tq",  # TQK6
+    163: "tq",  # TQK7
+    164: "tq",  # TQ2_T
+    165: "tq",  # TQP5
+    166: "tq",  # TQP6
+    167: "tq",  # TQP7
     # fp: the 4-bit and 8-bit float types
+}
+
+# family -> the sources whose kernels it replaces by its own, behind the same host entry
+# and with the same bits: the trellis types keep their codebook in shared memory.
+_FAMILY_SOURCES: Dict[str, Dict[str, str]] = {
+    "tq": {
+        "moe/gguf_moe_vec_multi_gen.cuh": "moe/gguf_moe_vec_multi_tq.cuh",
+        "moe/gguf_moe_mmq_staged.cuh": "moe/gguf_moe_mmq_staged_tq.cuh",
+        "gemm/gguf_mmq_dense.cuh": "gemm/gguf_mmq_dense_tq.cuh",
+    },
 }
 
 _TABLE_HEADERS: Dict[str, str] = {
@@ -36,6 +52,7 @@ def gguf_kernel_sources(table: str, quant_type: int, source: str) -> List[str]:
     its own (paths relative to ``jit/csrc``, as ``load_jit`` takes them)."""
     header = _TABLE_HEADERS[table]
     family = GGUF_TYPE_FAMILIES.get(int(quant_type))
+    source = _FAMILY_SOURCES.get(family, {}).get(source, source)
     if family is None:
         return [source]
     return [source, "../include/sgl_kernel/quantization/" + header.format(family)]
