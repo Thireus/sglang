@@ -1611,6 +1611,7 @@ class RowParallelLinear(LinearBase):
             input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
         )
 
+        self.prefix = prefix
         self.with_bias = bias
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
@@ -1666,6 +1667,15 @@ class RowParallelLinear(LinearBase):
         is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
         if is_gguf_weight_type:
             param.weight_type = loaded_weight.item()
+            if not self.use_presharded_weights:
+                # a K split cuts every row: refuse row layouts that do not cut
+                from sglang.srt.model_loader.gguf_ik.tp import check_row_split
+
+                check_row_split(
+                    param.weight_type,
+                    self.prefix,
+                    get_group_rank_size(self.tp_group)[1],
+                )
 
         # Materialize GGUF UninitializedParameter
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
