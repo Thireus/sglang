@@ -2464,6 +2464,10 @@ class Envs:
     # two projections took 1.63 ms at 1 row, 0.48 ms at 8 (RTX 5090, IQ2_S). The
     # output does not depend on it (bit-identical at 1, 2, 4, 8, 16 and 32).
     SGLANG_GGUF_MOE_VEC_ROWS_PER_BLOCK = EnvInt(8)
+    # The IQ1 types (IQ1_S, IQ1_M, IQ1_S_R4, IQ1_M_R4) of an all-GGUF MoE layer on a
+    # vector kernel of their own, several rows of an expert a warp; the same output bits.
+    # Off: the vector kernel of every other type.
+    SGLANG_GGUF_MOE_VEC_IQ1 = EnvBool(True)
     # GGUF model path: rows of input a dense matrix's vector kernel multiplies in one
     # pass over the packed weights (decode-size batches; 1..16). A row's output does
     # not depend on it. 0 = the MoE vector kernel with every row its own route, one

@@ -91,14 +91,19 @@ if _is_cuda:
         _jit_gguf_moe_vec_module,
         gguf_a8_vec_matmul,
         gguf_a8_vec_matmul_serves,
-    )
-    from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
-    from sglang.kernels.ops.moe.gguf_moe_vec import (
         gguf_moe_vec_whole_rows,
         gguf_vec_rows_matmul,
         gguf_vec_rows_per_pass,
         gguf_vec_rows_prepare,
         gguf_vec_rows_serves,
+    )
+    from sglang.kernels.ops.moe.gguf_moe_vec_iq1 import (
+        _jit_gguf_moe_vec_iq1_module,
+        gguf_moe_vec_iq1_serves,
+        gguf_moe_vec_iq1_takes,
+    )
+    from sglang.kernels.ops.moe.gguf_moe_vec_iq1 import (
+        gguf_moe_vec_project as ggml_moe_a8_vec,
     )
     from sglang.kernels.ops.moe.gguf_moe_vec_multi import (
         GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
@@ -840,6 +845,20 @@ def _moe_block(env, blocks: tuple, name: str) -> int:
     return block
 
 
+def moe_vecm_min_load(w13_type: int, w2_type: int) -> float:
+    """Routes per expert from which the multi-route vector kernel serves a layer of these
+    types. An IQ1 type on its own vector kernel (gguf_moe_vec_iq1) stays on that one up
+    to the type's MMQ load: at half a route per expert it takes 0.68 to 0.82 of the
+    multi-route kernel's time, at one 0.76 to 0.91, at one and a half 0.81 to 0.99, at
+    two about the same (RTX PRO 6000, 128 and 256 experts, top-8)."""
+    return max(
+        _MOE_MMQ_MIN_LOAD.get(int(t), _MOE_MMQ_DEFAULT_MIN_LOAD)
+        if gguf_moe_vec_iq1_takes(t)
+        else _MOE_VECM_MIN_LOAD
+        for t in (w13_type, w2_type)
+    )
+
+
 def _moe_staged_holds(qweight: torch.Tensor) -> bool:
     """Whether the staged MMQ kernel takes packed experts [E, rows, row_bytes]: it copies
     whole 16-byte vectors, so the tensor starts on a 16-byte boundary and an expert is a
@@ -940,7 +959,7 @@ def select_moe_kernel(
         if wide:
             return "wide", wide
         return "mmq", gguf_moe_mmq_block_size(w13_type)
-    if vecm and tokens > 1 and load >= _MOE_VECM_MIN_LOAD:
+    if vecm and tokens > 1 and load >= moe_vecm_min_load(w13_type, w2_type):
         return "vecm", vecm
     return ("vec", 0) if vec else ("", 0)
 
@@ -1684,6 +1703,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             mmq,
             *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
         )
+        if ("vec", 0) in in_use:
+            for qweight_type, weight in weights:
+                if gguf_moe_vec_iq1_serves(qweight_type, weight.shape[1]):
+                    _jit_gguf_moe_vec_iq1_module(dtype, qweight_type)
         for kernel, block in sorted(in_use):
             for qweight_type in sorted(types):
                 if kernel == "vec":
