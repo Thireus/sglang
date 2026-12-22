@@ -1199,6 +1199,147 @@ class TestGemma4AttentionOverrides(CustomTestCase):
             _apply_gemma4_attention_overrides(config)
 
 
+class TestGGUFServedAlone(CustomTestCase):
+    """The config of a .gguf without a config.json comes from the file's own keys
+    (the keys of prism-ml's Ternary-Bonsai-2-2B and Bonsai-1.7B files)."""
+
+    QWEN35 = {
+        "block_count": 24,
+        "context_length": 262144,
+        "embedding_length": 2048,
+        "feed_forward_length": 6144,
+        "attention.head_count": 8,
+        "attention.head_count_kv": 2,
+        "attention.key_length": 256,
+        "attention.value_length": 256,
+        "attention.layer_norm_rms_epsilon": 1e-6,
+        "rope.dimension_sections": [11, 11, 10, 0],
+        "rope.dimension_count": 64,
+        "rope.freq_base": 1e7,
+        "ssm.conv_kernel": 4,
+        "ssm.state_size": 128,
+        "ssm.group_count": 16,
+        "ssm.time_step_rank": 16,
+        "ssm.inner_size": 2048,
+        "full_attention_interval": 4,
+    }
+    QWEN3 = {
+        "block_count": 28,
+        "context_length": 32768,
+        "embedding_length": 2048,
+        "feed_forward_length": 6144,
+        "attention.head_count": 16,
+        "attention.head_count_kv": 8,
+        "attention.key_length": 128,
+        "attention.value_length": 128,
+        "attention.layer_norm_rms_epsilon": 1e-6,
+        "rope.freq_base": 1e6,
+    }
+    YARN = {
+        "rope.scaling.type": "yarn",
+        "rope.scaling.factor": 4.0,
+        "rope.scaling.original_context_length": 8192,
+    }
+
+    def config(self, arch, keys, tensors=("token_embd.weight",)):
+        import gguf
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = str(Path(directory.name, "model.gguf"))
+        writer = gguf.GGUFWriter(path, arch)
+        for key, value in keys.items():
+            add = {
+                int: writer.add_uint32,
+                float: writer.add_float32,
+                bool: writer.add_bool,
+                str: writer.add_string,
+                list: writer.add_array,
+            }[type(value)]
+            add(f"{arch}.{key}", value)
+        writer.add_token_list(["a", "b", "c"])
+        writer.add_eos_token_id(2)
+        writer.add_pad_token_id(1)
+        for name in tensors:
+            writer.add_tensor(name, np.zeros((3, 4), np.float32))
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        return get_config(path, trust_remote_code=False)
+
+    def test_qwen35_reads_every_key_of_the_file(self):
+        config = self.config("qwen35", self.QWEN35)
+        self.assertEqual(config.architectures, ["Qwen3_5ForCausalLM"])
+        self.assertEqual(config.model_type, "qwen3_5_text")
+        for name, value in dict(
+            num_hidden_layers=24,
+            max_position_embeddings=262144,
+            hidden_size=2048,
+            intermediate_size=6144,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=256,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_key_heads=16,
+            linear_num_value_heads=16,
+            full_attention_interval=4,
+            partial_rotary_factor=0.25,
+            vocab_size=3,
+            eos_token_id=2,
+            pad_token_id=1,
+            tie_word_embeddings=True,
+        ).items():
+            self.assertEqual(getattr(config, name), value, name)
+        self.assertEqual(
+            config.rope_parameters,
+            {
+                "rope_type": "default",
+                "rope_theta": 1e7,
+                "mrope_section": [11, 11, 10],
+                "mrope_interleaved": True,
+                "partial_rotary_factor": 0.25,
+            },
+        )
+        untied = self.config(
+            "qwen35", self.QWEN35, ("token_embd.weight", "output.weight")
+        )
+        self.assertFalse(untied.tie_word_embeddings)
+
+    def test_qwen3_rope_scaling_is_served(self):
+        for extra in ({}, {"rope.scaling.finetuned": True}):
+            config = self.config("qwen3", {**self.QWEN3, **self.YARN, **extra})
+            rope = dict(config.rope_parameters)
+            self.assertEqual(rope.pop("type", "yarn"), "yarn")  # the older name
+            self.assertEqual(
+                rope,
+                {
+                    "rope_type": "yarn",
+                    "rope_theta": 1e6,
+                    "factor": 4.0,
+                    "original_max_position_embeddings": 8192,
+                },
+            )
+            self.assertEqual(config.max_position_embeddings, 32768)
+        for extra in ({}, {"rope.scaling.type": "none"}):
+            config = self.config("qwen3", {**self.QWEN3, **extra})
+            self.assertEqual(config.rope_parameters["rope_type"], "default")
+
+    def test_qwen3_rope_scaling_that_is_not_read_is_refused(self):
+        no_factor = {k: v for k, v in self.YARN.items() if not k.endswith("factor")}
+        for keys, named in (
+            ({**self.YARN, "rope.scaling.type": "longrope"}, "longrope"),
+            ({**self.YARN, "rope.scaling.yarn_beta_fast": 16.0}, "yarn_beta_fast"),
+            ({"rope.scaling.factor": 4.0}, "rope.scaling.factor"),
+            (no_factor, "original_context_length"),
+        ):
+            with self.subTest(named=named):
+                with self.assertRaisesRegex(ValueError, named):
+                    self.config("qwen3", {**self.QWEN3, **keys})
+
+
 class TestLayerTypesValidationPatch(CustomTestCase):
     """Step-3.5-Flash lists a `layer_types` entry per main *and* next-n-predict
     layer, which transformers' strict validator would otherwise reject."""

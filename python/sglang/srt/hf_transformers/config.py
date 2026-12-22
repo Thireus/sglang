@@ -59,7 +59,11 @@ from .common import (
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_config, has_native_gguf_support
+from .gguf_native import (
+    build_gguf_config,
+    has_native_gguf_support,
+    read_gguf_rope_scaling,
+)
 from .mistral_utils import is_mistral_model, load_mistral_config
 
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
@@ -301,6 +305,13 @@ class HfModelConfigParser(ModelConfigParserBase):
             if softcap is not None:
                 config.final_logit_softcapping = float(softcap.contents())
 
+        if config.model_type == "qwen3" and "gguf_file" in kwargs:
+            # Transformers does not read the rope.scaling keys of a Qwen3 GGUF.
+            scaling = read_gguf_rope_scaling(kwargs["gguf_file"])
+            if scaling is not None:
+                rope = {k: v for k, v in config.rope_parameters.items() if k != "type"}
+                config.rope_parameters = {**rope, **scaling}
+
         if (
             config.architectures is not None
             and config.architectures[0] == "Phi4MMForCausalLM"
@@ -375,8 +386,11 @@ class HfModelConfigParser(ModelConfigParserBase):
             if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
                 config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
             elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+                # A GGUF without a config.json is read again too: the directory
+                # alone would give the defaults of the config class.
+                gguf = {k: v for k, v in kwargs.items() if k == "gguf_file"}
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
-                    model, revision=revision
+                    model, revision=revision, **gguf
                 )
 
             # Re-check after reloading config from registry

@@ -110,6 +110,39 @@ def build_gguf_config(gguf_path: str) -> PretrainedConfig:
     return GGUF_NATIVE_CONFIG_BUILDERS[arch](gguf_path)
 
 
+def read_gguf_rope_scaling(gguf_path: str) -> Optional[Dict[str, Any]]:
+    """The ``<arch>.rope.scaling.*`` keys of a file in ``rope_parameters`` names.
+
+    None when the file asks for no scaling. A model served without the scaling its
+    file asks for answers from the wrong positions, so a type or a key that is not
+    read here is refused by name.
+    """
+    from transformers.integrations.gguf import read_gguf_metadata
+
+    metadata, _ = read_gguf_metadata(os.fspath(gguf_path))
+    prefix = f"{metadata['general.architecture']}.rope.scaling."
+    keys = {k: v for k, v in metadata.items() if k.startswith(prefix)}
+    # says how the model was trained; llama.cpp computes nothing with it
+    keys.pop(f"{prefix}finetuned", None)
+    kind = keys.pop(f"{prefix}type", "none" if not keys else None)
+    if kind == "none":
+        return None
+    factor = keys.pop(f"{prefix}factor", None)
+    original = keys.pop(f"{prefix}original_context_length", None)
+    if kind != "yarn" or factor is None or original is None or keys:
+        asked = {k: v for k, v in metadata.items() if k.startswith(prefix)}
+        raise ValueError(
+            f"{gguf_path} asks for a RoPE scaling this path does not read: {asked}. "
+            "Only type 'yarn' with a factor and an original_context_length is. Place "
+            "a config.json with the model's rope_parameters next to the .gguf file."
+        )
+    return {
+        "rope_type": "yarn",
+        "factor": float(factor),
+        "original_max_position_embeddings": int(original),
+    }
+
+
 _GPT4O_SPLIT_REGEX = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
     r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
