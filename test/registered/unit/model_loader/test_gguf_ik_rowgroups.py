@@ -144,6 +144,33 @@ class TestRowGroups(CustomTestCase):
         with self.assertRaisesRegex(T.GGMLTypeError, "whole groups of 8 rows"):
             split_row_groups(T.BY_NAME["Q8_K_R8"], np.zeros((8, 259), np.uint8))
 
+    def test_a_tensor_is_refused_by_its_name(self):
+        """In the loader's first pass (``served_type``), before a tensor is handed on."""
+        from types import SimpleNamespace
+
+        from sglang.srt.model_loader.gguf_ik import served_type
+
+        def tensor(name, *shape):
+            return SimpleNamespace(
+                name="blk.0.ffn_up.weight", tensor_type=T.BY_NAME[name], shape=shape
+            )
+
+        for name, group in T.ROW_GROUPS.items():
+            for shape in ((512, 2 * group), (512, group, 3)):
+                self.assertEqual(served_type(tensor(name, *shape)).name, name)
+            for shape in ((512, group + 1), (512, group // 2, 2), (512,)):
+                with self.assertRaisesRegex(
+                    T.GGMLTypeError,
+                    f"blk.0.ffn_up.weight: type {name} .*groups of {group},",
+                ):
+                    served_type(tensor(name, *shape))
+        for name in (
+            "Q8_K_R16",
+            "IQ3_KS_R16",
+        ):  # ik takes such rows, the kernels do not
+            with self.assertRaisesRegex(T.GGMLTypeError, "whole blocks of 256 values"):
+                served_type(tensor(name, 288, 16))
+
 
 class TestDequantSwitch(CustomTestCase):
     def test_every_dequant_type_is_in_the_reference(self):
