@@ -2564,7 +2564,9 @@ class Envs:
     SGLANG_GGUF_MOE_KERNEL = EnvStr("auto")
     SGLANG_GGUF_MOE_MMQ_STAGED = EnvInt(64)
     SGLANG_GGUF_MOE_MMQ_WIDE = EnvInt(64)
-    SGLANG_GGUF_MOE_VECM_ROUTES = EnvInt(4)
+    # 2, 4 or 8; 0: by the layer's types (8 for Q8_0, Q8_KV,
+    # Q8_K_R8 and IQ5_KS, 4 for the others).
+    SGLANG_GGUF_MOE_VECM_ROUTES = EnvInt(0)
     SGLANG_GGUF_MOE_VECM_LANES = EnvInt(16)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2

@@ -759,6 +759,7 @@ _MOE_MMQ_MIN_LOAD = {
     133: 4.0,  # Q6_0
     135: 4.0,  # IQ2_BN
     144: 4.0,  # IQ4_KS
+    151: 4.0,  # Q8_KV (with the multi-route kernel on blocks of 8 routes)
     399: 4.0,  # Q8_K_R8
 }
 _MOE_MMQ_DEFAULT_MIN_LOAD = 2.0
@@ -767,6 +768,19 @@ _MOE_MMQ_DEFAULT_MIN_LOAD = 2.0
 # kernel for 38 of the 41 types on 128 experts and for every type measured on 256.
 _MOE_VECM_MIN_LOAD = 0.5
 _MOE_VECM_TYPES = frozenset(GGUF_MOE_VEC_MULTI_TYPES) if _is_cuda else frozenset()
+# The routes of one expert that kernel takes per block, by the layer's types (a layer of
+# two types takes the smaller value). A block of 8 reads the weights of an expert with 5 to
+# 8 routes once instead of twice, against more registers and code per CTA. It pays for the
+# 8-bit types, whose long rows need no unpacking (8 against 4 routes, 256 experts, top-8:
+# 1.00 of the time at 8 to 32 tokens, 0.90 to 0.94 at 64, 0.78 to 0.84 at 96), and for
+# IQ5_KS (0.94 at 8 tokens to 0.86 at 64); IQ4_KS loses 1 to 9 %.
+_MOE_VECM_ROUTES = {
+    int(WeightType.Q8_0): 8,
+    151: 8,  # Q8_KV
+    152: 8,  # IQ5_KS
+    399: 8,  # Q8_K_R8
+}
+_MOE_VECM_DEFAULT_ROUTES = 4
 _MOE_WIDE_TYPES = frozenset(GGUF_MOE_MMQ_WIDE_TYPES) if _is_cuda else frozenset()
 
 
@@ -830,6 +844,22 @@ def moe_native_kernels(
     )
 
 
+def moe_vecm_routes(w13_type: int, w2_type: int) -> int:
+    """Routes of one expert per block of the multi-route vector kernel for a layer of
+    these types: SGLANG_GGUF_MOE_VECM_ROUTES, or with 0 the types' own."""
+    routes = envs.SGLANG_GGUF_MOE_VECM_ROUTES.get()
+    if routes == 0:
+        return min(
+            _MOE_VECM_ROUTES.get(int(t), _MOE_VECM_DEFAULT_ROUTES)
+            for t in (w13_type, w2_type)
+        )
+    if routes not in GGUF_MOE_VEC_MULTI_ROUTES:
+        raise ValueError(
+            f"SGLANG_GGUF_MOE_VECM_ROUTES must be 0 or one of {GGUF_MOE_VEC_MULTI_ROUTES}, got {routes}"
+        )
+    return routes
+
+
 def _moe_block(env, blocks: tuple, name: str) -> int:
     """A block-size switch: 0 (off) or one of ``blocks``."""
     block = env.get()
@@ -865,11 +895,7 @@ def moe_fast_kernels(
     types = (int(w13_type), int(w2_type))
     vecm = wide = staged = 0
     if vec and all(t in _MOE_VECM_TYPES for t in types):
-        vecm = envs.SGLANG_GGUF_MOE_VECM_ROUTES.get()
-        if vecm not in GGUF_MOE_VEC_MULTI_ROUTES:
-            raise ValueError(
-                f"SGLANG_GGUF_MOE_VECM_ROUTES must be one of {GGUF_MOE_VEC_MULTI_ROUTES}, got {vecm}"
-            )
+        vecm = moe_vecm_routes(*types)
     if mmq:
         if all(t in _MOE_WIDE_TYPES for t in types):
             wide = _moe_block(
