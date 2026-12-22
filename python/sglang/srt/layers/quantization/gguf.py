@@ -299,6 +299,9 @@ def native_mmq_types() -> frozenset:
 # A type not measured takes the common value.
 _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS = 2
 _NATIVE_VEC_DEFAULT_MAX_ROWS = {
+    42: 4,
+    142: 4,
+    135: 3,
     133: 6,
     137: 3,
     138: 3,
@@ -326,6 +329,13 @@ _NATIVE_VEC_DEFAULT_MAX_ROWS = {
 # the vector kernel's ninth row starts a second pass). From 2048 x 5120 on the batched
 # kernel passes it near the type's own limit (from 3 rows on IQ2_KS).
 _NATIVE_VEC_SMALL_MAX_ROWS = ((96 * 5120, 12), (1024 * 5120, 8))
+# The 2-bit types (Q2_0, PQ2_0, IQ2_BN), measured on 188 multiprocessors (RTX PRO 6000
+# Blackwell): they keep it to 6 rows on 2048 x 5120 too (Q2_0 8.4 against 9.2 us), and Q2_0
+# hands a matrix wider than high over from 4 rows on (5120 x 17408: 29.2 against 27.9 us,
+# where 17408 x 5120 takes 25.7 against 28.2).
+_NATIVE_VEC_2BIT_SMALL_MAX_ROWS = (*_NATIVE_VEC_SMALL_MAX_ROWS, (2048 * 6144, 6))
+_NATIVE_VEC_2BIT_TYPES = frozenset({42, 135, 142})
+_NATIVE_VEC_WIDE_MAX_ROWS = {42: 3}
 # The same limit where dequantise-and-multiply follows the vector kernel (a type off
 # the batched kernel): the types whose packed rows are long enough that one
 # dequantise and a dense matmul win before the common limit, IQ5_K and IQ6_K (176 and
@@ -354,9 +364,14 @@ def native_vec_max_rows(
             int(qweight_type), _NATIVE_VEC_BEFORE_MMQ_MAX_ROWS
         )
         if rows is not None and columns is not None:
-            for weights, small in _NATIVE_VEC_SMALL_MAX_ROWS:
+            small_limits = _NATIVE_VEC_SMALL_MAX_ROWS
+            if int(qweight_type) in _NATIVE_VEC_2BIT_TYPES:
+                small_limits = _NATIVE_VEC_2BIT_SMALL_MAX_ROWS
+            for weights, small in small_limits:
                 if rows * columns <= weights:
                     return max(before_mmq, small)
+            if columns > rows:
+                return _NATIVE_VEC_WIDE_MAX_ROWS.get(int(qweight_type), before_mmq)
         return before_mmq
     return _NATIVE_VEC_BEFORE_DEQUANT_MAX_ROWS.get(int(qweight_type), limit.get())
 
@@ -758,6 +773,10 @@ _MOE_MMQ_MIN_LOAD = {
     int(WeightType.Q8_0): 4.0,
     133: 4.0,  # Q6_0
     135: 4.0,  # IQ2_BN
+    # Q2_0 and PQ2_0, at steps of half a route on both shapes (RTX PRO 6000 Blackwell):
+    # 2.5 routes 0.53 (multi-route) against 0.58 ms (staged), 3 routes 0.62 against 0.59
+    42: 3.0,
+    142: 3.0,
     144: 4.0,  # IQ4_KS
     399: 4.0,  # Q8_K_R8
 }

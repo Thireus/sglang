@@ -99,6 +99,7 @@ _TYPE_LIST = (
     QType(23, "IQ4_XS", QK_K, 136),
     QType(29, "IQ1_M", QK_K, 56),
     QType(42, "Q2_0", 64, 18),
+    QType(142, "PQ2_0", 128, 34),
     QType(397, "Q8_K_R16", QK_K, 260, rows=16),
     QType(133, "Q6_0", 32, 26),
     QType(134, "IQ1_BN", 64, 13, header=2),
@@ -1057,10 +1058,10 @@ class _BandType(QType):
 
 TYPES[346] = _BandType(346, "IQ3_KS_R16", 32, 13, header=4, rows=16)
 TYPE_IDS["IQ3_KS_R16"] = 346
-_BLOCK_FN[42] = _tern.q2_0
+_BLOCK_FN[42] = _BLOCK_FN[142] = _tern.q2_0
 _GROUP_FN[397] = _tern.q8_k_r16
 _GROUP_FN[346] = _tern.iq3_ks_r16
-_TERNARY_RANDOM = frozenset({42, 346, 397})
+_TERNARY_RANDOM = frozenset({42, 142, 346, 397})
 
 
 def _put_f16(dst: np.ndarray, vals: np.ndarray) -> None:

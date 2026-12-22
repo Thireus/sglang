@@ -27,8 +27,9 @@ serves (``recode``):
   IQ2_BN, an fp32 row scale and 2-bit codes, value (q - 1) * d; for PTQ1_0 and
   PTQ1_0_R8, whose codes are base-3, IQ1_BN, a half row scale and base-3 codes.
   Both have matmul kernels (dense and MoE);
-* otherwise Q2_0, in blocks of 64 with the half scale of the block they come
-  from (a Q2_0 tensor is served as it is). Q2_0 is served by dequantising.
+* otherwise Q2_0 for the sources in blocks of 64 and PQ2_0 for those in blocks of
+  128, with the half scale of the block they come from (a Q2_0 or PQ2_0 tensor is
+  served as it is). Both have matmul kernels too.
 
 The values are the same products of the same two numbers as ik's CPU
 dequantiser computes, so each weight is bit for bit the same.
@@ -274,20 +275,18 @@ def encode_iq1_bn(codes: np.ndarray, d16: np.ndarray) -> np.ndarray:
     return out
 
 
-def encode_q2_0(codes: np.ndarray, d16: np.ndarray) -> np.ndarray:
-    """codes int8 [n, k] in -1..2, half scales uint16 [n, k / B] (B = 64 or 128) -> Q2_0 rows [n, 18 k / 64]."""
+def encode_q2(codes: np.ndarray, d16: np.ndarray) -> np.ndarray:
+    """codes int8 [n, k] in -1..2, half scales uint16 [n, k / B] -> rows of blocks of B
+    values, uint8 [n, k / B * (2 + B / 4)]: Q2_0 for B = 64, PQ2_0 for B = 128."""
     n, k = codes.shape
-    nb = k // 64
-    d = np.repeat(
-        d16, nb // d16.shape[1], axis=1
-    )  # a 128-block's d for both of its halves
+    nb = d16.shape[1]
     q = (
-        (codes + 1).astype(np.uint8).reshape(n, nb, 16, 4)
+        (codes + 1).astype(np.uint8).reshape(n, nb, k // nb // 4, 4)
     )  # value j: byte j / 4, bits 2 (j % 4)
-    out = np.empty((n, nb, 18), np.uint8)
-    out[..., 0:2] = np.ascontiguousarray(d, "<u2").reshape(n, nb, 1).view(np.uint8)
+    out = np.empty((n, nb, 2 + k // nb // 4), np.uint8)
+    out[..., 0:2] = np.ascontiguousarray(d16, "<u2").reshape(n, nb, 1).view(np.uint8)
     out[..., 2:] = q[..., 0] | (q[..., 1] << 2) | (q[..., 2] << 4) | (q[..., 3] << 6)
-    return out.reshape(n, nb * 18)
+    return out.reshape(n, -1)
 
 
 def _f16_to_f32(d16: np.ndarray) -> np.ndarray:
@@ -330,7 +329,7 @@ def _scan(t: GGMLType, tensor) -> bool:
 
 def _choice(name: str, one_scale: bool) -> str:
     if not one_scale:
-        return "Q2_0"
+        return "Q2_0" if SOURCES[name][0] == 64 else "PQ2_0"
     return "IQ1_BN" if name in _BASE3 else "IQ2_BN"
 
 
@@ -380,7 +379,7 @@ def recode(t: GGMLType, tensor) -> Tuple[GGMLType, np.ndarray]:
         codes = codes.reshape(-1, k)
         out = encode_iq2_bn(codes, np.full(codes.shape[0], d, np.float32))
         return target, out.reshape(*lead, out.shape[-1])
-    if t.name == "Q2_0" and target.name == "Q2_0":
+    if target.name == t.name:
         return target, np.asarray(tensor.data)
     data = np.asarray(tensor.data)
     rows = data.reshape(-1, data.shape[-1])
@@ -395,7 +394,7 @@ def recode(t: GGMLType, tensor) -> Tuple[GGMLType, np.ndarray]:
         elif target.name == "IQ1_BN":
             parts.append(encode_iq1_bn(codes, d16[:, 0]))
         else:
-            parts.append(encode_q2_0(codes, d16))
+            parts.append(encode_q2(codes, d16))
     out = np.concatenate(parts, 0)
     return target, out.reshape(*lead, out.shape[-1])
 

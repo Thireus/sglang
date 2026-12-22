@@ -54,6 +54,9 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     399: (0, 258, 2),  # Q8_K_R8 (no row header: a half scale and 256 int8 a block)
     # the ternary types: four blocks of 64 values behind the row scale (a half, a float)
     134: (2, 52, 2),  # IQ1_BN
+    # and those with a half scale in front of every block of 64 or 128 values
+    42: (0, 72, 4),  # Q2_0
+    142: (0, 68, 4),  # PQ2_0
     135: (4, 64, 4),  # IQ2_BN
 }
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
@@ -256,6 +259,12 @@ _VEC_ROWS_SMALL_WEIGHTS = 1 << 24
 # ggml's own types: Q4_0 and IQ4_XS gain, Q4_K is even, Q6_K and IQ4_NL lose; the
 # types not measured keep one warp.
 _VEC_ROWS_ONE_ROW_GGML_TYPES = frozenset({2, 23})
+# The 2-bit types (Q2_0, PQ2_0, IQ2_BN) from three rows of input on a matrix of up to
+# 8192 rows: at eight weight rows a CTA it has fewer CTAs than the device holds. (warps a
+# weight row, weight rows a CTA); RTX PRO 6000 Blackwell, 4 rows on 5120 x 17408: PQ2_0
+# 26.9 against 31.0 us with one warp, IQ2_BN 29.3 against 35.8; on 2048 x 5120 Q2_0 6.8
+# against 7.1 us with a thread a run of values.
+_VEC_ROWS_FEW_ROWS_SHAPE = {42: (2, 4), 142: (2, 4), 135: (4, 2)}
 
 
 def gguf_vec_rows_per_pass() -> int:
@@ -280,11 +289,15 @@ def gguf_vec_rows_shape(
     every batch size, and one row of input on a matrix of long packed rows (an ik
     type of at least half a byte a value, Q4_0, IQ4_XS), take as many warps as give
     every thread one step (0: the launcher counts them, at most 8), one weight row a
-    CTA; every other call one warp a weight row, eight rows a CTA."""
+    CTA; the 2-bit types a shape of their own on a matrix of few rows; every other call
+    one warp a weight row, eight rows a CTA."""
     warps = envs.SGLANG_GGUF_VEC_ROW_WARPS.get()
     if not 0 <= warps <= 8:
         raise ValueError(f"SGLANG_GGUF_VEC_ROW_WARPS must be 0..8, got {warps}")
     if warps == 0:
+        few_rows = _VEC_ROWS_FEW_ROWS_SHAPE.get(int(type))
+        if few_rows is not None and tokens >= 3 and 1024 < rows <= 8192:
+            return few_rows
         if rows * columns <= _VEC_ROWS_SMALL_WEIGHTS:
             return 0, 1
         if tokens == 1 and (

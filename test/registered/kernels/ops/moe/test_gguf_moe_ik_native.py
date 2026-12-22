@@ -55,7 +55,9 @@ GGUF model path only: it has no cold tier case.
 IQ1_M_R4 (229) is the second such format: 7-byte blocks, a 4-bit scale a 16 values.
 Q8_K_R8 (399) the third: blocks of 256 values, a half scale and an int8 a value.
 The ternary types IQ2_BN (135) and IQ1_BN (134), a row scale times -1, 0 or 1 in blocks of 64
-values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too.
+values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too,
+and so do Q2_0 (42) and PQ2_0 (142): two bits a value and a half scale in front of every block
+of 64 or 128.
 """
 
 import math
@@ -123,7 +125,7 @@ GGUF_ONLY = (219, 229, 399)  # IQ1_S_R4, IQ1_M_R4, Q8_K_R8
 # and the ternary types IQ2_BN and IQ1_BN. A weight is its row scale times -1, 0 or 1, so the
 # random rows take scales of the size of a weight: with the scales of the other types the layer
 # case's intermediate activations fall below what a Q8_1 block's half scale can carry.
-TERNARY = (135, 134)
+TERNARY = (135, 134, 42, 142)  # and Q2_0, PQ2_0: a half scale a block, no row header
 GGUF_ONLY += TERNARY
 EXACT_EIGHTHS = (219, 229)
 TYPES += GGUF_ONLY

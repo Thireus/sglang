@@ -1,7 +1,7 @@
 """The 2-bit, 1-bit and base-3 ik_llama.cpp types: read, written again in a served type, exact.
 
 Q2_0, PQ2_0, Q1_0_G128, PTQ1_0, their 8-row repacks and I2_S are decoded at load
-and written as IQ2_BN / IQ1_BN (rows of one scale) or Q2_0 rows
+and written as IQ2_BN / IQ1_BN (rows of one scale) or Q2_0 / PQ2_0 rows
 (gguf_ik/ternary.py). Every weight must keep its value bit for bit: against a
 plain per-value transcription of ik's CPU dequantisers here, and against ik's
 library itself when IK_LIBGGML names it. Ids 142 and 143 are read after a size
@@ -163,7 +163,7 @@ class TestReencodeExact(CustomTestCase):
                 with self.subTest(name, one_scale=one):
                     rows = xr.random_source(name, n, k, rng, one)
                     st, out = TR.recode(T.BY_ID[tid], tensor(tid, rows, [k, n]))
-                    want = "Q2_0"
+                    want = "Q2_0" if name.startswith("Q2_0") else "PQ2_0"
                     if one:
                         want = "IQ1_BN" if name.startswith("PTQ1_0") else "IQ2_BN"
                     self.assertEqual(st.name, want)
@@ -282,7 +282,7 @@ class TestAgainstLibggml(CustomTestCase):
                     )
                     tid = int(T.BY_NAME[name])
                     st, out = TR.recode(T.BY_ID[tid], tensor(tid, rows, [k, n]))
-                    self.assertEqual(st.name == "Q2_0", not one)
+                    self.assertEqual(st.name in ("Q2_0", "PQ2_0"), not one)
                     self.assertTrue(
                         np.array_equal(bits(served_values(st, out, k)), bits(want))
                     )
@@ -347,7 +347,9 @@ class TestFiles(CustomTestCase):
             [("a.weight", (512, 16), 142, pq), ("b.weight", (512, 16), 143, pt)],
         )
         a, b = IkGGUFReader(self.p("a.gguf")).tensors
-        self.assertEqual((served_type(a).name, served_type(b).name), ("Q2_0", "IQ1_BN"))
+        self.assertEqual(
+            (served_type(a).name, served_type(b).name), ("PQ2_0", "IQ1_BN")
+        )
         # the bytes of IQ2_TN rows (4 + K / 4 a row): the old meaning of 142
         old = bytes(16 * (4 + 512 // 4))
         write_gguf(
@@ -384,7 +386,9 @@ class TestFiles(CustomTestCase):
             "blk.0.attn_v.weight": "v.weight",
         }
         got = dict(gguf_quant_weights_iterator(self.p("m.gguf"), names))
-        self.assertEqual([int(got[f"{x}.qweight_type"]) for x in "qkv"], [135, 135, 42])
+        self.assertEqual(
+            [int(got[f"{x}.qweight_type"]) for x in "qkv"], [135, 135, 142]
+        )
         for x, t in zip("qkv", rd.tensors):
             st, rows = served_tensor(t)
             np.testing.assert_array_equal(got[f"{x}.qweight"].numpy(), rows)

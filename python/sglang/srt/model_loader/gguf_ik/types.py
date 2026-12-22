@@ -277,10 +277,15 @@ HOTCOLD_COLD_IDS |= _CLASSIC_COLD_IDS
 # trained ternary is served whole, no cold tier is made of them.
 GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
+# Q2_0 and PQ2_0, the ternary values with a scale a 64 or a 128 values, have them too.
+_Q2_NATIVE_IDS = frozenset({42, 142})
+GGUF_DEQUANT_IDS |= _Q2_NATIVE_IDS
+GGUF_ONLY_NATIVE_IDS |= _Q2_NATIVE_IDS
+GGUF_NATIVE_IDS |= _Q2_NATIVE_IDS
 # The 2-bit, 1-bit and base-3 types (Q2_0, PQ2_0, Q1_0_G128, PTQ1_0, their 8-row
 # repacks, I2_S) are written again at load as IQ2_BN or IQ1_BN where every row has
-# one scale, else as Q2_0 (ternary.py; ids 142 and 143 after a size check, as they
-# meant IQ2_TN and IQ1_TN before 2024-10-24): Q2_0 is served by dequantising.
+# one scale, else as Q2_0 or PQ2_0 (ternary.py; ids 142 and 143 after a size check, as
+# they meant IQ2_TN and IQ1_TN before 2024-10-24): all four have matmul kernels.
 # Q8_K_R16 and IQ3_KS_R16 are regrouped at load into self-contained rows
 # (rowgroups.py) and served by dequantising.
 GGUF_DEQUANT_IDS |= frozenset({42, 346, 397})

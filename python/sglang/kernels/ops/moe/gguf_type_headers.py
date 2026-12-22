@@ -19,6 +19,8 @@ from typing import Dict, List
 GGUF_TYPE_FAMILIES: Dict[int, str] = {
     # r16: the types ik_llama.cpp stores sixteen rows together
     # q2: the 2-bit and ternary types
+    42: "q2",  # Q2_0
+    142: "q2",  # PQ2_0
     # tq: the trellis types over a codebook of points
     # fp: the 4-bit and 8-bit float types
 }

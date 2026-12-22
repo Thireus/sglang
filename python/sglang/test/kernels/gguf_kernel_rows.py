@@ -29,6 +29,9 @@ from sglang.test.kernels.gguf_classic_reference import packed_rows as classic_ro
 _BLOCK_SCALE_VALUES = {133: 32, 137: 256, 138: 256, 139: 256, 140: 256, 141: 256, 399: 256}  # fmt: skip
 # a ternary weight is its row scale times -1, 0 or 1: scales of the size of a weight
 _TERNARY = (134, 135)
+# Q2_0 and PQ2_0: such values with a half scale at the start of every block of 64 or 128
+_TERNARY += (42, 142)
+_BLOCK_SCALE_VALUES.update({42: 64, 142: 128})
 
 KERNEL_TYPES = (*CLASSIC_LAYOUT, *GGUF_MOE_VEC_IK_TYPES)
 # IQ4_KS, IQ3_K, IQ2_K, IQ3_KT, IQ2_KT, IQ1_M_R4, IQ5_K, IQ5_KS, IQ1_KT, IQ4_KT, IQ4_NL,
