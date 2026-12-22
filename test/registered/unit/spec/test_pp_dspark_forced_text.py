@@ -188,6 +188,23 @@ class TestForcedText(_ForcedCase):
                 self.assertEqual(stage.finished_rids[r["rid"]], want, r["rid"])
         self.assertFalse(os.path.exists(os.path.join(self.folder, "dump", "toy", "x")))
 
+    def test_past_its_text_a_request_goes_on_by_itself(self):
+        """Asked for more tokens than its text has: the text, then the target's own
+        continuation of it, and a dump of the text's rows alone."""
+        extra = 2 * WIDTH
+        requests = self._forced(6, "past", gap=1)
+        for r in requests:
+            r["max_new"] += extra
+        ring = self._run(requests, folder=self.folder, max_micro_batch=3)
+        for i, r in enumerate(requests):
+            ids = self.texts[f"t{i}"]
+            want = ids[PROMPT:] + plain_output(ids, extra)
+            for stage in ring.stages:
+                self.assertEqual(stage.finished_rids[r["rid"]], want)
+            z = self._dump("past", f"t{i}")
+            self.assertEqual(z["positions"].tolist(), list(range(PROMPT, len(ids) - 1)))
+            self.assertEqual(int(z["rows_off_text"]), 0)
+
     def test_unset_nothing_is_forced(self):
         requests = self._forced(2, "unset")
         ring = self._run(requests)
@@ -254,10 +271,17 @@ class TestRefusals(CustomTestCase):
             for host in ("0.0.0.0", "::", "10.0.0.5"):
                 self.assertIn("--host", forced_text_refusal(self._cfg(host=host)))
             self.assertIn("one card", forced_text_refusal(self._cfg(tp_size=2)))
-            for name, value in (("2.0", True), ("0", False), ("", False)):
-                with mock.patch.dict(os.environ, {"WEIGHTLESS_STEER_ALPHA": name}):
+            vector = {"WEIGHTLESS_STEER_PATH": "/v.glp"}
+            for steer, refused in (
+                (vector, True),
+                ({**vector, "WEIGHTLESS_STEER_ALPHA": ""}, True),
+                ({**vector, "WEIGHTLESS_STEER_ALPHA": "2"}, True),
+                ({"WEIGHTLESS_STEER_PATH": " "}, False),
+                ({"WEIGHTLESS_STEER_ALPHA": "2"}, False),
+            ):
+                with self.subTest(steer=steer), mock.patch.dict(os.environ, steer):
                     refusal = forced_text_refusal(self._cfg())
-                    self.assertEqual(refusal is not None, value, name)
+                    self.assertEqual("STEER_PATH" in (refusal or ""), refused)
             with envs.SGLANG_PP_DSPARK_VERIFY_SURVIVAL.override(0.5):
                 self.assertIn("SURVIVAL", forced_text_refusal(self._cfg()))
             with envs.SGLANG_SIMULATE_ACC_LEN.override(3):

@@ -52,8 +52,9 @@ def forced_text_refusal(cfg: Any) -> Optional[str]:
         return f"{name} names no folder"
     if cfg.glp_alpha_per_request:
         return f"{name} does not run with --glp-alpha-per-request"
-    if os.environ.get("WEIGHTLESS_STEER_ALPHA", "0") not in ("", "0", "0.0"):
-        return f"{name} does not run with WEIGHTLESS_STEER_ALPHA"
+    # The path alone steers: an unset strength means the vector's own default.
+    if os.environ.get("WEIGHTLESS_STEER_PATH", "").strip():
+        return f"{name} does not run with WEIGHTLESS_STEER_PATH"
     if cfg.host not in _LOOPBACK:
         return f"{name} serves this host only, not --host {cfg.host}"
     if cfg.tp_size > 1:
@@ -250,10 +251,11 @@ class ForcedText:
         self, rids: Sequence[str], new_seq_lens: Sequence[int], rows: torch.Tensor
     ) -> torch.Tensor:
         """The next round's rows [bs, width], the named requests' from their texts;
-        past a text's end its last token fills the block."""
+        a block that runs over a text's end is filled with its last token, and a
+        request beyond that end keeps its own rows."""
         for row, (rid, at) in enumerate(zip(rids, new_seq_lens)):
             replay = self._replays.get(rid)
-            if replay is None:
+            if replay is None or int(at) >= len(replay.ids):
                 continue
             ids = replay.ids[int(at) : int(at) + self.width]
             ids = ids + [replay.ids[-1]] * (self.width - len(ids))
