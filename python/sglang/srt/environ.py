@@ -2650,10 +2650,19 @@ class Envs:
     # rounded to the dtype, the fp32 sum through torch's four interleaved
     # accumulators, rounded, then the dtype's add). A top-k of 5 to 16; not while
     # the layer's stats or dump read the cold tier's own output.
+    # DECODE_VEC_PACK: the vector kernel's own path of a one-type layer (below
+    # VEC_MULTI_MIN_TOKENS tokens: one and two by default; a type without the
+    # multi-route kernel: every batch that kernel takes in one grid) gets the same
+    # shape. Neither projection's output is zero-filled first (the kernel writes
+    # every element, zero for a route that is not cold) and, with
+    # DECODE_SWIGLU_Q8, the SwiGLU's launch writes the Q8_1 rows the down
+    # projection reads, for the rows of the cold routes only: three launches
+    # fewer a call (the two fills and that projection's quantisation).
     SGLANG_HOTCOLD_SPLIT_KERNEL = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_ALIGN = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8 = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SUM_FOLD = EnvBool(True)
+    SGLANG_HOTCOLD_DECODE_VEC_PACK = EnvBool(True)
     # A layer whose cold experts are in several groups of their own ggml types: on
     # the vector kernels' paths and on the staged MMQ one launch makes a projection
     # for all the groups (the kernel finds the group of a route, or of a block of
