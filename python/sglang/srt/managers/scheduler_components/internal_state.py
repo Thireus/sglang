@@ -16,6 +16,10 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReq,
     SetInternalStateReqOutput,
 )
+from sglang.srt.managers.scheduler_components.even_seating import (
+    even_seating_refusal,
+    set_even_seating,
+)
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
@@ -236,6 +240,9 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "pp_even_seating": _UpdateHandler(
+                self._validate_even_seating, self._apply_even_seating
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -332,6 +339,17 @@ class SchedulerInternalStateController:
             self.scheduler.draft_worker, command
         ):
             raise UpdateRejected(f"{key} requires a DSpark or DFLASH draft worker.")
+
+    def _validate_even_seating(self, key: str, value: Any) -> None:
+        if value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value}.")
+        refusal = even_seating_refusal(self.scheduler) if value else None
+        if refusal is not None:
+            raise UpdateRejected(f"Updating {key} is rejected: {refusal}.")
+
+    def _apply_even_seating(self, key: str, value: Any) -> None:
+        # Scheduler state, not a server arg: keep it out of the override.
+        set_even_seating(self.scheduler, bool(value))
 
     # ------------------------------------------------------------------ shared
 
