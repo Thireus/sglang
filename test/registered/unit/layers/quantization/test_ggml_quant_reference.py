@@ -191,6 +191,8 @@ class TestGgmlQuantReferenceBitExact(_LibMixin, unittest.TestCase):
             with self.subTest(t.name):
                 k = 2304
                 x = heavy_tailed(rng, 8, k)
+                if not self.lib.can_quantize(t.type_id):
+                    continue  # written only by a converter
                 rows = self.lib.quantize(t.type_id, x, np.ones(k, np.float32))
                 self._check(t.type_id, rows, k, "quantiser rows")
 

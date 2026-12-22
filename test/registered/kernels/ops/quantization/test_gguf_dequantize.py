@@ -149,6 +149,8 @@ class TestGgufDequantize(CustomTestCase):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
                 k = 2304
                 x = heavy_tailed(rng, 8, k)
+                if not lib.can_quantize(tid):
+                    continue  # written only by a converter
                 rows = lib.quantize(tid, x, np.ones(k, np.float32))
                 self._check(tid, rows, k, "quantiser rows")
 

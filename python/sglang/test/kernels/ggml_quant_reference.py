@@ -1163,7 +1163,40 @@ class LibGGML:
     def row_size(self, type_id: int, k: int) -> int:
         return int(self.g.ggml_row_size(int(type_id), int(k)))
 
+    def _traits(self, type_id: int):
+        """ggml_internal_get_type_traits(type_id) (ggml.h ggml_type_traits_t)."""
+        if not hasattr(self, "_traits_t"):
+            fn = ctypes.CFUNCTYPE(
+                None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64
+            )
+            p, i64 = ctypes.c_void_p, ctypes.c_int64
+
+            class Traits(ctypes.Structure):
+                _fields_ = [
+                    ("type_name", ctypes.c_char_p), ("blck_size", i64),
+                    ("blck_size_interleave", i64), ("type_size", ctypes.c_size_t),
+                    ("is_quantized", ctypes.c_bool), ("to_float", fn),
+                    ("from_float", p), ("from_float_ref", p), ("from_float_to_mat", p),
+                    ("vec_dot", p), ("vec_dot_type", ctypes.c_int), ("nrows", i64),
+                    ("ncols", i64), ("gemv", p), ("gemm", p), ("row_meta_size", i64),
+                ]  # fmt: skip
+
+            self.g.ggml_internal_get_type_traits.restype = Traits
+            self.g.ggml_internal_get_type_traits.argtypes = [ctypes.c_int]
+            self._traits_t = {}
+        if type_id not in self._traits_t:
+            self._traits_t[type_id] = self.g.ggml_internal_get_type_traits(int(type_id))
+        return self._traits_t[type_id]
+
+    def can_quantize(self, type_id: int) -> bool:
+        """Whether libggml quantises this type (some are written only by a converter)."""
+        return bool(self._traits(type_id).from_float)
+
     def _fn(self, type_id: int):
+        name = _LIB_NAMES.get(TYPES[type_id].name.lower(), TYPES[type_id].name.lower())
+        if type_id not in self._fns and not hasattr(self.g, "dequantize_row_" + name):
+            # a CPU dequantiser that ggml.c keeps static: through the type traits
+            self._fns[type_id] = self._traits(type_id).to_float
         if type_id not in self._fns:
             name = TYPES[type_id].name.lower()
             name = _LIB_NAMES.get(name, name)
