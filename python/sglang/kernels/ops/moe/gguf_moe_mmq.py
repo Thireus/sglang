@@ -21,6 +21,7 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
+from sglang.kernels.ops.moe.gguf_type_headers import gguf_kernel_sources
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -114,7 +115,7 @@ def _jit_gguf_moe_mmq_module(dtype: torch.dtype, quant_type: int, block: int) ->
     return load_jit(
         "gguf_moe_mmq",
         *args,
-        cuda_files=["moe/gguf_moe_mmq.cuh"],
+        cuda_files=gguf_kernel_sources("mmq", quant_type, "moe/gguf_moe_mmq.cuh"),
         cuda_wrappers=[("project", f"gguf_moe_mmq<{args}>")],
     )
 
@@ -246,7 +247,7 @@ def _jit_gguf_mmq_dense_module(
     return load_jit(
         "gguf_mmq_dense",
         *args,
-        cuda_files=["gemm/gguf_mmq_dense.cuh"],
+        cuda_files=gguf_kernel_sources("mmq", quant_type, "gemm/gguf_mmq_dense.cuh"),
         cuda_wrappers=[("run", f"gguf_mmq_dense<{args}>")],
     )
 
