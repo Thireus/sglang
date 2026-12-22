@@ -18,6 +18,8 @@ from typing import Dict, List
 # gguf/vec_rows_<family>.cuh and gguf_mma/mmq_<family>.cuh.
 GGUF_TYPE_FAMILIES: Dict[int, str] = {
     # r16: the types ik_llama.cpp stores sixteen rows together
+    346: "r16",  # IQ3_KS_R16
+    397: "r16",  # Q8_K_R16
     # q2: the 2-bit and ternary types
     # tq: the trellis types over a codebook of points
     # fp: the 4-bit and 8-bit float types
@@ -30,6 +32,17 @@ _TABLE_HEADERS: Dict[str, str] = {
 }
 
 
+# IQ3_KS_R16: a float row header in front of blocks of 2 mod 4 bytes, so a row starts on
+# an even address only. The host entries of the vector kernels want rows on the bytes of
+# the header; this type's modules take them on the address its dot product reads from.
+GGUF_EVEN_ROW_TYPES = frozenset({346})
+_EVEN_ROW_SOURCES: Dict[str, str] = {
+    "moe/gguf_moe_vec.cuh": "moe/gguf_moe_vec_even.cuh",
+    "moe/gguf_moe_vec_multi_gen.cuh": "moe/gguf_moe_vec_multi_gen_even.cuh",
+    "gemm/gguf_vec_rows.cuh": "gemm/gguf_vec_rows_even.cuh",
+}
+
+
 def gguf_kernel_sources(table: str, quant_type: int, source: str) -> List[str]:
     """``cuda_files`` of a GGUF kernel module for one type: ``source``, then the header
     with the type's row of ``table`` ("vec", "vec_rows" or "mmq") when it has one of
@@ -38,4 +51,6 @@ def gguf_kernel_sources(table: str, quant_type: int, source: str) -> List[str]:
     family = GGUF_TYPE_FAMILIES.get(int(quant_type))
     if family is None:
         return [source]
+    if int(quant_type) in GGUF_EVEN_ROW_TYPES:
+        source = _EVEN_ROW_SOURCES.get(source, source)
     return [source, "../include/sgl_kernel/quantization/" + header.format(family)]

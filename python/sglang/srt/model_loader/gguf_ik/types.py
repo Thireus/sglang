@@ -282,9 +282,13 @@ GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 # one scale, else as Q2_0 (ternary.py; ids 142 and 143 after a size check, as they
 # meant IQ2_TN and IQ1_TN before 2024-10-24): Q2_0 is served by dequantising.
 # Q8_K_R16 and IQ3_KS_R16 are regrouped at load into self-contained rows
-# (rowgroups.py) and served by dequantising.
+# (rowgroups.py); both have matmul kernels on those rows (GGUF_NATIVE_IDS below).
 GGUF_DEQUANT_IDS |= frozenset({42, 346, 397})
 ROW_GROUPS.update({"Q8_K_R16": 16, "IQ3_KS_R16": 16})
+# as the other row groups: kernels in the GGUF model path, no cold tier of them
+_R16_NATIVE_IDS = frozenset({346, 397})
+GGUF_ONLY_NATIVE_IDS |= _R16_NATIVE_IDS
+GGUF_NATIVE_IDS |= _R16_NATIVE_IDS
 NOT_REPACKS.update(
     {
         "Q8_K_R16": "stores each block scale as a float and the codes unsigned, "

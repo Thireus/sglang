@@ -52,6 +52,11 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     219: (2, 48, 2),  # IQ1_S_R4
     229: (2, 56, 2),  # IQ1_M_R4 (7-byte blocks)
     399: (0, 258, 2),  # Q8_K_R8 (no row header: a half scale and 256 int8 a block)
+    # the 16-row types, regrouped at load too: Q8_K_R16 (a float scale and 256
+    # unsigned codes a block), IQ3_KS_R16 (IQ3_KS's blocks behind a float; a row of an
+    # odd number of blocks is no multiple of 4 bytes, its scale is read by halves)
+    397: (0, 260, 4),  # Q8_K_R16
+    346: (4, 102, 2),  # IQ3_KS_R16
     # the ternary types: four blocks of 64 values behind the row scale (a half, a float)
     134: (2, 52, 2),  # IQ1_BN
     135: (4, 64, 4),  # IQ2_BN

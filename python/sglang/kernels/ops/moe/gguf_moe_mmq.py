@@ -50,6 +50,8 @@ GGUF_MOE_MMQ_TYPES = {
     219: (2, 48),  # IQ1_S_R4 (rows as the loader regroups them, eight blocks of 32)
     229: (2, 56),  # IQ1_M_R4 (the same)
     399: (0, 258),  # Q8_K_R8 (the same)
+    397: (0, 260),  # Q8_K_R16 (a float scale and 256 unsigned codes)
+    346: (4, 102),  # IQ3_KS_R16 (IQ3_KS's blocks behind a float row scale)
     134: (2, 52),  # IQ1_BN (four blocks of 64 values)
     135: (4, 64),  # IQ2_BN (the same)
 }

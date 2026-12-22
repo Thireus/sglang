@@ -236,6 +236,7 @@ class TestNativeSwitch(CustomTestCase):
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
             | {"Q6_0", "Q8_KV"}
             | {"IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8"}
+            | {"Q8_K_R16", "IQ3_KS_R16"}
             | {"IQ1_BN", "IQ2_BN"},
         )
 
@@ -264,9 +265,15 @@ class TestNativeSwitch(CustomTestCase):
         for tid in T.GGUF_NATIVE_IDS:
             self.assertIn(tid, GGUF_MOE_VEC_IK_TYPES)
             self.assertIn(tid, GGUF_MOE_MMQ_TYPES)
+
+        def per_256_values(t):
+            if t.name == "IQ3_KS_R16":  # 12.75 bytes a 32 values, type_size rounds up
+                return T.row_size(t, 512) - T.row_size(t, 256)
+            return t.type_size * (256 // t.blck_size)
+
         for tid, (meta, block, alignment) in GGUF_MOE_VEC_IK_TYPES.items():
             t = T.BY_ID[tid]
-            per256 = t.type_size * (256 // t.blck_size)
+            per256 = per_256_values(t)
             self.assertEqual((t.row_meta, per256), (meta, block))
             for k in (
                 256,
@@ -276,7 +283,7 @@ class TestNativeSwitch(CustomTestCase):
                 self.assertEqual(T.row_size(t, k) % alignment, 0)
         for tid, row in GGUF_MOE_MMQ_TYPES.items():
             t = T.BY_ID[tid]
-            self.assertEqual(row, (t.row_meta, t.type_size * (256 // t.blck_size)))
+            self.assertEqual(row, (t.row_meta, per_256_values(t)))
 
     def test_switch(self):
         self.assertEqual(T.native_served_ids(), T.GGUF_NATIVE_IDS)
@@ -302,6 +309,8 @@ class TestNativeSwitch(CustomTestCase):
             self.assertEqual(T.native_served_ids(), {219, 229})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("q8_k_r8"):
             self.assertEqual(T.native_served_ids(), {399})
+        with envs.SGLANG_GGUF_NATIVE_TYPES.override("Q8_K_R16, iq3_ks_r16"):
+            self.assertEqual(T.native_served_ids(), {397, 346})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("iq2_bn, IQ1_BN"):
             self.assertEqual(T.native_served_ids(), {135, 134})
         with envs.SGLANG_GGUF_NATIVE_TYPES.override("IQ3_KS,Q4_K"):
@@ -339,6 +348,26 @@ def kernel_form(name: str, row: np.ndarray, k: int):
         blk = row.reshape(k // 256, 258)
         values = np.ascontiguousarray(blk[:, 2:]).view(np.int8).astype(np.int64)
         return values.reshape(k), np.repeat(f16(blk[:, 0:2]), 256)
+    if name == "Q8_K_R16":  # the code minus 128: the byte with its top bit flipped
+        blk = row.reshape(k // 256, 260)
+        values = np.ascontiguousarray(blk[:, 4:] ^ 0x80).view(np.int8).astype(np.int64)
+        d = np.ascontiguousarray(blk[:, 0:4]).view("<f4").reshape(-1)
+        return values.reshape(k), np.repeat(d, 256)
+    if name == "IQ3_KS_R16":  # a float, then IQ3_KS's blocks of 102 bytes
+        d = np.ascontiguousarray(row[0:4]).view("<f4")[0]
+        blk = row[4:].reshape(k // 256, 102).astype(np.int64)
+        extra = blk[:, 0:1] | (blk[:, 1:2] << 8)
+        sub = np.arange(8)  # the eight runs of 32 values
+        low = (blk[:, 2 + sub % 4] >> (4 * (sub // 4))) & 15
+        ls = (low | (((extra >> sub) & 1) << 4)) - 16
+        page = (extra >> (8 + sub)) & 1
+        ql = blk[:, 6:70].reshape(-1, 2, 32)[:, sub // 4] >> (2 * (sub % 4))[:, None]
+        qh = blk[:, None, 70:102] >> sub[:, None]
+        code = (ql & 3) | ((qh & 1) << 2) | (page[..., None] << 3)
+        values = ref.IQ3NL[code].astype(np.int64)
+        return values.reshape(k), np.repeat(
+            (d * ls.astype(F32)).astype(F32).reshape(-1), 32
+        )
     if name == "IQ2_BN":
         d = np.ascontiguousarray(row[0:4]).view("<f4")[0]
         blk = row[4:].reshape(k // 64, 16).astype(np.int64)
@@ -365,6 +394,7 @@ class TestKernelForm(CustomTestCase):
     library."""
 
     NAMES = ("IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8", "IQ2_BN", "IQ1_BN")
+    NAMES += ("Q8_K_R16", "IQ3_KS_R16")
 
     def test_scale_times_int8_is_the_dequantised_value(self):
         rng = np.random.default_rng(3)
@@ -391,6 +421,8 @@ class TestKernelForm(CustomTestCase):
                     values, scales = kernel_form(name, rows[r], k)
                     self.assertTrue(-128 <= values.min() and values.max() <= 127)
                     got = (scales * values.astype(F32)).astype(F32)
+                    if name == "Q8_K_R16":  # ik's fused multiply-add gives +0 there
+                        got = got + F32(0)
                     self.assertTrue(
                         np.array_equal(got.view(np.uint32), want[r].view(np.uint32)),
                         f"{name} K={k} row {r}",

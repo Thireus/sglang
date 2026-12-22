@@ -54,6 +54,9 @@ row after the other: a half scale, then 6-byte blocks of 32 values). Its kernels
 GGUF model path only: it has no cold tier case.
 IQ1_M_R4 (229) is the second such format: 7-byte blocks, a 4-bit scale a 16 values.
 Q8_K_R8 (399) the third: blocks of 256 values, a half scale and an int8 a value.
+Two more are stored sixteen rows together and regrouped the same way: Q8_K_R16 (397), a float
+scale and an unsigned code a value (the weight is the scale times the code minus 128), and
+IQ3_KS_R16 (346), IQ3_KS's blocks behind a float row scale.
 The ternary types IQ2_BN (135) and IQ1_BN (134), a row scale times -1, 0 or 1 in blocks of 64
 values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too.
 """
@@ -125,6 +128,8 @@ GGUF_ONLY = (219, 229, 399)  # IQ1_S_R4, IQ1_M_R4, Q8_K_R8
 # case's intermediate activations fall below what a Q8_1 block's half scale can carry.
 TERNARY = (135, 134)
 GGUF_ONLY += TERNARY
+R16 = (397, 346)  # Q8_K_R16, IQ3_KS_R16
+GGUF_ONLY += R16
 EXACT_EIGHTHS = (219, 229)
 TYPES += GGUF_ONLY
 TOKENS = (1, 6, 18, 54, 2048)
@@ -190,6 +195,10 @@ def packed_rows(qtype, shape, k, gen, exact=False):
         d = d * (
             1 - 2 * (torch.rand(count, generator=gen, device="cuda") < 0.5).float()
         )
+    if qtype == 397:  # a float at the start of every block
+        blk = flat.view(n, blocks, rb // blocks)
+        blk[..., 0:4] = d.float().view(torch.uint8).view(n, blocks, 4)
+        return packed
     if meta >= 4:  # a trellis, IQ4_KS, IQ5_KS, IQ4_KSS or Q8_KV row: one float
         flat[:, 0:4] = d.float().view(torch.uint8).view(n, 4)
         return packed
@@ -384,6 +393,8 @@ class TestGgufMoeIkNative(CustomTestCase):
             t = T.by_id(qtype)
             # the tables' block is 256 values: one K block, or eight blocks of 32
             per256 = t.type_size * (256 // t.blck_size)
+            if qtype == 346:  # 12.75 bytes a 32 values: ik's type_size rounds up
+                per256 = T.row_size(t, 512) - T.row_size(t, 256)
             self.assertEqual((t.row_meta, per256, 256 % t.blck_size), (meta, block, 0))
             self.assertEqual(row_bytes(qtype, HIDDEN), T.row_size(t, HIDDEN))
 

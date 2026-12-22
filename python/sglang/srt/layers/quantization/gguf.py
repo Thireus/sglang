@@ -316,6 +316,7 @@ _NATIVE_VEC_DEFAULT_MAX_ROWS = {
     156: 3,
     157: 3,
     158: 4,
+    397: 3,  # Q8_K_R16, on an RTX PRO 6000 Blackwell (IQ3_KS_R16 stops at the common 2)
 }
 # A small matrix keeps the vector kernel further on every type, up to the rows of the
 # first size here that holds it: the batched kernel's call costs 7 to 9 us on a 96 x
@@ -760,6 +761,7 @@ _MOE_MMQ_MIN_LOAD = {
     135: 4.0,  # IQ2_BN
     144: 4.0,  # IQ4_KS
     399: 4.0,  # Q8_K_R8
+    346: 1.25,  # IQ3_KS_R16 (an RTX PRO 6000 Blackwell, the same two shapes)
 }
 _MOE_MMQ_DEFAULT_MIN_LOAD = 2.0
 # The multi-route vector kernel serves a batch from this many routes per expert up to the

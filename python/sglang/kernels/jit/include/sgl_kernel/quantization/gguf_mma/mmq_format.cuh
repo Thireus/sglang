@@ -7,6 +7,7 @@
 //     template <int mmq_y, bool need_check, int kWarps = kNWarps>
 //     static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride);
 //   };
+// dot returns what its product returns (nothing, or the name of the product).
 #pragma once
 
 #include "mmq_id.cuh"
@@ -23,8 +24,8 @@ struct MmqScale32 {
   static constexpr int kAlignment = alignment;
 
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -37,8 +38,8 @@ struct MmqScale16 {
   static constexpr int kAlignment = alignment;
 
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
