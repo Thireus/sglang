@@ -5326,7 +5326,8 @@ class Scheduler(
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
         # Re-run when the admission cap changes, which sizes the default.
-        # Under PP, SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces the DFlash default.
+        # Under PP the DFlash default counts all running requests, and
+        # SGLANG_PP_DSPARK_MIN_FREE_SLOTS replaces it.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
         min_free_slots, min_free_slots_why = resolve_min_free_slots_rule(
             get_schedule().min_free_slots_delay,
@@ -5334,6 +5335,7 @@ class Scheduler(
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
             pp_size=get_parallel().pp_size,
             pp_value=read_pp_min_free_slots(),
+            running_cap=self.get_max_running_requests(),
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
