@@ -358,5 +358,53 @@ class TestGgufVecRows(CustomTestCase):
                 )
 
 
+class TestGgufVecRowsPastTheMatrix(CustomTestCase):
+    """Several warps a weight row and several weight rows a CTA on a matrix whose
+    height is off the CTA: the last CTA's rows past the matrix reach the barrier of
+    the several-warp form and write nothing, and every live row has the bits of one
+    weight row a CTA. With one warp a row the result stays the MoE vector kernel's."""
+
+    QTYPES = (144, 155, 2, 23)  # IQ4_KS, IQ4_KT, Q4_0, IQ4_XS
+
+    @classmethod
+    def setUpClass(cls):
+        builders = []
+        for qtype in cls.QTYPES:
+            for dtype in (torch.float32, torch.bfloat16):
+                builders.append(lambda t=qtype, d=dtype: _jit_gguf_moe_vec_module(d, t))
+                builders.append(
+                    lambda t=qtype, d=dtype: _jit_gguf_vec_rows_module(d, t)
+                )
+        parallel_compile(builders, max_workers=3)
+
+    def test_rows_past_the_matrix(self):
+        gen = torch.Generator(device="cuda").manual_seed(168)
+        k = 1024
+        for qtype in self.QTYPES:
+            for n in (1, 3, 7, 37):
+                if qtype in CLASSIC:
+                    w = TestGgufVecRows._classic_rows(qtype, n, k, 100 * qtype + n)
+                else:
+                    w = packed_rows(qtype, (n,), k, gen)
+                ids = torch.zeros(5, 1, dtype=torch.int32, device="cuda")
+                for dtype in (torch.float32, torch.bfloat16):
+                    x = torch.randn(5, k, generator=gen, device="cuda").to(dtype)
+                    moe = gguf_moe_a8_vec(x, w[None], ids, 1, qtype, n, 5)
+                    one = gguf_vec_rows_matmul(x, w, qtype, 8, 3, 1)
+                    self.assertTrue(torch.equal(one, moe), f"type={qtype} N={n}")
+                    for warps, per_block in ((2, 2), (2, 3), (4, 2), (2, 4)):
+                        alone = gguf_vec_rows_matmul(x, w, qtype, 8, 1, warps)
+                        y = gguf_vec_rows_matmul(x, w, qtype, 8, per_block, warps)
+                        self.assertTrue(
+                            torch.equal(y, alone),
+                            f"type={qtype} {dtype} N={n} warps={warps} "
+                            f"block={per_block}",
+                        )
+        # more warps than a CTA holds: refused
+        with self.assertRaises(Exception):
+            gguf_vec_rows_matmul(x, w, qtype, 8, 4, 4)
+        torch.cuda.synchronize()
+
+
 if __name__ == "__main__":
     unittest.main()

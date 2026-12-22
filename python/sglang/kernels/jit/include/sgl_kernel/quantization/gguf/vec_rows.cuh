@@ -32,8 +32,11 @@ inline constexpr int kVecRowsMaxWarpedRows = 8;
 
 // Warp sums of the kN input rows, then (several warps a row) the sum over the row's warps
 // through the CTA's scratch, one slot a warp and input row; dst is [input rows, weight rows].
+// A weight row past the matrix (the last CTA of a several-row form) is not live: its warps
+// still reach the barrier of the several-warp form and write nothing.
 template <typename scalar_t, int kN, bool kOneWarp>
-static __device__ __forceinline__ void vec_rows_store(float* tmp, scalar_t* __restrict__ dst, int nrows, int row) {
+static __device__ __forceinline__ void
+vec_rows_store(float* tmp, scalar_t* __restrict__ dst, int nrows, int row, bool live) {
 #pragma unroll
   for (int r = 0; r < kN; ++r) {
 #pragma unroll
@@ -42,7 +45,7 @@ static __device__ __forceinline__ void vec_rows_store(float* tmp, scalar_t* __re
     }
   }
   if constexpr (kOneWarp) {
-    if (threadIdx.x == 0) {
+    if (live && threadIdx.x == 0) {
 #pragma unroll
       for (int r = 0; r < kN; ++r) {
         dst[(int64_t)r * nrows + row] = tmp[r];
@@ -58,7 +61,7 @@ static __device__ __forceinline__ void vec_rows_store(float* tmp, scalar_t* __re
       }
     }
     __syncthreads();
-    if (threadIdx.x == 0 && threadIdx.y == 0) {
+    if (live && threadIdx.x == 0 && threadIdx.y == 0) {
 #pragma unroll
       for (int r = 0; r < kN; ++r) {
         float sum = part[warp0][r];
@@ -89,12 +92,13 @@ static __global__ void vec_rows_q(
     const int nrows,
     const int token_stride) {
   const int row = blockIdx.x * blockDim.z + threadIdx.z;
-  if (row >= nrows) {
+  const bool live = row < nrows;
+  if (kOneWarp && !live) {
     return;
   }
   const int warps = kOneWarp ? 1 : blockDim.y;
   const int tid = kOneWarp ? threadIdx.x : threadIdx.y * WARP_SIZE + threadIdx.x;
-  const int blocks_per_row = ncols / qk;
+  const int blocks_per_row = live ? ncols / qk : 0;
   const int blocks_per_iter = vdr * warps * WARP_SIZE / qi;
   const block_q_t* x = (const block_q_t*)vx + (int64_t)row * blocks_per_row;
   const int iqs = vdr * (tid % (qi / vdr));  // x block quant index when casting the quants to int
@@ -112,7 +116,7 @@ static __global__ void vec_rows_q(
       tmp[r] += vec_dot(&x[i], &y[iby], iqs);
     }
   }
-  vec_rows_store<scalar_t, kN, kOneWarp>(tmp, dst, nrows, row);
+  vec_rows_store<scalar_t, kN, kOneWarp>(tmp, dst, nrows, row, live);
 }
 
 // ik_llama.cpp's types: a row is row_meta bytes of header and whole blocks of 256 values
@@ -134,12 +138,13 @@ static __global__ void vec_rows_iqk(
     const int token_stride) {
   constexpr int qi = QK_K / 8;  // QI4_XS: 32 four-value words per block
   const int row = blockIdx.x * blockDim.z + threadIdx.z;
-  if (row >= nrows) {
+  const bool live = row < nrows;
+  if (kOneWarp && !live) {
     return;
   }
   const int warps = kOneWarp ? 1 : blockDim.y;
   const int tid = kOneWarp ? threadIdx.x : threadIdx.y * WARP_SIZE + threadIdx.x;
-  const int blocks_per_row = ncols / QK_K;
+  const int blocks_per_row = live ? ncols / QK_K : 0;
   const int blocks_per_iter = vdr * warps * WARP_SIZE / qi;
   const int64_t row_size = row_meta + (int64_t)blocks_per_row * sizeof(block_q_t);
   const void* x = (const char*)vx + (int64_t)row * row_size;
@@ -157,7 +162,7 @@ static __global__ void vec_rows_iqk(
       vec_dot(x, &y[i * (QK_K / QK8_1)], i, iqs, &tmp[r]);
     }
   }
-  vec_rows_store<scalar_t, kN, kOneWarp>(tmp, dst, nrows, row);
+  vec_rows_store<scalar_t, kN, kOneWarp>(tmp, dst, nrows, row, live);
 }
 
 // The layout of a type's packed rows and its kernel: row bytes = kRowMeta + K / kBlockSize *
