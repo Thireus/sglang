@@ -437,6 +437,80 @@ class TestPlan(CustomTestCase):
         self.assertEqual(self.plan(["blk.5.ffn_down.weight"], present), [])
 
 
+class TestDraftHandOver(CustomTestCase):
+    """A draft model is handed the target's embedding table and output head
+    without the module that carries the rotation: refused, except where no
+    table is handed over."""
+
+    PRESENT = ["token_embd.weight", "blk.0.attn_q.weight", "blk.0.attn_k.weight"]
+
+    def targets(self, names, present, tied):
+        f = fields(version=1, block_size=8, weight_names=names)
+        p = P.read_prism_hadamard(f, {n: 64 for n in present}, "qwen35")
+        return P.plan_modules(p, fake_qwen(), GGUF_TO_HF, present, tied), p
+
+    def cases(self):
+        tied, _ = self.targets(["token_embd.weight"], self.PRESENT, True)
+        head, _ = self.targets(
+            ["output.weight"], self.PRESENT + ["output.weight"], False
+        )
+        return {"tied table and head": tied, "own output head": head}
+
+    def test_every_algorithm(self):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as A
+
+        own = {A.NONE, A.NGRAM, A.STANDALONE}
+        inner, _ = self.targets(
+            ["blk.0.attn_q.weight", "blk.0.attn_k.weight"], self.PRESENT, False
+        )
+        for algo in A:
+            for label, targets in self.cases().items():
+                with self.subTest(algo=algo.name, case=label):
+                    if algo in own:
+                        P.refuse_shared_rotation(targets, algo.name)
+                    else:
+                        with self.assertRaisesRegex(
+                            P.PrismHadamardError,
+                            rf"speculative decoding \({algo.name}\)",
+                        ):
+                            P.refuse_shared_rotation(targets, algo.name)
+            # rotations inside the layers are the draft's business only
+            P.refuse_shared_rotation(inner, algo.name)
+        for label, targets in self.cases().items():
+            P.refuse_shared_rotation(targets, None)
+            with self.assertRaisesRegex(P.PrismHadamardError, r"\(EAGLE\)"):
+                P.refuse_shared_rotation(targets, "nextn")  # an alias of EAGLE
+
+    def test_a_handed_over_table_reads_rotated_rows(self):
+        # why: set_embed_and_head moves the tensor, not the module's rotation
+        rng = np.random.default_rng(8)
+        table = rng.standard_normal((20, HIDDEN)).astype(np.float32)
+        p = prism_of(["token_embd.weight"], 128, HIDDEN)
+        target = FakeLinear(rotate_rows(table, 128, p.signs[HIDDEN]), embedding=True)
+        P.attach_rotation(
+            target, "model.embed_tokens", p, p.tensors["token_embd.weight"], None, "cpu"
+        )
+        draft = FakeLinear(np.zeros_like(table), embedding=True)
+        draft.qweight = target.qweight
+        ids = torch.tensor([1, 7, 19])
+        own = target.quant_method.embedding(target, ids).numpy()
+        handed = draft.quant_method.embedding(draft, ids).numpy()
+        self.assertLess(np.max(np.abs(own - table[[1, 7, 19]])), 1e-5)
+        self.assertGreater(np.max(np.abs(handed - table[[1, 7, 19]])), 0.5)
+
+    def test_loader_hook_refuses_before_any_rotation_moves(self):
+        _, p = self.targets(["token_embd.weight"], self.PRESENT, True)
+        prep = P._Prepared(p, GGUF_TO_HF, self.PRESENT, True, None)
+        with mock.patch.object(P, "attach_rotation") as attach:
+            with mock.patch.object(P, "_speculative_algorithm", return_value="EAGLE"):
+                with self.assertRaisesRegex(P.PrismHadamardError, "draft model"):
+                    prep.attach(fake_qwen(), "cpu")
+            attach.assert_not_called()
+            with mock.patch.object(P, "_speculative_algorithm", return_value="NGRAM"):
+                self.assertEqual(prep.attach(fake_qwen(), "cpu"), 2)
+            self.assertEqual(attach.call_count, 2)  # the table and the tied head
+
+
 class TestPrepareReadsAFile(CustomTestCase):
     """The loader's first hook on a real GGUF file (gguf-py writes it)."""
 

@@ -29,7 +29,9 @@ Everything else is refused with the reason: another architecture, an unknown
 version, a bad block size or sign vector, a listed weight whose width is not a
 multiple of the block or has no sign vector, a merged layer with only some of
 its parts listed, a listed tensor that is not a linear weight or an embedding,
-and a tensor-parallel split that cuts a block.
+a tensor-parallel split that cuts a block, and a rotated embedding table or
+output head when a draft model would be handed it (speculative decoding other
+than NGRAM and STANDALONE).
 """
 
 from __future__ import annotations
@@ -370,6 +372,7 @@ class _Prepared:
         targets = plan_modules(
             self.prism, model, self.gguf_to_hf, self.file_names, self.tied
         )
+        refuse_shared_rotation(targets, _speculative_algorithm())
         for tgt in targets:
             attach_rotation(
                 tgt.module, tgt.path, self.prism, tgt.transform, self.transform, device
@@ -385,6 +388,53 @@ class _Prepared:
             len(self.prism.absent),
         )
         return len(targets)
+
+
+# the tensors a target model hands to its draft model
+_SHARED = ("token_embd.weight", "output.weight")
+
+
+def _speculative_algorithm() -> Optional[str]:
+    from sglang.srt.runtime_context import get_spec
+
+    try:
+        return get_spec().speculative_algorithm
+    except ValueError:  # no server context (a tool, a test)
+        return None
+
+
+def refuse_shared_rotation(targets: Sequence[_Target], algorithm) -> None:
+    """Refuse a rotated embedding table or output head under speculative decoding.
+
+    The rotation is an attribute of the module that holds a table
+    (``gguf_hadamard``). The draft workers take the target's embedding table and
+    output head, most as bare tensors (``get_embed_and_head`` /
+    ``set_embed_and_head``, ``set_embed``, ``share_target_embedding``, the heads
+    of the draft workers), and a draft loaded from the same file has its own
+    table replaced by the target's. Either way the draft would read rotated rows
+    without the rotation. NGRAM has no draft model and STANDALONE drafts keep
+    their own weights: both are served.
+    """
+    if algorithm is None:
+        return
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algo = (
+        SpeculativeAlgorithm.from_string(algorithm)
+        if isinstance(algorithm, str)
+        else algorithm
+    )
+    if algo.is_none() or algo.is_ngram() or algo.is_standalone():
+        return
+    shared = sorted({n for t in targets for n in t.names if n in _SHARED})
+    if shared:
+        raise PrismHadamardError(
+            f"prism.hadamard: {', '.join(shared)} is stored rotated, and speculative "
+            f"decoding ({getattr(algo, 'name', algorithm)}) hands the target's "
+            "embedding table and output head to the draft model without the "
+            "rotation, which belongs to the target's module. Serve this file without "
+            "a draft model, or with NGRAM or STANDALONE."
+        )
 
 
 def _input_gather(path: str, t: PrismTransform, transform) -> Optional[np.ndarray]:
