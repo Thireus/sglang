@@ -744,7 +744,11 @@ _MOE_KERNEL_MODES = ("auto", "legacy", "vec", "vecm", "mmq", "wide", "staged")
 # 8 routes per expert, so a value is the first doubling at which the batched kernel is
 # ahead. IQ2_S, 128 experts: 1 route per expert 0.44 ms (multi-route) against 0.45 ms
 # (staged), 2 routes 0.76 against 0.62; IQ4_KS 2 routes 0.76 against 0.78, 4 routes 1.18
-# against 0.88; IQ2_XS half a route 0.40 (vector) against 0.33.
+# against 0.88; IQ2_XS half a route 0.40 (vector) against 0.33. The four trellis types were
+# measured again on their own multi-route kernel (moe_vec_multi_kt.cuh), at steps of a
+# quarter route: IQ1_KT, IQ2_KT and IQ3_KT cross at 1.8 to 2.15 routes per expert and keep
+# 2, IQ4_KT crosses at 2.4 on both shapes (at 2 routes the staged kernel takes 1.06 to
+# 1.08 of the multi-route kernel's time).
 _MOE_MMQ_MIN_LOAD = {
     int(WeightType.IQ2_XXS): 0.5,
     int(WeightType.IQ2_XS): 0.5,
@@ -752,6 +756,7 @@ _MOE_MMQ_MIN_LOAD = {
     int(WeightType.IQ4_NL): 1.0,
     int(WeightType.IQ4_XS): 1.0,
     134: 1.0,  # IQ1_BN
+    155: 2.4,  # IQ4_KT
     int(WeightType.Q4_0): 4.0,
     int(WeightType.Q4_1): 4.0,
     int(WeightType.Q5_0): 4.0,
