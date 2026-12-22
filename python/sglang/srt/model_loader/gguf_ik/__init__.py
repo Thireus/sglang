@@ -67,6 +67,18 @@ __all__ = [
 ]
 
 _TRELLIS = ("IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT")
+# Ids that newer gguf-py releases know (MXFP4, NVFP4, Q1_0) but whose tensors the
+# GGUF model path serves through the ik table, as ik_llama.cpp reads them: such a
+# tensor is handled like the ik type of the same id and layout.
+_IK_READ_IDS = frozenset({39, 40, 41})
+
+
+def _as_ik(t):
+    if not is_ik_type(t) and int(t) in _IK_READ_IDS:
+        from sglang.srt.model_loader.gguf_ik.types import by_id
+
+        return by_id(int(t))
+    return t
 
 
 def _refuse(name: str, t: GGMLType) -> GGMLTypeError:
@@ -84,7 +96,7 @@ def served_type(tensor):
     ik base type). An ik type that is served is returned as it is. Anything
     else raises.
     """
-    t = tensor.tensor_type
+    t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t
     st = resolve_type(int(t.repack_of[0])) if t.name in REPACKS else t
@@ -107,7 +119,7 @@ def served_tensor(tensor, exact: Optional[Tuple] = None) -> Tuple[object, np.nda
     ``exact`` is the (cols, vals) pair of companion ReaderTensors of an IQ4_NT /
     IQ3_NT tensor (``companion_names``), or None when the file has none.
     """
-    t = tensor.tensor_type
+    t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t, tensor.data
     st = served_type(tensor)
