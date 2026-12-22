@@ -38,6 +38,10 @@ from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.pp_send_behind_launch import (
+    SendBehindLaunch,
+    set_send_behind_launch,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -242,6 +246,9 @@ class SchedulerPPMixin:
     )
     # SGLANG_PP_ROUND_TRACE: this stage's trace of its loop; None when off.
     _pp_round_trace: Optional[PPRoundTrace] = None
+    # SGLANG_PP_SEND_BEHIND_LAUNCH: this stage's early sends; None when off and on
+    # the last stage.
+    _pp_send_behind: Optional[SendBehindLaunch] = None
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
     # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
@@ -395,6 +402,8 @@ class SchedulerPPMixin:
                             k=_pp_trace_launch_kind(cur_batch, result),
                             n=len(cur_batch.reqs),
                         )
+                    if self._pp_send_behind is not None:
+                        self._pp_send_behind.note_launch(result)
                 if not exchange_outputs_before_forward and not round_begun:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -424,7 +433,10 @@ class SchedulerPPMixin:
                         trace.mark("result")
                         trace.note(r=next_mb_id)
                 if not self.pp_group.is_last_rank:
-                    if cur_batch:
+                    if cur_batch and not (
+                        self._pp_send_behind is not None
+                        and self._pp_send_behind.has_sent(result)
+                    ):
                         self._pp_send_proxy_to_next_stage(result)
                         if trace is not None:
                             trace.mark("send_proxy")
@@ -1279,6 +1291,8 @@ class SchedulerPPMixin:
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
+        if envs.SGLANG_PP_SEND_BEHIND_LAUNCH.get():
+            set_send_behind_launch(self, True)
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -2399,6 +2413,12 @@ class SchedulerPPMixin:
         # rank that posts its recv first, which breaks the cycle for any
         # pp_size > 1 (an odd ring still has at least one recv-first rank).
         send_first = (get_parallel().pp_rank % 2) == 0
+        send_behind = self._pp_send_behind
+        if send_behind is not None and send_behind.rows_due:
+            # The rows go behind the relayed output and before the receive, on any
+            # rank. Their waits are on a stream of their own, so this receive waits
+            # only for output sends of earlier iterations: no cycle.
+            send_first = True
 
         trace = self._pp_round_trace
 
@@ -2478,6 +2498,10 @@ class SchedulerPPMixin:
             send_output_work = _do_send()
             if trace is not None:
                 trace.mark("send_out")
+            if send_behind is not None and send_behind.rows_due:
+                send_behind.send_rows()
+                if trace is not None:
+                    trace.mark("send_proxy")
             _do_recv()
         else:
             _do_recv()

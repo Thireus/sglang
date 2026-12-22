@@ -2119,6 +2119,16 @@ class Envs:
     # (1: a single stream, where the first stage waits for that round); with
     # more in flight the round keeps its one message. 0: no limit.
     SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS = EnvInt(0)
+    # DSpark on the pipeline: a stage sends a verify round's rows to the next stage
+    # right behind the launch, before it waits for the next micro-batch's output
+    # (scheduler_components/pp_send_behind_launch.py). The rows are copied behind
+    # the forward and wait for it on a stream of their own. Every forward keeps its
+    # inputs and its order, and the stages see the same messages in the same order.
+    # /set_internal_state flips it (pp_send_behind_launch). Needs
+    # SGLANG_PP_DSPARK_LAUNCH_FIRST, three stages or more and
+    # --pp-async-batch-depth 0; ignored elsewhere. Not exercised: more than one
+    # card a stage.
+    SGLANG_PP_SEND_BEHIND_LAUNCH = EnvBool(False)
     # Measurement only: a path prefix. Each pipeline stage writes
     # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
     # host time between the loop's named points and, on a card, the start and
