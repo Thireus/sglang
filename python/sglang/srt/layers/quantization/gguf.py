@@ -607,17 +607,20 @@ def _classic_whole_steps(qweight: torch.Tensor, qweight_type: int) -> bool:
     return (qweight.shape[-1] // type_size * block_size) % 256 == 0
 
 
+# The largest index the MoE MMQ launcher of the classic types holds.
+_CLASSIC_MMQ_MAX_INDEX = 2**31 - 1
+
+
 def _classic_mmq_serves(qweight: torch.Tensor, qweight_type: int, routes: int) -> bool:
     """Whether the MoE MMQ kernel takes experts [E, rows, row_bytes] of a classic type
     for ``routes`` (tokens x top_k) routes: rows of whole 256-value steps, and the
     sizes its launcher's int32 offsets hold (gguf_moe_mmq.cuh: an expert's rows x row
     bytes, routes x rows)."""
     rows, row_bytes = qweight.shape[-2], qweight.shape[-1]
-    limit = 2**31 - 1
     return (
         _classic_whole_steps(qweight, qweight_type)
-        and rows * row_bytes <= limit
-        and routes <= limit // rows
+        and rows * row_bytes <= _CLASSIC_MMQ_MAX_INDEX
+        and routes <= _CLASSIC_MMQ_MAX_INDEX // rows
     )
 
 
@@ -1701,16 +1704,32 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 )
             return
         experts = qweight.shape[0]
-        vec, mmq = moe_native_kernels(qweight, w2, w13_type, w2_type, top_k)
-        in_use = moe_kernels_in_use(
-            mode,
-            top_k,
-            experts,
-            w13_type,
-            w2_type,
-            vec,
-            mmq,
-            *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
+        served = {moe_native_kernels(qweight, w2, w13_type, w2_type, top_k)}
+        if mode == "auto":
+            # A batch of more routes than the int32 offsets of a classic type's MMQ
+            # launcher hold leaves the MMQ kernels (_classic_mmq_serves): what it takes
+            # then is built too. For IQ2_XXS and IQ2_XS, on MMQ from the load the
+            # multi-route kernel starts at, no smaller batch takes that kernel. (A
+            # kernel named by the switch has no other to fall back to.)
+            served.add(
+                moe_native_kernels(
+                    qweight, w2, w13_type, w2_type, _CLASSIC_MMQ_MAX_INDEX + 1
+                )
+            )
+        in_use = frozenset().union(
+            *(
+                moe_kernels_in_use(
+                    mode,
+                    top_k,
+                    experts,
+                    w13_type,
+                    w2_type,
+                    vec,
+                    mmq,
+                    *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
+                )
+                for vec, mmq in served
+            )
         )
         for kernel, block in sorted(in_use):
             for qweight_type in sorted(types):

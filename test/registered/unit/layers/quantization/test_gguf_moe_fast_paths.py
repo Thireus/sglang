@@ -327,6 +327,32 @@ class TestGgufMoeFastPaths(CustomTestCase):
             )
             del w13, w2
 
+    @torch.inference_mode()
+    def test_the_modules_of_a_batch_past_the_mmq_bound_are_built_at_load(self):
+        """IQ2_XS takes the MMQ kernel from the load the multi-route kernel starts at: only
+        a batch of more routes than the MMQ launcher holds runs the multi-route kernel."""
+        qtype, top_k, tokens = IQ2_XS, 8, 40
+        gen = torch.Generator(device="cuda").manual_seed(7500)
+        w13, w2 = _experts(qtype, gen)
+        x, weights, ids = _batch(tokens, top_k, gen)
+        method = layer.GGUFMoEMethod(GGUFConfig())
+        run = lambda: fused_moe_gguf(x, w13, w2, weights, ids, qtype, qtype, "silu")
+        with _ModuleLoads() as loads:
+            method.process_weights_after_loading(
+                _moe_layer(w13, w2, qtype, top_k=top_k)
+            )
+            at_load = len(loads.names)
+            self.assertEqual(_choice(tokens, top_k, w13, w2, qtype)[0], "staged")
+            run()
+            # the same batch where the bound is below its routes
+            bound = tokens * top_k * w13.shape[1] - 1
+            with patch.object(layer, "_CLASSIC_MMQ_MAX_INDEX", bound):
+                self.assertEqual(_choice(tokens, top_k, w13, w2, qtype)[0], "vecm")
+                got = run()
+        self.assertEqual(loads.names[at_load:], [], "modules loaded in service")
+        want = _run("vec", x, w13, w2, weights, ids, qtype)
+        self.assertTrue(torch.equal(got, want))
+
     def test_a_layer_without_top_k_says_what_it_does_not_build(self):
         gen = torch.Generator(device="cuda").manual_seed(7400)
         w13, w2 = _experts(IQ3_K, gen)
