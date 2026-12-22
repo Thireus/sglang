@@ -86,8 +86,10 @@ class LateChannel(ToyChannel):
 @contextmanager
 def ends_drained():
     """The stock ring stops its stages when the last request ends, wherever they are.
-    Here every stage runs on for three more laps, so that nothing is in flight at the
-    end and two runs can be compared down to their last message."""
+    Here every stage runs on for three more laps, and until it has nothing waiting
+    and nothing in flight (the toy goes on with the chunks of a prompt that was
+    aborted): all stages then stop in the same round, and two runs can be compared
+    down to their last message."""
 
     def note_finished(self, rank):
         with self._lock:
@@ -98,7 +100,9 @@ def ends_drained():
     real_increment = ToyStage.increment_scheduler_iterations
 
     def increment(self):
-        if self.iterations >= getattr(self.ring, "last_round", self.iterations + 1):
+        quiet = not self.waiting and all(mb is None for mb in self.mbs)
+        last_round = getattr(self.ring, "last_round", self.iterations + 1)
+        if quiet and self.iterations >= last_round:
             raise _Stop()
         real_increment(self)
 
