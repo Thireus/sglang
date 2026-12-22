@@ -28,6 +28,10 @@ them, as in ``gguf_moe_mmq``; the compact input's quantisation has both forms.
 several packed tensors, each of a type of its own, in one launch instead of one per
 tensor: a CTA finds the tensor of its block of routes from the block's expert and
 runs that tensor's kernel (one module per list of types).
+
+ik_llama.cpp's nibble trellis types IQ4_NT and IQ3_NT, whose packed rows are not a
+header and whole blocks, have a kernel of their own (gguf_moe_mmq_nt_staged.cuh): it
+serves one tensor of such a type and a list of tensors that has one.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe.gguf_moe_mmq import (
     GGUF_MOE_MMQ_CLASSIC_TYPES,
+    GGUF_MOE_MMQ_NT_TYPES,
     GGUF_MOE_MMQ_TYPES,
 )
 
@@ -56,6 +61,13 @@ GGUF_MOE_MMQ_STAGED_DEFAULT_BLOCK = 64
 GGUF_MOE_MMQ_STAGED_TYPES = {
     quant_type: GGUF_MOE_MMQ_STAGED_BLOCKS
     for quant_type in (*GGUF_MOE_MMQ_TYPES, *GGUF_MOE_MMQ_CLASSIC_TYPES)
+}
+# IQ4_NT and IQ3_NT on the kernel of their own, at the same block sizes
+# (test_gguf_nt_cold_kernels.py). A table of its own: the all-GGUF MoE layer picks its
+# staged types from the one above.
+GGUF_MOE_MMQ_STAGED_NT_TYPES = {
+    quant_type: GGUF_MOE_MMQ_STAGED_BLOCKS
+    for quant_type in sorted(GGUF_MOE_MMQ_NT_TYPES)
 }
 
 
@@ -86,6 +98,8 @@ def _jit_gguf_moe_mmq_staged_module(
 ) -> Module:
     """The staged module of (dtype, type, block). ``generic``: IQ2_S on the template
     of the other types; the other types have the template only."""
+    if int(quant_type) in GGUF_MOE_MMQ_STAGED_NT_TYPES:
+        return _jit_gguf_moe_mmq_staged_fused_module(dtype, (quant_type,), wide)
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if quant_type not in GGUF_MOE_MMQ_STAGED_TYPES:
@@ -149,6 +163,30 @@ def gguf_moe_mmq_staged(
     into it and it is neither allocated nor filled here. ``generic``: IQ2_S on the
     template of the other types (the same bits; for tests and measurements).
     """
+    if int(type) in GGUF_MOE_MMQ_STAGED_NT_TYPES:
+        first, end = expert_range or (0, weight.shape[0])
+        if int(end) - int(first) != weight.shape[0]:
+            raise ValueError(
+                f"the experts {expert_range} are not the weight's {weight.shape[0]}"
+            )
+        return gguf_moe_mmq_staged_fused(
+            input,
+            (weight,),
+            (int(type),),
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            row,
+            top_k,
+            tokens,
+            wide,
+            zero_init,
+            sorted_rows,
+            out_rows,
+            row_count,
+            first_expert=int(first),
+            out=out,
+        )
     k = input.shape[1]
     alloc = torch.zeros if zero_init else torch.empty
     module = _jit_gguf_moe_mmq_staged_module(
@@ -247,11 +285,14 @@ GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS = 4
 
 def gguf_moe_mmq_staged_fused_serves(types: Sequence[int], wide: int) -> bool:
     """Whether one staged launch serves weight tensors of ``types`` (one type a
-    tensor) at ``wide`` routes of one expert per CTA."""
+    tensor) at ``wide`` routes of one expert per CTA: two tensors or more, or one of a
+    nibble trellis type."""
+    nt = set(types) & set(GGUF_MOE_MMQ_STAGED_NT_TYPES)
     return (
-        2 <= len(types) <= GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS
-        and set(types) <= GGUF_MOE_MMQ_STAGED_FUSED_TYPES
-        and all(wide in gguf_moe_mmq_staged_blocks(t) for t in types)
+        (1 if nt else 2) <= len(types) <= GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS
+        and set(types) - nt <= GGUF_MOE_MMQ_STAGED_FUSED_TYPES
+        and all(wide in gguf_moe_mmq_staged_blocks(t) for t in set(types) - nt)
+        and all(wide in GGUF_MOE_MMQ_STAGED_NT_TYPES[t] for t in nt)
     )
 
 
@@ -260,11 +301,13 @@ def _load_gguf_moe_mmq_staged_fused_module(
     dtype: torch.dtype, types: Tuple[int, ...], wide: int
 ) -> Module:
     args = make_cpp_args(dtype, wide, *types)
-    cls = f"GgufMoeMmqStagedFused<{args}>"
+    nt = bool(set(types) & set(GGUF_MOE_MMQ_STAGED_NT_TYPES))
+    cls = f"{'GgufMoeMmqNtStaged' if nt else 'GgufMoeMmqStagedFused'}<{args}>"
+    name = "gguf_moe_mmq_nt_staged" if nt else "gguf_moe_mmq_staged_fused"
     return load_jit(
-        "gguf_moe_mmq_staged_fused",
+        name,
         *args,
-        cuda_files=["moe/gguf_moe_mmq_staged_fused.cuh"],
+        cuda_files=[f"moe/{name}.cuh"],
         cuda_wrappers=[
             ("project", f"{cls}::run"),
             ("project_rows", f"{cls}::run_rows"),
@@ -285,8 +328,9 @@ def _jit_gguf_moe_mmq_staged_fused_module(
         raise ValueError(
             f"a fused GGUF staged MMQ launch takes 2 to "
             f"{GGUF_MOE_MMQ_STAGED_FUSED_MAX_TENSORS} weight tensors of the types "
-            f"{sorted(GGUF_MOE_MMQ_STAGED_FUSED_TYPES)} at a block size each is built "
-            f"for; got {key} at {wide}"
+            f"{sorted(GGUF_MOE_MMQ_STAGED_FUSED_TYPES)} and "
+            f"{sorted(GGUF_MOE_MMQ_STAGED_NT_TYPES)}, or one of the latter, at a block "
+            f"size each is built for; got {key} at {wide}"
         )
     return _load_gguf_moe_mmq_staged_fused_module(dtype, key, int(wide))
 

@@ -14,6 +14,12 @@ A hot/cold checkpoint keeps every routed expert of a layer, split in two tiers:
   then the blocks. IQ4_KSS and IQ5_KS rows start with 4 bytes too.
   A Q8_KV row starts with 8 bytes, a Q6_0 row with none, and so does a row of
   ggml's classic types (Q4_0 to Q8_0, the K types, the IQ1 to IQ4 i-quants).
+  A row of the nibble trellis types IQ4_NT and IQ3_NT is what the kernels read: the
+  quantiser's row with the bytes after its block scales zero, then the 16 bytes of the
+  row's exact columns, which llama-quantize writes as companion tensors (four uint16
+  columns, the same for every row of an expert's matrix, and the row's four bf16
+  values; ``gguf_ik/nt.py`` with_exact_columns builds it). ``row_bytes`` counts them,
+  so a checkpoint without them is refused.
 
 ``config.json`` names the manifest (``"hotcold": {"manifest": "hotcold.json"}``)
 and keeps ``n_routed_experts`` at the full count, so the router is unchanged.
@@ -100,6 +106,13 @@ COLD_GGML_TYPES: Dict[int, Tuple[int, int]] = {
     23: (0, 136),  # IQ4_XS
     29: (0, 56),  # IQ1_M
 }
+# ik_llama.cpp's nibble trellis types: ggml type id -> code bytes per block of 128
+# values. Their rows are not a header and whole blocks (cold_row_bytes).
+COLD_NT_TYPES: Dict[int, int] = {
+    171: 64,  # IQ4_NT
+    172: 48,  # IQ3_NT
+}
+COLD_NT_EXACT_BYTES = 16
 COLD_PROJECTIONS = ("w1", "w3", "w2")
 
 # Raw checkpoint names, before the model's renames.
@@ -138,16 +151,60 @@ class HotColdManifestError(ValueError):
     """The checkpoint does not satisfy the hot/cold contract."""
 
 
+def _is_cold_type(ggml_type: int) -> bool:
+    return ggml_type in COLD_GGML_TYPES or ggml_type in COLD_NT_TYPES
+
+
+def _cold_types_text() -> str:
+    return str(sorted((*COLD_GGML_TYPES, *COLD_NT_TYPES)))
+
+
 def cold_row_bytes(ggml_type: int, k: int) -> int:
-    """``ggml_row_size(type, k)`` for the cold types, row header included."""
-    if int(ggml_type) not in COLD_GGML_TYPES:
+    """``ggml_row_size(type, k)`` for the cold types, row header included; for the
+    nibble trellis types that and the 16 bytes of the row's exact columns."""
+    if not _is_cold_type(int(ggml_type)):
         raise HotColdManifestError(
-            f"unsupported cold ggml type {ggml_type}; supported: {sorted(COLD_GGML_TYPES)}"
+            f"unsupported cold ggml type {ggml_type}; supported: {_cold_types_text()}"
         )
     if k % 256:
         raise HotColdManifestError(f"cold rows need K % 256 == 0, got K={k}")
+    if int(ggml_type) in COLD_NT_TYPES:
+        blocks = k // 128
+        codes = blocks * COLD_NT_TYPES[int(ggml_type)]
+        return _nt_header_bytes(k) + codes + COLD_NT_EXACT_BYTES
     meta, block = COLD_GGML_TYPES[int(ggml_type)]
     return meta + k // 256 * block
+
+
+def _nt_header_bytes(k: int) -> int:
+    """The bytes before a nibble trellis row's codes: a float, a scale byte a block of
+    128 values, two bytes, padded to 4."""
+    return (4 + k // 128 + 2 + 3) // 4 * 4
+
+
+def check_cold_nt_rows(rows: torch.Tensor, k: int, name: str) -> None:
+    """Refuse nibble trellis rows (uint8 [experts, rows, row bytes] of ``k`` values)
+    the kernels would read wrong: the bytes between the block scales and the codes are
+    the start of the row's symbol stream and must be zero, and every exact column must
+    be a column of the row, the same ones for all rows of an expert's matrix (what
+    llama-quantize writes, and what tells a trailer from other bytes)."""
+    if rows.numel() == 0:
+        return
+    scales, codes = 4 + k // 128, _nt_header_bytes(k)
+    if rows[..., scales:codes].any():
+        raise HotColdManifestError(
+            f"{name}: nibble trellis rows whose bytes {scales} to {codes - 1} are not "
+            "zero; the builder writes them so (gguf_ik/nt.py with_exact_columns)"
+        )
+    trailer = rows[..., -COLD_NT_EXACT_BYTES:]
+    low, high = trailer[..., 0:8:2].int(), trailer[..., 1:8:2].int()
+    columns = low + 256 * high
+    if int(columns.max()) >= k or (columns != columns[:, :1]).any():
+        raise HotColdManifestError(
+            f"{name}: the last {COLD_NT_EXACT_BYTES} bytes of its rows are not the "
+            f"exact columns of a nibble trellis row (four columns below {k}, the same "
+            "in every row of an expert, then the row's four bf16 values)"
+        )
 
 
 def cold_tensor_name(
@@ -482,9 +539,9 @@ def _parse_cold_types(
         return ggml_type, row_bytes
     for proj in COLD_PROJECTIONS:
         t = types.get(proj)
-        if not isinstance(t, int) or t not in COLD_GGML_TYPES:
+        if not isinstance(t, int) or not _is_cold_type(t):
             errors.append(
-                f"{where}.ggml_type.{proj} must be one of {sorted(COLD_GGML_TYPES)}, got {t!r}"
+                f"{where}.ggml_type.{proj} must be one of {_cold_types_text()}, got {t!r}"
             )
             continue
         ggml_type[proj] = t
@@ -493,6 +550,10 @@ def _parse_cold_types(
             errors.append(
                 f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
                 f"ggml_row_size({t}, {k_of[proj]}) = {expected}"
+                if t not in COLD_NT_TYPES
+                else f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
+                f"{expected}: ggml_row_size({t}, {k_of[proj]}) and the "
+                f"{COLD_NT_EXACT_BYTES} bytes of the row's exact columns"
             )
         row_bytes[proj] = expected
     if "w1" in ggml_type and "w3" in ggml_type and ggml_type["w1"] != ggml_type["w3"]:

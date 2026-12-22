@@ -375,7 +375,7 @@ class TestGgufMoeIkNative(CustomTestCase):
         # the nibble trellis types have a test of their own (test_gguf_nt_kernels.py)
         nt = {171, 172}
         self.assertEqual(set(TYPES) | nt, set(T.GGUF_NATIVE_IDS))
-        self.assertEqual(set(GGUF_ONLY) | nt, set(T.GGUF_ONLY_NATIVE_IDS))
+        self.assertEqual(set(GGUF_ONLY), set(T.GGUF_ONLY_NATIVE_IDS))
         for qtype in TYPES:
             meta, block, _ = GGUF_MOE_VEC_IK_TYPES[qtype]
             self.assertEqual(GGUF_MOE_MMQ_TYPES[qtype], (meta, block))

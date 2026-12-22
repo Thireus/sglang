@@ -270,13 +270,17 @@ _CLASSIC_COLD_IDS = frozenset(
     {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 23, 29}
 )
 HOTCOLD_COLD_IDS |= _CLASSIC_COLD_IDS
+# The nibble trellis types IQ4_NT and IQ3_NT: a cold tier stores their rows as the
+# kernels read them, the exact columns in every row (``served_row_size``).
+_NT_NATIVE_IDS = frozenset({171, 172})
+HOTCOLD_COLD_IDS |= _NT_NATIVE_IDS
+GGUF_NATIVE_IDS |= _NT_NATIVE_IDS
 # Types with such kernels in the GGUF model path only (a dense layer, an all-GGUF MoE
 # layer), not in a hot/cold cold tier. The row-group formats IQ1_S_R4, IQ1_M_R4 and
 # Q8_K_R8: their kernels read the rows the loader regroups, and a cold tier stores rows
 # as the quantiser writes them (groups). The ternary types IQ1_BN and IQ2_BN: a model
-# trained ternary is served whole, no cold tier is made of them. The nibble trellis
-# types IQ4_NT and IQ3_NT: a cold tier does not carry their exact columns.
-GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 171, 172, 219, 229, 399})
+# trained ternary is served whole, no cold tier is made of them.
+GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
