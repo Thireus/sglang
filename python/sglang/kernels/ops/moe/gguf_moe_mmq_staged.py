@@ -24,6 +24,15 @@ on (the kernel chooses at its build). The types whose product reads the sums of 
 8-bit activations (Q4_1, Q5_1, Q4_K, Q5_K) quantise into the layout that carries
 them, as in ``gguf_moe_mmq``; the compact input's quantisation has both forms.
 
+``run`` (2 to 4, at 64 routes a block): the run form. ``moe_align_block_size`` gives an
+expert its routes as consecutive blocks, and the kernel above takes each block in a CTA
+of its own: a tile of the expert travels to shared memory and is unpacked once a block,
+twice for 128 routes and three times for 129. With ``run`` a CTA takes up to that many
+blocks of one expert: per 256 values the tile is staged and unpacked once and multiplied
+with the activations of each block in turn, which reach the one y tile of shared memory
+half by half while the other half is multiplied. Every type runs the template (IQ2_S
+too); the shared memory is the one-block kernel's, so every type keeps its staging.
+
 ``gguf_moe_mmq_staged_fused`` is the same projection for a layer whose experts sit in
 several packed tensors, each of a type of its own, in one launch instead of one per
 tensor: a CTA finds the tensor of its block of routes from the block's expert and
@@ -59,9 +68,27 @@ GGUF_MOE_MMQ_STAGED_TYPES = {
 }
 
 
+# The run form: the blocks of one expert a CTA takes at most, at this block size. Every
+# type keeps the staging buffers of its one-block kernel up to 4 blocks (the kernel
+# asserts it at its build). The rows of each type are compared bit for bit with the
+# 16-route kernel's in test_gguf_moe_staged_run.py.
+GGUF_MOE_MMQ_STAGED_RUNS = (2, 3, 4)
+GGUF_MOE_MMQ_STAGED_RUN_BLOCK = 64
+
+
 def gguf_moe_mmq_staged_blocks(quant_type: int) -> Tuple[int, ...]:
     """The block sizes the staged kernel is built for with this type; () for none."""
     return GGUF_MOE_MMQ_STAGED_TYPES.get(int(quant_type), ())
+
+
+def gguf_moe_mmq_staged_runs(quant_type: int, wide: int) -> Tuple[int, ...]:
+    """The run lengths the staged kernel is built for with this type at ``wide``
+    routes a block; () for none."""
+    if int(wide) != GGUF_MOE_MMQ_STAGED_RUN_BLOCK or int(
+        wide
+    ) not in gguf_moe_mmq_staged_blocks(quant_type):
+        return ()
+    return GGUF_MOE_MMQ_STAGED_RUNS
 
 
 @cache_once
@@ -101,6 +128,39 @@ def _jit_gguf_moe_mmq_staged_module(
     )
 
 
+@cache_once
+def _load_gguf_moe_mmq_staged_run_module(
+    dtype: torch.dtype, quant_type: int, wide: int, run: int
+) -> Module:
+    args = make_cpp_args(dtype, quant_type, wide, run)
+    return load_jit(
+        "gguf_moe_mmq_staged_run",
+        *args,
+        cuda_files=["moe/gguf_moe_mmq_staged_run.cuh"],
+        cuda_wrappers=[
+            ("project", f"gguf_moe_mmq_staged_run<{args}>"),
+            ("project_rows", f"gguf_moe_mmq_staged_run_rows<{args}>"),
+            ("project_counted", f"gguf_moe_mmq_staged_run_counted<{args}>"),
+        ],
+    )
+
+
+def _jit_gguf_moe_mmq_staged_run_module(
+    dtype: torch.dtype, quant_type: int, wide: int, run: int
+) -> Module:
+    """The run-form module of (dtype, type, block, blocks of one expert a CTA)."""
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
+    if run not in gguf_moe_mmq_staged_runs(quant_type, wide):
+        raise ValueError(
+            f"Unsupported GGUF staged MMQ run for type {quant_type} at {wide} routes "
+            f"a block: {run}"
+        )
+    return _load_gguf_moe_mmq_staged_run_module(
+        dtype, int(quant_type), int(wide), int(run)
+    )
+
+
 @debug_kernel_api
 def gguf_moe_mmq_staged(
     input: torch.Tensor,
@@ -121,6 +181,7 @@ def gguf_moe_mmq_staged(
     expert_range: Optional[Tuple[int, int]] = None,
     out: Optional[torch.Tensor] = None,
     generic: bool = False,
+    run: int = 1,
 ) -> torch.Tensor:
     """Project aligned routes through packed GGUF experts; inactive routes stay zero.
 
@@ -148,12 +209,20 @@ def gguf_moe_mmq_staged(
     one shared by a layer's groups); the rows of this call's routes are written
     into it and it is neither allocated nor filled here. ``generic``: IQ2_S on the
     template of the other types (the same bits; for tests and measurements).
+    ``run`` above 1: the run form, a CTA taking up to ``run`` consecutive blocks of
+    one expert and unpacking its weights once for all of them (the same bits; every
+    type on the template).
     """
     k = input.shape[1]
     alloc = torch.zeros if zero_init else torch.empty
-    module = _jit_gguf_moe_mmq_staged_module(
-        input.dtype, int(type), int(wide), bool(generic)
-    )
+    if int(run) > 1:
+        module = _jit_gguf_moe_mmq_staged_run_module(
+            input.dtype, int(type), int(wide), int(run)
+        )
+    else:
+        module = _jit_gguf_moe_mmq_staged_module(
+            input.dtype, int(type), int(wide), bool(generic)
+        )
     lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
     lo, hi = int(lo), int(hi)
     if row_count is not None:
