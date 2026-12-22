@@ -13,6 +13,7 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/quantization/gguf/moe_vec_multi_gen.cuh>
+#include <sgl_kernel/quantization/gguf/moe_vec_multi_kt.cuh>
 #include <sgl_kernel/quantization/gguf/quantize_q8_1.cuh>
 
 #include "gguf_moe_vec.cuh"
@@ -37,7 +38,9 @@ namespace sglang {
 ///        (gguf_moe_cold_swiglu_q8 wrote them); the quantisation launch is skipped and input is not read.
 /// \param expert_lo, expert_hi The experts `weight` holds, as expert_ids numbers them: expert e reads
 ///        weight[e - expert_lo]. (0, E) for a weight that holds every expert of the routing.
-template <typename scalar_t, int kQuantType, int kRoutes, int kRows, bool kPrefix>
+/// \tparam kOwnKernel The kernel of the type's own in place of the template: the trellis types' (IQ1_KT to IQ4_KT),
+///         which unpacks a weight sub-block once for the routes of a block (moe_vec_multi_kt.cuh). Same rows.
+template <typename scalar_t, int kQuantType, int kRoutes, int kRows, bool kPrefix, bool kOwnKernel = false>
 void gguf_moe_vec_multi_gen(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
@@ -110,21 +113,42 @@ void gguf_moe_vec_multi_gen(
   const dim3 grid(
       static_cast<unsigned>((row + kRows - 1) / kRows), static_cast<unsigned>(std::min(lanes, blocks.unwrap())), 1);
   const dim3 block(WARP_SIZE, kRows, 1);
-  gguf::moe_vec_multi_gen<scalar_t, kQuantType, kRoutes, kPrefix><<<grid, block, 0, stream>>>(
-      weight.data_ptr(),
-      quantized_input.data_ptr(),
-      static_cast<scalar_t*>(output.data_ptr()),
-      static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
-      static_cast<const int32_t*>(expert_ids.data_ptr()),
-      static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
-      static_cast<int>(k),
-      static_cast<int>(row),
-      static_cast<int>(padded_k / 32 * 9),
-      static_cast<int>(top_k),
-      static_cast<int>(tokens * top_k),
-      static_cast<int>(expert_lo),
-      static_cast<int>(expert_hi),
-      static_cast<int>(blocks.unwrap()));
+  if constexpr (kOwnKernel) {
+    // the trellis types' kernel reads the index bytes of a row as 32-bit words
+    static_assert(gguf::MoeVecMultiKt<kQuantType>::kServes, "the type has no multi-route kernel of its own");
+    static_assert(kWeightAlignment % 4 == 0, "a trellis row starts on 4 bytes");
+    gguf::moe_vec_multi_kt<scalar_t, kQuantType, kRoutes, kPrefix><<<grid, block, 0, stream>>>(
+        weight.data_ptr(),
+        quantized_input.data_ptr(),
+        static_cast<scalar_t*>(output.data_ptr()),
+        static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+        static_cast<const int32_t*>(expert_ids.data_ptr()),
+        static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+        static_cast<int>(k),
+        static_cast<int>(row),
+        static_cast<int>(padded_k / 32 * 9),
+        static_cast<int>(top_k),
+        static_cast<int>(tokens * top_k),
+        static_cast<int>(expert_lo),
+        static_cast<int>(expert_hi),
+        static_cast<int>(blocks.unwrap()));
+  } else {
+    gguf::moe_vec_multi_gen<scalar_t, kQuantType, kRoutes, kPrefix><<<grid, block, 0, stream>>>(
+        weight.data_ptr(),
+        quantized_input.data_ptr(),
+        static_cast<scalar_t*>(output.data_ptr()),
+        static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+        static_cast<const int32_t*>(expert_ids.data_ptr()),
+        static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+        static_cast<int>(k),
+        static_cast<int>(row),
+        static_cast<int>(padded_k / 32 * 9),
+        static_cast<int>(top_k),
+        static_cast<int>(tokens * top_k),
+        static_cast<int>(expert_lo),
+        static_cast<int>(expert_hi),
+        static_cast<int>(blocks.unwrap()));
+  }
   CHECK_CUDA(cudaGetLastError());
 }
 
