@@ -1,16 +1,19 @@
-"""Wide-block GGUF MoE int8 tensor-core matmul (MMQ) for IQ2_S experts.
+"""Wide-block GGUF MoE int8 tensor-core matmul (MMQ) for packed GGUF experts.
 
-Same result as ``gguf_moe_mmq`` (the same tile loader, products and float
+Same result as ``gguf_moe_mmq`` (the type's own tile loader, products and float
 expression per element; the output bits are equal), but a CTA owns up to ``wide``
 sorted routes of one expert instead of 16 and multiplies only the groups of 8
 columns that hold a route: the weight tile of an expert is unpacked once per
 ``wide`` routes, and a partly filled block does not pay for its empty columns.
 The routing comes from ``moe_align_block_size(ids, wide, E, pad_expert_ids=True)``.
+
+The kernel is one template over the types of ``gguf_moe_mmq``;
+``GGUF_MOE_MMQ_WIDE_TYPES`` lists the ones whose bits are tested against it.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -20,7 +23,8 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-GGUF_MOE_MMQ_WIDE_TYPES = (22,)
+# IQ2_S, Q4_0, Q4_K, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT
+GGUF_MOE_MMQ_WIDE_TYPES = (22, 2, 12, 138, 153, 156, 158)
 GGUF_MOE_MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 GGUF_MOE_MMQ_WIDE_DEFAULT_BLOCK = 64
 
@@ -63,8 +67,11 @@ def gguf_moe_mmq_wide(
     zero_init: bool = True,
     sorted_rows: Optional[torch.Tensor] = None,
     out_rows: Optional[int] = None,
+    *,
+    expert_range: Optional[Tuple[int, int]] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Project aligned routes through packed IQ2_S experts; inactive routes stay zero.
+    """Project aligned routes through packed GGUF experts; inactive routes stay zero.
 
     ``input`` is [tokens, K] (gate/up) or [tokens * top_k, K] with top_k=1 (down);
     ``weight`` uint8 [E, row, row_bytes]. The routing tensors come from
@@ -80,14 +87,26 @@ def gguf_moe_mmq_wide(
     writes sorted column ``c`` to row ``sorted_rows[c]`` of an ``[out_rows, row]``
     output instead of row ``sorted_token_ids[c]``: a caller that keeps the rows of
     its active routes only. The arithmetic of a (route, row) is the same.
+
+    ``expert_range`` (lo, hi): ``weight`` holds the experts lo .. hi - 1 of the
+    routing (one group of a layer whose experts come in several types), expert
+    ``e`` at index ``e - lo``; the blocks of the other experts are skipped on the
+    device. None is (0, weight.shape[0]). ``out``: the caller's output buffer (the
+    one shared by a layer's groups); the rows of this call's routes are written
+    into it and it is neither allocated nor filled here.
     """
     k = input.shape[1]
     alloc = torch.zeros if zero_init else torch.empty
     module = _jit_gguf_moe_mmq_wide_module(
         input.dtype, int(type), int(wide), bool(skip)
     )
+    lo, hi = (0, weight.shape[0]) if expert_range is None else expert_range
     if sorted_rows is None:
-        output = alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+        output = (
+            alloc((tokens * top_k, row), dtype=input.dtype, device=input.device)
+            if out is None
+            else out
+        )
         quantized_input = torch.empty(
             (k // 128, tokens, 36), dtype=torch.int32, device=input.device
         )
@@ -102,11 +121,17 @@ def gguf_moe_mmq_wide(
             top_k,
             row,
             tokens,
+            int(lo),
+            int(hi),
         )
         return output
     if out_rows is None:
         raise ValueError("sorted_rows needs out_rows")
-    output = alloc((int(out_rows), row), dtype=input.dtype, device=input.device)
+    output = (
+        alloc((int(out_rows), row), dtype=input.dtype, device=input.device)
+        if out is None
+        else out
+    )
     quantized_input = torch.empty(
         (k // 128, tokens, 36), dtype=torch.int32, device=input.device
     )
@@ -122,5 +147,7 @@ def gguf_moe_mmq_wide(
         top_k,
         row,
         tokens,
+        int(lo),
+        int(hi),
     )
     return output

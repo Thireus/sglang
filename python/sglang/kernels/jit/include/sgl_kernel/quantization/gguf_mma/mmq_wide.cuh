@@ -3,18 +3,21 @@
 // Copyright (C) 2023-2024 The ggml authors
 // Copyright (C) 2024-2025 Iwan Kawrakow (ikawrakow) and the ik_llama.cpp authors
 //
-// A wide-block variant of the GGUF MoE MMQ kernel for IQ2_S (mmq_id.cuh, ported from ik_llama.cpp):
-// a CTA owns up to kWide sorted routes of one expert instead of 16 and multiplies only the groups
-// of 8 columns that hold a route, 32 columns of activations at a time. The weight tile of an expert
-// (128 rows x 256 values, unpacked into shared memory) is then loaded once per kWide routes
-// instead of once per 16, and a block that is partly filled does not pay for its empty columns.
+// A wide-block variant of the GGUF MoE MMQ kernel (mmq_id.cuh, ported from ik_llama.cpp) for every
+// type with MmqTraits: a CTA owns up to kWide sorted routes of one expert instead of 16 and
+// multiplies only the groups of 8 columns that hold a route, 32 columns of activations at a time.
+// The weight tile of an expert (128 rows x 256 values, unpacked into shared memory) is then loaded
+// once per kWide routes instead of once per 16, and a block that is partly filled does not pay for
+// its empty columns.
 //
-// The arithmetic of a (route, row) is that of gguf_moe_mmq_kernel with mmq_x = 16: the same tile
-// loader, the same m16n8k16 products, the same float expression accumulated in the same order
-// (QK_K block, half, 32-value group); only the column a route sits in differs. The output bits
-// are the same.
+// The arithmetic of a (route, row) is that of gguf_moe_mmq_kernel with mmq_x = 16: the type's own
+// tile loader and product (MmqTraits<kType>::load and ::dot, the product over one pass of at most
+// 32 columns: 8 columns a group, a warp owns 16 rows and every group), the same float expression
+// accumulated in the same order (QK_K block, half, 32-value group); only the column a route sits
+// in differs. The output bits are the same.
 #pragma once
 
+#include <sgl_kernel/quantization/gguf_mma/mmq_classic.cuh>
 #include <sgl_kernel/quantization/gguf_mma/mmq_id.cuh>
 
 #include <cstdint>
@@ -30,81 +33,18 @@ constexpr __host__ __device__ int mmq_wide_pass_cols() {
   return kWide < kWidePass ? kWide : kWidePass;
 }
 
-template <int kWide>
+template <int kType, int kWide>
 constexpr __host__ __device__ int mmq_wide_shared_words() {
-  // ids_dst + ids_src, the y tile of one pass padded to the thread count, the x tile
-  return 2 * kWide + pad_to(mmq_wide_pass_cols<kWide>() * kTileYK, kNWarps * kWarpSize) + kMmqY * kTileXK_Q3_K;
-}
-
-// vec_dot_q8_0_16_q8_1_mma for kGroups groups of 8 columns (granularity 8: one warp owns 16 rows
-// of N and every column group).
-template <int kGroups>
-static __device__ __forceinline__ void vec_dot_q8_0_16_q8_1_mma_groups(
-    const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
-  typedef tile<16, 4, int> tile_A;
-  typedef tile<16, 8, int> tile_A_8;
-  typedef tile<8, 4, int> tile_B;
-  typedef tile<16, 8, int> tile_C;
-  static_assert(tile_C::J == kWideGroup, "one group is one C tile");
-
-  const int* x_qs = (const int*)x;
-  const float* x_df = (const float*)x_qs + kTileNeK * 2;
-  const int* y_qs = (const int*)y + 4;
-  const float* y_df = (const float*)y;
-
-  const int i0 = threadIdx.y * tile_A::I;
-
-  tile_A A[8];
-  float dA[tile_C::ne / 2][8];
-
-#pragma unroll
-  for (int k01 = 0; k01 < kTileNeK; k01 += 8) {
-    const int k0 = k00 + k01;
-    load_ldmatrix(((tile_A_8*)A)[k01 / 8], x_qs + i0 * kTileXK_Q3_K + k0, kTileXK_Q3_K);
-  }
-
-#pragma unroll
-  for (int l = 0; l < tile_C::ne / 2; ++l) {
-    const int i = i0 + tile_C::get_i(2 * l);
-#pragma unroll
-    for (int k01 = 0; k01 < kTileNeK; k01 += 4) {
-      const int k0 = k00 + k01;
-      dA[l][k01 / 4] = x_df[i * kTileXK_Q3_K + k0 / 4];
-    }
-  }
-
-#pragma unroll
-  for (int j0 = 0; j0 < kGroups * kWideGroup; j0 += kWideGroup) {
-#pragma unroll
-    for (int k01 = 0; k01 < kTileNeK; k01 += 8) {
-      tile_B B[2];
-      float dB[tile_C::ne / 2];
-
-      load_generic(B[0], y_qs + j0 * kTileYK + (k01 + 0), kTileYK);
-      load_generic(B[1], y_qs + j0 * kTileYK + (k01 + tile_B::J), kTileYK);
-
-#pragma unroll
-      for (int l = 0; l < tile_C::ne / 2; ++l) {
-        const int j = j0 + tile_C::get_j(l);
-        dB[l] = y_df[j * kTileYK + k01 / kQI8_1];
-      }
-
-      tile_C C[2];
-      mma(C[0], A[k01 / 4 + 0], B[0]);
-      mma(C[1], A[k01 / 4 + 1], B[1]);
-
-#pragma unroll
-      for (int l = 0; l < tile_C::ne; ++l) {
-        sum[j0 / kWideGroup * tile_C::ne + l] +=
-            dB[l % 2] * (C[0].x[l] * dA[l / 2][k01 / 4 + 0] + C[1].x[l] * dA[l / 2][k01 / 4 + 1]);
-      }
-    }
-  }
+  // ids_dst + ids_src, the y tile of one pass padded to the thread count, the type's x tile
+  return 2 * kWide + pad_to(mmq_wide_pass_cols<kWide>() * kTileYK, kNWarps * kWarpSize) +
+         kMmqY * MmqTraits<kType>::kTileXK;
 }
 
 // One pass over kNow groups (up to 32 columns) of a block: gather their activations for the
-// 128-value half k00 of the loaded x tile through the route ids, then multiply.
-template <int kNow>
+// 128-value half k00 of the loaded x tile through the route ids, then multiply. The product is
+// the type's own over kNow * 8 columns: below 48 columns it takes 8 columns a group with one warp
+// on 16 rows of N and every group (mmq_granularity), which is the 16-route kernel's arrangement.
+template <int kType, int kNow>
 static __device__ __forceinline__ void mmq_wide_pass(
     const int* __restrict__ y,
     const int64_t b128,
@@ -114,6 +54,7 @@ static __device__ __forceinline__ void mmq_wide_pass(
     float* __restrict__ sum,
     const int k00) {
   constexpr int kWords = kNow * kWideGroup * kTileYK;
+  static_assert(mmq_granularity(kNow * kWideGroup) == kWideGroup, "a pass keeps 8 columns a group");
   const int tid = threadIdx.y * kWarpSize + threadIdx.x;
 #pragma unroll
   for (int l0 = 0; l0 < kWords; l0 += kNWarps * kWarpSize) {
@@ -127,7 +68,7 @@ static __device__ __forceinline__ void mmq_wide_pass(
 
   __syncthreads();
 
-  vec_dot_q8_0_16_q8_1_mma_groups<kNow>(tile_x, tile_y, sum, k00);
+  MmqTraits<kType>::template dot<kNow * kWideGroup, kMmqY>(tile_x, tile_y, sum, k00);
 
   __syncthreads();
 }
@@ -135,7 +76,7 @@ static __device__ __forceinline__ void mmq_wide_pass(
 // One block with its first kGroups column groups in use, kGroups a compile-time count: the passes
 // of 32 columns, the groups and the write-back have constant bounds, as in the 16-route kernel
 // (a run-time group count inside the loops cost 40 % on SM120).
-template <typename scalar_t, int kGroups, bool need_check>
+template <typename scalar_t, int kType, int kGroups, bool need_check>
 static __device__ __forceinline__ void mmq_wide_block(
     const char* __restrict__ xt,
     const int* __restrict__ y,
@@ -159,11 +100,11 @@ static __device__ __forceinline__ void mmq_wide_block(
 #define SGLANG_MMQ_WIDE_PASS(P)                                                                                  \
   if constexpr (kGroups > (P) * kPassGroups) {                                                                   \
     constexpr int kNow = kGroups - (P) * kPassGroups < kPassGroups ? kGroups - (P) * kPassGroups : kPassGroups;  \
-    mmq_wide_pass<kNow>(                                                                                         \
+    mmq_wide_pass<kType, kNow>(                                                                                  \
         y, b128, ids_src + (P) * kWidePass, tile_y, tile_x, sum + (P) * kPassGroups * tile_C::ne, k * kTileNeK); \
   }
   for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
-    load_tiles_iq2_s<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);
+    MmqTraits<kType>::template load<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);
 
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -195,19 +136,24 @@ static __device__ __forceinline__ void mmq_wide_block(
 }
 
 // grid (num_blocks of kWide sorted rows, ceil(N / 128)), block (32, 8).
-// x: IQ2_S weights [E, N, K / 256 * 82]; y: [K / 128][nrows_y] block_q8_1_mmq; dst: [numel, N].
+// x: packed weights [expert_hi - expert_lo, N, row_bytes] of type kType; y: [K / 128][nrows_y]
+// block_q8_1_mmq in the layout the type's product reads; dst: [numel, N].
 // sorted_ids / expert_ids / num_tokens_post_padded come from moe_align_block_size with block size
 // kWide (pad_expert_ids): a sorted id s < numel is route s, its activation row is s / top_k
 // (top_k = 1 for the down projection); s >= numel pads. A CTA past num_tokens_post_padded, of a
-// negative expert or with no route leaves at once, so the grid is sized from the static bound.
+// expert outside [expert_lo, expert_hi) or with no route leaves at once, so the grid is sized from
+// the static bound. The range is that of a layer whose cold experts come in groups of their own
+// types: x holds the experts of one group, expert e at index e - expert_lo, and the blocks of the
+// other groups are skipped (expert_lo = 0 and expert_hi = the expert count: a one-type layer).
 // The y tile holds one pass of 32 columns: with the x tile the CTA stays under 50 KiB of shared
 // memory whatever kWide (two CTAs a multiprocessor on a card with 100 KiB each, as the 16-route
-// kernel). kSkip = false multiplies every group of every block (a reference for measurements).
+// kernel; Q2_K's tile of 100 words a row takes 54 to 56 KiB in both kernels).
+// kSkip = false multiplies every group of every block (a reference for measurements).
 // sorted_rows (may be null): the output row of each sorted column when the caller keeps the rows
 // of the active routes only (a compact output); null writes route s to row s. The arithmetic of a
 // (route, row) does not depend on it.
-template <typename scalar_t, int kWide, bool need_check, bool kSkip>
-__global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_iq2_s_kernel(
+template <typename scalar_t, int kType, int kWide, bool need_check, bool kSkip>
+__global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_kernel(
     const char* __restrict__ x,
     const int* __restrict__ y,
     const int32_t* __restrict__ sorted_ids,
@@ -222,7 +168,8 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_iq2_s
     const int nrows_y,
     const int top_k,
     const int numel,
-    const int num_experts) {
+    const int expert_lo,
+    const int expert_hi) {
   typedef tile<16, 8, int> tile_C;
   constexpr int kMaxGroups = kWide / kWideGroup;
   static_assert(kWide == 16 || kWide == 32 || kWide == 64 || kWide == 128, "kWide: 16, 32, 64 or 128");
@@ -241,7 +188,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_iq2_s
     return;
   }
   const int expert = expert_ids[jt];
-  if (expert < 0 || expert >= num_experts) {
+  if (expert < expert_lo || expert >= expert_hi) {
     return;
   }
 
@@ -272,7 +219,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_iq2_s
     }
   }
 
-  const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
+  const char* xt = x + (int64_t)(expert - expert_lo) * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
   const int blocks_per_row = ncols_x / QK_K;
   scalar_t* out = dst + it * kMmqY;
@@ -281,7 +228,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_wide_iq2_s
 #define SGLANG_MMQ_WIDE_CASE(G)                                                                                        \
   case G:                                                                                                              \
     if constexpr (G <= kMaxGroups) {                                                                                   \
-      mmq_wide_block<scalar_t, G, need_check>(                                                                         \
+      mmq_wide_block<scalar_t, kType, G, need_check>(                                                                  \
           xt, y, ids_dst, ids_src, tile_y, tile_x, out, blocks_per_row, nrows_x, stride_row_x, nrows_y, tile_x_max_i); \
     }                                                                                                                  \
     break;

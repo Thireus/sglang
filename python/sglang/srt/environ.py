@@ -2547,7 +2547,8 @@ class Envs:
     # between; 64 keeps every captured decode batch (54 tokens at most) on the
     # vector kernels, as the earlier kernels did.
     SGLANG_HOTCOLD_MMQ_MIN_TOKENS = EnvInt(64)
-    # The wide-block MMQ kernel (IQ2_S): up to this many routes of one expert per
+    # The wide-block MMQ kernel (IQ2_S and the other cold types of COLD_PATH_TYPES["wide"]
+    # in layers/quantization/hotcold.py): up to this many routes of one expert per
     # CTA (16, 32, 64 or 128) instead of 16, and only the groups of 8 columns that
     # hold a route are multiplied; 0 = the 16-route kernel. Same output bits. A CTA
     # unpacks its weight tile once whatever its fill: about 10 us per block of an
@@ -2557,7 +2558,8 @@ class Envs:
     # 30 to 51 % (layers 0, 20 and 39, real and synthetic routes); 5 to 31 % less
     # at 512 tokens, 30 to 36 % less at 8,192.
     SGLANG_HOTCOLD_MMQ_WIDE = EnvInt(64)
-    # The staged MMQ kernel (IQ2_S), the default above MMQ_MIN_TOKENS: the wide-block
+    # The staged MMQ kernel (IQ2_S's own, and one template for the other cold types of
+    # COLD_PATH_TYPES["staged"]), the default above MMQ_MIN_TOKENS: the wide-block
     # kernel's result (same output bits) with up to this many routes of one expert
     # per CTA (32 or 64); 0 = the wide-block kernel (MMQ_WIDE). The wide-block kernel
     # waits for memory: cut in stages, its unpack alone is 62 to 77 % of its time and
@@ -2606,7 +2608,9 @@ class Envs:
     # With SGLANG_HOTCOLD_MMQ_WIDE=0: the 16-route kernel's BLOCK is 32 from this
     # many tokens, 16 below; 0 keeps 16 everywhere. Same output bits.
     SGLANG_HOTCOLD_MMQ_WIDE_MIN_TOKENS = EnvInt(0)
-    # The multi-route vector kernel (IQ2_S): the vector kernel's arithmetic with the
+    # The multi-route vector kernel (IQ2_S and the other types of the cold tier's
+    # COLD_PATH_TYPES["vecm"]; the figures here are IQ2_S's): its arithmetic is the
+    # vector kernel's, with the
     # routes grouped per expert in blocks of VECM_ROUTES (2, 4 or 8) routes, a grid
     # of VECM_LANES CTAs per 8 rows whatever the batch (a CTA walks every LANES-th
     # block; the vector kernel launches a CTA per route and 8 rows, also for the

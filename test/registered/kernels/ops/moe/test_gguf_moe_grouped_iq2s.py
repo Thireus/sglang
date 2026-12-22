@@ -292,7 +292,22 @@ def _down_with_its_own_quantisation(a, w2, sorted_ids, expert_ids, ntp, routes=4
     )
     _jit_gguf_moe_vec_multi_module(
         a.dtype, IQ2_S, routes, GGUF_MOE_VEC_MULTI_DEFAULT_ROWS, True
-    ).project(a, w2, sorted_ids, expert_ids, ntp, y, quantized, 1, HIDDEN, rows, 16, 0)
+    ).project(
+        a,
+        w2,
+        sorted_ids,
+        expert_ids,
+        ntp,
+        y,
+        quantized,
+        1,
+        HIDDEN,
+        rows,
+        16,
+        0,
+        0,
+        w2.shape[0],
+    )
     return y, quantized
 
 

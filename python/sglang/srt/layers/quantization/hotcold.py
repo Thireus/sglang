@@ -49,6 +49,8 @@ VEC_MAX_ROWS = 65535
 # process a type pair).
 _KERNELS_LOGGED = False
 _GROUP_KERNELS_LOGGED: set = set()
+# check_kernels logs the groups' one call once a process a list of type pairs.
+_GROUP_CALLS_LOGGED: set = set()
 
 
 def _first_kernels_log(group: Optional[str], w13_type: int, w2_type: int) -> bool:
@@ -105,6 +107,21 @@ _IQ2_S = 22
 _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
+# The cold types each specialised path serves; a group takes a path when both of its
+# types are in the set (cold_moe asks it per group).
+COLD_PATH_TYPES: Dict[str, frozenset] = {
+    "vecm": frozenset(
+        {2, 22, 138, 153, 156, 158}
+    ),  # multi-route vector kernel and its decode pack
+    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ
+    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows
+    "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
+}
+
+
+def cold_path_serves(path: str, w13_type: int, w2_type: int) -> bool:
+    """Whether the specialised path ``path`` is built for both cold types."""
+    return {int(w13_type), int(w2_type)} <= COLD_PATH_TYPES[path]
 
 
 def _cold_kernel_mode() -> str:
@@ -129,9 +146,10 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
     choice never looks at the routes: a captured graph has no data-dependent branch.
 
     auto: MMQ above SGLANG_HOTCOLD_MMQ_MIN_TOKENS tokens when it is built for the
-    types; up to that many tokens, for IQ2_S, the multi-route vector kernel from
-    SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens (SGLANG_HOTCOLD_VEC_MULTI=0 turns it
-    off), else the vector kernel. legacy: the earlier kernels (the vector
+    types; up to that many tokens, for the types of COLD_PATH_TYPES["vecm"], the
+    multi-route vector kernel from SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens
+    (SGLANG_HOTCOLD_VEC_MULTI=0 turns it off), else the vector kernel. legacy:
+    the earlier kernels (the vector
     kernel at one row per CTA, MMQ in blocks of 16). dequant, whatever the mode:
     SGLANG_GGUF_NATIVE_TYPES leaves out one of the layer's types (dequantise and
     multiply expert by expert, eager only)."""
@@ -141,8 +159,11 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
     if mode == "vec":
         return "vec"
     if mode == "vecm":
-        if {int(w13_type), int(w2_type)} != {22}:
-            raise RuntimeError("SGLANG_HOTCOLD_COLD_KERNEL=vecm serves IQ2_S (22) only")
+        if not cold_path_serves("vecm", w13_type, w2_type):
+            raise RuntimeError(
+                "SGLANG_HOTCOLD_COLD_KERNEL=vecm serves types "
+                f"{sorted(COLD_PATH_TYPES['vecm'])} only, not {w13_type}/{w2_type}"
+            )
         return "vecm"
     supported = {int(w13_type), int(w2_type)} <= _mmq_types()
     if mode == "mmq":
@@ -156,7 +177,7 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
         return "mmq"
     if (
         mode == "auto"
-        and {int(w13_type), int(w2_type)} == {_IQ2_S}
+        and cold_path_serves("vecm", w13_type, w2_type)
         and envs.SGLANG_HOTCOLD_VEC_MULTI.get()
         and envs.SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS.get()
         <= tokens
@@ -168,9 +189,11 @@ def select_cold_kernel(tokens: int, w13_type: int, w2_type: int) -> str:
 
 def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the wide-block MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_WIDE; IQ2_S only), or 0 for the 16-route kernel. Same bits
-    either way; one answer per (tokens, types)."""
-    if _cold_kernel_mode() == "legacy" or {int(w13_type), int(w2_type)} != {_IQ2_S}:
+    (SGLANG_HOTCOLD_MMQ_WIDE; the types of COLD_PATH_TYPES["wide"]), or 0 for the
+    16-route kernel. Same bits either way; one answer per (tokens, types)."""
+    if _cold_kernel_mode() == "legacy" or not cold_path_serves(
+        "wide", w13_type, w2_type
+    ):
         return 0
     wide = envs.SGLANG_HOTCOLD_MMQ_WIDE.get()
     if wide <= 0:
@@ -184,9 +207,12 @@ def select_mmq_wide(tokens: int, w13_type: int, w2_type: int) -> int:
 
 def select_mmq_staged(tokens: int, w13_type: int, w2_type: int) -> int:
     """Routes of one expert per CTA of the staged MMQ kernel for this batch
-    (SGLANG_HOTCOLD_MMQ_STAGED; IQ2_S only), or 0 for the wide-block or 16-route
-    kernel. Same bits either way; one answer per (tokens, types)."""
-    if _cold_kernel_mode() == "legacy" or {int(w13_type), int(w2_type)} != {_IQ2_S}:
+    (SGLANG_HOTCOLD_MMQ_STAGED; the types of COLD_PATH_TYPES["staged"]), or 0 for
+    the wide-block or 16-route kernel. Same bits either way; one answer per
+    (tokens, types)."""
+    if _cold_kernel_mode() == "legacy" or not cold_path_serves(
+        "staged", w13_type, w2_type
+    ):
         return 0
     staged = envs.SGLANG_HOTCOLD_MMQ_STAGED.get()
     if staged <= 0:
@@ -206,6 +232,7 @@ def select_prefill_float(tokens: int, w13_type: int, w2_type: int) -> bool:
     the activations); one answer per (tokens, types)."""
     return (
         bool(envs.SGLANG_HOTCOLD_PREFILL_FLOAT.get())
+        and cold_path_serves("f16_staged", w13_type, w2_type)
         and select_mmq_staged(tokens, w13_type, w2_type) > 0
     )
 
@@ -281,6 +308,18 @@ def select_decode_align(tokens: int, w13_type: int, w2_type: int, num_cold: int)
     if not envs.SGLANG_HOTCOLD_DECODE_ALIGN.get() or _cold_kernel_mode() == "legacy":
         return 0
     if select_cold_kernel(tokens, w13_type, w2_type) != "vecm":
+        return 0
+    block = envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
+    return block if _split_align_serves(num_cold, block) else 0
+
+
+def select_decode_align_groups(tokens: int, groups: tuple, num_cold: int) -> int:
+    """select_decode_align for a layer of several cold groups: the block when one of
+    its groups runs the multi-route vector kernel in the groups' one call."""
+    if not envs.SGLANG_HOTCOLD_DECODE_ALIGN.get() or _cold_kernel_mode() == "legacy":
+        return 0
+    plans = select_cold_group_paths(tokens, groups)
+    if plans is None or "vecm" not in [path for path, _ in plans]:
         return 0
     block = envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
     return block if _split_align_serves(num_cold, block) else 0
@@ -451,12 +490,33 @@ def _vec_rows_per_block():
     return 1 if envs.SGLANG_HOTCOLD_COLD_KERNEL.get() == "legacy" else None
 
 
-def _vec_project(x, weight, ids, top_k, qtype, rows, tokens):
+def _vec_project(x, weight, ids, top_k, qtype, rows, tokens, **group):
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec
 
     return gguf_moe_a8_vec(
-        x, weight, ids, top_k, qtype, rows, tokens, rows_per_block=_vec_rows_per_block()
+        x,
+        weight,
+        ids,
+        top_k,
+        qtype,
+        rows,
+        tokens,
+        rows_per_block=_vec_rows_per_block(),
+        **group,
     )
+
+
+def _vec_quantize(x, qtype):
+    """The Q8_1 rows of x the vector kernels read (one launch), for several groups."""
+    from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec_quantize
+
+    return gguf_moe_a8_vec_quantize(x, qtype, _vec_rows_per_block())
+
+
+def _mmq_layout(qtype) -> str:
+    from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq_layout
+
+    return gguf_moe_mmq_layout(qtype)
 
 
 def _dequant_serves(qtype) -> bool:
@@ -502,7 +562,17 @@ def _mmq_align(ids, block, num_experts):
 
 
 def _mmq_project(
-    x, weight, sorted_ids, expert_ids, post_padded, qtype, rows, top_k, tokens, block
+    x,
+    weight,
+    sorted_ids,
+    expert_ids,
+    post_padded,
+    qtype,
+    rows,
+    top_k,
+    tokens,
+    block,
+    **group,
 ):
     from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq
 
@@ -517,6 +587,7 @@ def _mmq_project(
         top_k,
         tokens,
         block,
+        **group,
     )
 
 
@@ -533,6 +604,7 @@ def _mmq_wide_project(
     wide,
     sorted_rows=None,
     out_rows=None,
+    **group,
 ):
     from sglang.kernels.ops.moe.gguf_moe_mmq_wide import gguf_moe_mmq_wide
 
@@ -551,6 +623,7 @@ def _mmq_wide_project(
         zero_init=False,
         sorted_rows=sorted_rows,
         out_rows=out_rows,
+        **group,
     )
 
 
@@ -567,6 +640,7 @@ def _mmq_staged_project(
     wide,
     sorted_rows=None,
     out_rows=None,
+    **group,
 ):
     from sglang.kernels.ops.moe.gguf_moe_mmq_staged import gguf_moe_mmq_staged
 
@@ -584,6 +658,7 @@ def _mmq_staged_project(
         zero_init=False,
         sorted_rows=sorted_rows,
         out_rows=out_rows,
+        **group,
     )
 
 
@@ -600,6 +675,7 @@ def _f16_staged_project(
     wide,
     sorted_rows=None,
     out_rows=None,
+    **group,
 ):
     from sglang.kernels.ops.moe.gguf_moe_f16_staged import gguf_moe_f16_staged
 
@@ -617,6 +693,7 @@ def _f16_staged_project(
         zero_init=False,
         sorted_rows=sorted_rows,
         out_rows=out_rows,
+        **group,
     )
 
 
@@ -663,7 +740,17 @@ def _counted_swiglu(h, count, limit):
 
 
 def _mmq_staged_project_counted(
-    a, weight, sorted_rows, expert_ids, post_padded, qtype, rows, bound, wide, count
+    a,
+    weight,
+    sorted_rows,
+    expert_ids,
+    post_padded,
+    qtype,
+    rows,
+    bound,
+    wide,
+    count,
+    **group,
 ):
     """The down projection of a compact call: a holds one row per cold route in a buffer of
     ``bound`` rows, its sorted ids are the compact rows, and only the first count[0] rows are
@@ -683,6 +770,7 @@ def _mmq_staged_project_counted(
         wide,
         zero_init=False,
         row_count=count,
+        **group,
     )
 
 
@@ -704,6 +792,7 @@ def _vecm_project(
     tokens,
     routes,
     lanes=None,
+    **group,
 ):
     from sglang.kernels.ops.moe.gguf_moe_vec_multi import gguf_moe_vec_multi
 
@@ -720,6 +809,7 @@ def _vecm_project(
         routes,
         lanes=envs.SGLANG_HOTCOLD_VECM_LANES.get() if lanes is None else lanes,
         zero_init=False,
+        **group,
     )
 
 
@@ -1094,6 +1184,271 @@ class _SlotOffsetCollector:
         self.collector.accumulate(layer_id, x, a, slots)
 
 
+# The paths whose ops take a cold group's expert range and the shared output buffer
+# (expert_range, out). A group whose slots start above 0 runs on these only; the first
+# group (slots from 0) may take any path, its kernel's own expert count being the end
+# of its range.
+_RANGE_PATHS = frozenset({"vec", "vecm", "mmq", "wide", "staged"})
+
+
+def _group_path(tokens: int, w13_type: int, w2_type: int, kernel=None) -> tuple:
+    """(path, block) of a cold group's projections at this token count, as cold_moe
+    chooses them for a one-type layer of its types: 'vec', 'vecm', 'mmq' (the 16-route
+    MMQ), 'wide', 'staged', 'f16_staged' or 'dequant'; block = routes a block (0 for
+    the paths without an alignment)."""
+    chosen = (
+        kernel if kernel is not None else select_cold_kernel(tokens, w13_type, w2_type)
+    )
+    if chosen in ("vec", "dequant"):
+        return chosen, 0
+    if chosen == "vecm":
+        return "vecm", envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
+    staged = select_mmq_staged(tokens, w13_type, w2_type)
+    if staged:
+        if select_prefill_float(tokens, w13_type, w2_type):
+            return "f16_staged", staged
+        return "staged", staged
+    wide = select_mmq_wide(tokens, w13_type, w2_type)
+    if wide:
+        return "wide", wide
+    block = select_mmq_block(tokens, w13_type)
+    if select_mmq_block(tokens, w2_type) != block:
+        raise RuntimeError("the cold w13 and w2 types need one MMQ block size")
+    return "mmq", block
+
+
+def select_cold_group_paths(
+    tokens: int, groups: tuple, kernel=None, top_k: int = 1
+) -> Optional[tuple]:
+    """((path, block), ...) a group of a layer of several cold groups for one call
+    (cold_moe_groups): each group's path and block are those a one-type layer of its
+    types takes at this token count. None when the layer runs its groups one after
+    the other instead: a group on dequantise-and-multiply, the vector kernel above its
+    route limit, or a group whose slots start above 0 on a path whose kernel takes no
+    expert range (a path outside _RANGE_PATHS): such a group would leave its fast path
+    for the kernel every type has, which costs more than the loop's own alignment. One
+    answer per (tokens, groups): a captured graph and its replay agree."""
+    plans = []
+    for g in groups:
+        path, block = _group_path(tokens, g.w13_type, g.w2_type, kernel)
+        if path == "dequant" or (g.lo > 0 and path not in _RANGE_PATHS):
+            return None
+        if path == "vec" and tokens * top_k > VEC_MAX_ROWS:
+            return None
+        plans.append((path, block))
+    return tuple(plans)
+
+
+def _project_groups(
+    inp,
+    groups,
+    weights,
+    types,
+    plans,
+    ids,
+    aligns,
+    rows,
+    top_k,
+    tokens,
+    lanes,
+    quantized=None,
+):
+    """One projection of every cold group into one buffer [tokens * top_k, rows]: each
+    group writes the rows of its routes (its expert range), on its path. The first
+    group makes the buffer when its path takes no range (its op allocates it, as in a
+    one-type layer); else the buffer is new and every group writes into it. The vector
+    kernels' Q8_1 rows of ``inp`` are made once for every vector-kernel group
+    (``quantized``: already made, the decode pack's), the 16-route MMQ's once a layout."""
+    vec_groups = [i for i, (path, _) in enumerate(plans) if path in ("vec", "vecm")]
+    if quantized is None and len(vec_groups) > 1:
+        quantized = _vec_quantize(inp, types[vec_groups[0]])
+    mmq_layouts = [
+        _mmq_layout(t) if p == "mmq" else None for t, (p, _) in zip(types, plans)
+    ]
+    mmq_scratch = {}
+    out = None
+    if plans[0][0] in _RANGE_PATHS:
+        out = inp.new_empty((tokens * top_k, rows))
+    for i, g in enumerate(groups):
+        path, block = plans[i]
+        weight, qtype = weights[i], types[i]
+        sorted_ids, expert_ids, post_padded = aligns.get(block, (None, None, None))
+        kw = {}
+        if path in _RANGE_PATHS:
+            kw = {"expert_range": (g.lo, g.hi), "out": out}
+        if path == "vec":
+            if quantized is not None:
+                kw.update(quantized_input=quantized, prequantized=True)
+            result = _vec_project(inp, weight, ids, top_k, qtype, rows, tokens, **kw)
+        elif path == "vecm":
+            if quantized is not None:
+                kw["quantized_input"] = quantized
+            result = _vecm_project(
+                inp,
+                weight,
+                sorted_ids,
+                expert_ids,
+                post_padded,
+                qtype,
+                rows,
+                top_k,
+                tokens,
+                block,
+                lanes,
+                **kw,
+            )
+        elif path == "mmq":
+            layout = mmq_layouts[i]
+            if layout in mmq_scratch:
+                kw.update(quantized_input=mmq_scratch[layout], prequantized=True)
+            elif mmq_layouts.count(layout) > 1:
+                mmq_scratch[layout] = torch.empty(
+                    (inp.shape[1] // 128, tokens, 36),
+                    dtype=torch.int32,
+                    device=inp.device,
+                )
+                kw["quantized_input"] = mmq_scratch[layout]
+            result = _mmq_project(
+                inp,
+                weight,
+                sorted_ids,
+                expert_ids,
+                post_padded,
+                qtype,
+                rows,
+                top_k,
+                tokens,
+                block,
+                **kw,
+            )
+        else:
+            project = {
+                "wide": _mmq_wide_project,
+                "staged": _mmq_staged_project,
+                "f16_staged": _f16_staged_project,
+            }[path]
+            result = project(
+                inp,
+                weight,
+                sorted_ids,
+                expert_ids,
+                post_padded,
+                qtype,
+                rows,
+                top_k,
+                tokens,
+                block,
+                **kw,
+            )
+        if out is None:
+            out = result
+    return out
+
+
+def _cold_moe_one_call(
+    x,
+    groups,
+    weights,
+    plans,
+    topk_weights,
+    ids,
+    swiglu_limit,
+    *,
+    layer_id,
+    collector,
+    fold_into,
+    aligned,
+):
+    """cold_moe_groups' call on the kernels (plans: select_cold_group_paths)."""
+    tokens, top_k = ids.shape
+    routes = tokens * top_k
+    num_cold = groups[-1].hi
+    inter2, rows2 = weights[0][0].shape[1], weights[0][1].shape[1]
+    paths = [path for path, _ in plans]
+    # One alignment over all cold slots a block size (one for the groups of one kernel
+    # family; the route split's for its block): a group's blocks are its own experts'.
+    aligns = {}
+    for path, block in plans:
+        if block and block not in aligns:
+            if aligned is not None and aligned[0] == block:
+                aligns[block] = tuple(aligned[1:])
+            else:
+                aligns[block] = _mmq_align(ids, block, num_cold)
+    lanes = select_vecm_lanes(tokens) if "vecm" in paths else None
+    if lanes is not None and lanes == envs.SGLANG_HOTCOLD_VECM_LANES.get():
+        lanes = None  # the op's own reading of the switch, as cold_moe
+    w13s = [w13 for w13, _ in weights]
+    w2s = [w2 for _, w2 in weights]
+    t13 = [g.w13_type for g in groups]
+    t2 = [g.w2_type for g in groups]
+    if (
+        all(path == "staged" for path in paths)
+        and len(aligns) == 1
+        and "staged" in _RANGE_PATHS
+        and select_prefill_compact(x, top_k, collector, swiglu_limit)
+    ):
+        ((block, (sorted_ids, expert_ids, post_padded)),) = aligns.items()
+        # the compact rows (cold_moe): one row map for all groups, each group's staged
+        # calls write the compact rows of its routes
+        rows, sorted_rows, count = _compact_row_map(ids, sorted_ids, post_padded)
+        h = x.new_empty((routes, inter2))
+        for g, w13 in zip(groups, w13s):
+            _mmq_staged_project(
+                x,
+                w13,
+                sorted_ids,
+                expert_ids,
+                post_padded,
+                g.w13_type,
+                inter2,
+                top_k,
+                tokens,
+                block,
+                sorted_rows=sorted_rows,
+                out_rows=routes,
+                expert_range=(g.lo, g.hi),
+                out=h,
+            )
+        a = _counted_swiglu(h, count, swiglu_limit)
+        y = x.new_empty((routes, rows2))
+        for g, w2 in zip(groups, w2s):
+            _mmq_staged_project_counted(
+                a,
+                w2,
+                sorted_rows,
+                expert_ids,
+                post_padded,
+                g.w2_type,
+                rows2,
+                routes,
+                block,
+                count,
+                expert_range=(g.lo, g.hi),
+                out=y,
+            )
+        out = _compact_weight_and_sum(y, topk_weights, rows)
+        return out if fold_into is None else fold_into.add_(out)
+    h = _project_groups(
+        x, groups, w13s, t13, plans, ids, aligns, inter2, top_k, tokens, lanes
+    )
+    decode = all(path in ("vec", "vecm") for path in paths)
+    quantized = None
+    if decode and select_decode_swiglu_q8(h, swiglu_limit, collector):
+        # the decode pack's SwiGLU and Q8_1 rows of the cold routes, once for all groups
+        a, quantized = _swiglu_q8(h, ids, swiglu_limit)
+    else:
+        a = _clamped_swiglu(h, swiglu_limit)
+        if collector is not None:
+            collector.accumulate(layer_id, x, a, ids)
+    y = _project_groups(
+        a, groups, w2s, t2, plans, ids, aligns, rows2, 1, routes, lanes, quantized
+    )
+    if decode and select_decode_sum_fold(y, top_k, fold_into):
+        return _dense_sum_fold(y, topk_weights, ids, fold_into)
+    out = _weight_and_sum(y, topk_weights, ids, tokens, top_k)
+    return out if fold_into is None else fold_into.add_(out)
+
+
 def cold_moe_groups(
     x: torch.Tensor,
     groups: tuple,
@@ -1109,11 +1464,85 @@ def cold_moe_groups(
     use_kernels: Optional[bool] = None,
     kernel: Optional[str] = None,
     fold_into: Optional[torch.Tensor] = None,
+    aligned: Optional[tuple] = None,
 ) -> torch.Tensor:
     """cold_moe for a layer whose cold experts are in several groups of their own
     ggml types (``groups``: ColdGroupSlots, contiguous slot ranges; ``weights``: each
     group's (w13_qweight, w2_qweight); ``slot_tables``: each group's int32
     [num_cold + 1] table from ``cold_ids + 1`` to the group's local slot, -1 outside).
+
+    On the kernels, one call (select_cold_group_paths): one alignment of the routes
+    over all cold slots (the slots are group-major, so a group's experts are one
+    range; ``aligned``: the route split's, as for cold_moe), the gate/up projection
+    once a group into one buffer (each group's kernel takes its expert range and
+    skips the others' routes), one activation over all routes, the down projection
+    once a group into one buffer, one route-weight-and-sum. Each group's kernel is
+    the one a one-type layer of its types takes at this token count (see
+    select_cold_group_paths for the exceptions, all of the same bits). A route's row
+    is bit for bit the one a one-type layer of its group's type gives, and the sum is
+    that layer's sum. Nothing is read on the host: the call can be captured in a
+    CUDA graph, and a group with no route in the batch still launches.
+
+    Off the kernels (the CPU reference) and when select_cold_group_paths gives None,
+    the group loop below."""
+    tokens = x.shape[0]
+    if use_kernels is None:
+        use_kernels = x.is_cuda
+    if use_kernels and tokens > 0:
+        plans = select_cold_group_paths(tokens, groups, kernel, cold_ids.shape[1])
+        if plans is not None:
+            ids = (
+                cold_ids
+                if cold_ids.dtype == torch.int32
+                else cold_ids.clamp_min(-1).to(torch.int32)
+            ).contiguous()
+            return _cold_moe_one_call(
+                x,
+                groups,
+                weights,
+                plans,
+                topk_weights,
+                ids,
+                swiglu_limit,
+                layer_id=layer_id,
+                collector=collector,
+                fold_into=fold_into,
+                aligned=aligned,
+            )
+    return _cold_moe_group_loop(
+        x,
+        groups,
+        weights,
+        slot_tables,
+        topk_weights,
+        cold_ids,
+        swiglu_limit,
+        layer_id=layer_id,
+        reference_weights=reference_weights,
+        collector=collector,
+        use_kernels=use_kernels,
+        kernel=kernel,
+        fold_into=fold_into,
+    )
+
+
+def _cold_moe_group_loop(
+    x: torch.Tensor,
+    groups: tuple,
+    weights: tuple,
+    slot_tables: tuple,
+    topk_weights: torch.Tensor,
+    cold_ids: torch.Tensor,
+    swiglu_limit: Optional[float],
+    *,
+    layer_id: int = -1,
+    reference_weights: Optional[tuple] = None,
+    collector: Optional[HotColdImatrixCollector] = None,
+    use_kernels: Optional[bool] = None,
+    kernel: Optional[str] = None,
+    fold_into: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """cold_moe_groups as a loop over the groups.
 
     Each group runs cold_moe on its own routes (the others at -1), on the kernels of
     its types as a one-type layer chooses them, up to the projected rows; the rows of
@@ -1370,6 +1799,7 @@ class ColdGGUFExperts(nn.Module):
                 self._check_kernels_of(
                     g.w13_type, g.w2_type, g.count, pair, group=g.name
                 )
+            self._check_group_call_kernels()
             return
         if not self.w13_qweight.is_cuda:
             return
@@ -1379,6 +1809,98 @@ class ColdGGUFExperts(nn.Module):
             self.num_cold,
             (self.w13_qweight, self.w2_qweight),
         )
+
+    def _check_group_call_kernels(self) -> None:
+        """The builds of the groups' one call (cold_moe_groups) beyond each group's
+        own: a path a group takes there and not alone (a fast path's place given to the
+        kernel every type has, the block the aligned groups share) and the decode
+        pack's SwiGLU with Q8_1, at every token count that changes the answer."""
+        mode = _cold_kernel_mode()
+        counts = {
+            1,
+            envs.SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS.get(),
+            envs.SGLANG_HOTCOLD_MMQ_MIN_TOKENS.get(),
+            envs.SGLANG_HOTCOLD_MMQ_MIN_TOKENS.get() + 1,
+            envs.SGLANG_HOTCOLD_MMQ_WIDE_MIN_TOKENS.get(),
+        }
+        builds = set()
+        decode = False
+        for tokens in sorted(t for t in counts if t > 0):
+            plans = select_cold_group_paths(tokens, self.groups)
+            if plans is None:
+                continue
+            decode |= all(path in ("vec", "vecm") for path, _ in plans)
+            for g, (path, block) in zip(self.groups, plans):
+                for t in sorted({g.w13_type, g.w2_type}):
+                    builds.add((path, t, block))
+        bf16 = torch.bfloat16
+        for path, t, block in sorted(builds):
+            if path == "vec":
+                from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
+
+                _jit_gguf_moe_vec_module(bf16, t, _vec_rows_per_block())
+            elif path == "vecm":
+                from sglang.kernels.ops.moe.gguf_moe_vec_multi import (
+                    GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
+                    _jit_gguf_moe_vec_multi_module,
+                )
+
+                _jit_gguf_moe_vec_multi_module(
+                    bf16, t, block, GGUF_MOE_VEC_MULTI_DEFAULT_ROWS, True
+                )
+            elif path == "mmq":
+                from sglang.kernels.ops.moe.gguf_moe_mmq import _jit_gguf_moe_mmq_module
+
+                _jit_gguf_moe_mmq_module(bf16, t, block)
+            elif path == "wide":
+                from sglang.kernels.ops.moe.gguf_moe_mmq_wide import (
+                    _jit_gguf_moe_mmq_wide_module,
+                )
+
+                _jit_gguf_moe_mmq_wide_module(bf16, t, block, True)
+            elif path == "staged":
+                from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
+                    _jit_gguf_moe_mmq_staged_module,
+                )
+
+                _jit_gguf_moe_mmq_staged_module(bf16, t, block)
+            elif path == "f16_staged":
+                from sglang.kernels.ops.moe.gguf_moe_f16_staged import (
+                    _jit_gguf_moe_f16_staged_module,
+                )
+
+                _jit_gguf_moe_f16_staged_module(bf16, t, block)
+        if (
+            decode
+            and mode != "legacy"
+            and self.swiglu_limit is not None
+            and envs.SGLANG_HOTCOLD_DECODE_SWIGLU_Q8.get()
+        ):
+            from sglang.kernels.ops.moe.gguf_moe_cold_swiglu import (
+                _jit_gguf_moe_cold_swiglu_q8_module,
+            )
+
+            _jit_gguf_moe_cold_swiglu_q8_module(bf16)
+        key = tuple((g.w13_type, g.w2_type) for g in self.groups)
+        if key not in _GROUP_CALLS_LOGGED:
+            _GROUP_CALLS_LOGGED.add(key)
+            logger.info(
+                "hot/cold cold groups %s: one call a layer (one alignment, activation "
+                "and sum; each group's projections on its own kernels), paths %s",
+                "+".join(f"{a}/{b}" for a, b in key),
+                "; ".join(
+                    f"{t} tokens "
+                    + (
+                        "group loop"
+                        if plans is None
+                        else ", ".join(
+                            f"{p}{'/' + str(b) if b else ''}" for p, b in plans
+                        )
+                    )
+                    for t in sorted(t for t in counts if t > 0)
+                    for plans in [select_cold_group_paths(t, self.groups)]
+                ),
+            )
 
     def _check_kernels_of(
         self,
@@ -1390,7 +1912,8 @@ class ColdGGUFExperts(nn.Module):
     ) -> None:
         """check_kernels for one type pair: a one-type layer, or one cold group
         (``group``: its kernels log once a process a type pair, on a line of their
-        own; the route split never groups a cold group's routes)."""
+        own; the route split groups its routes when the layer's one call runs the
+        multi-route vector kernel, select_decode_align_groups)."""
         from sglang.kernels.ops.moe.gguf_moe_vec import _jit_gguf_moe_vec_module
 
         types = sorted({w13_type, w2_type})
@@ -1409,7 +1932,7 @@ class ColdGGUFExperts(nn.Module):
         # The MMQ build too, when auto or mmq can take it: a prefill above the
         # token threshold then runs a kernel compiled at load, not at its first call.
         mode = _cold_kernel_mode()
-        multi = types == [_IQ2_S] and (
+        multi = cold_path_serves("vecm", w13_type, w2_type) and (
             mode == "vecm" or (mode == "auto" and envs.SGLANG_HOTCOLD_VEC_MULTI.get())
         )
         if multi:
@@ -1418,13 +1941,14 @@ class ColdGGUFExperts(nn.Module):
                 _jit_gguf_moe_vec_multi_module,
             )
 
-            _jit_gguf_moe_vec_multi_module(
-                torch.bfloat16,
-                _IQ2_S,
-                envs.SGLANG_HOTCOLD_VECM_ROUTES.get(),
-                GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
-                True,
-            )
+            for t in types:
+                _jit_gguf_moe_vec_multi_module(
+                    torch.bfloat16,
+                    t,
+                    envs.SGLANG_HOTCOLD_VECM_ROUTES.get(),
+                    GGUF_MOE_VEC_MULTI_DEFAULT_ROWS,
+                    True,
+                )
         # The decode pack's kernels (cold_moe, HotColdFusedMoE.split_routes), built here
         # too: the first decode batch compiles nothing.
         pack = []
@@ -1435,13 +1959,25 @@ class ColdGGUFExperts(nn.Module):
 
             _jit_gguf_moe_split_module()
             pack.append("route split")
-            if (
-                multi
-                and mode != "legacy"
-                and envs.SGLANG_HOTCOLD_DECODE_ALIGN.get()
-                and group is None
-                and _split_align_serves(num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get())
-            ):
+            if group is not None:
+                # one alignment over the layer's cold slots in the groups' one call
+                grouped = multi and bool(
+                    select_decode_align_groups(
+                        max(1, envs.SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS.get()),
+                        self.groups,
+                        self.num_cold,
+                    )
+                )
+            else:
+                grouped = (
+                    multi
+                    and mode != "legacy"
+                    and envs.SGLANG_HOTCOLD_DECODE_ALIGN.get()
+                    and _split_align_serves(
+                        num_cold, envs.SGLANG_HOTCOLD_VECM_ROUTES.get()
+                    )
+                )
+            if grouped:
                 pack.append("cold routes grouped in the split")
         if (
             multi
@@ -1495,19 +2031,22 @@ class ColdGGUFExperts(nn.Module):
                 _jit_gguf_moe_f16_staged_module,
             )
 
-            _jit_gguf_moe_f16_staged_module(torch.bfloat16, _IQ2_S, staged)
+            for t in types:
+                _jit_gguf_moe_f16_staged_module(torch.bfloat16, t, staged)
         elif staged:
             from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
                 _jit_gguf_moe_mmq_staged_module,
             )
 
-            _jit_gguf_moe_mmq_staged_module(torch.bfloat16, _IQ2_S, staged)
+            for t in types:
+                _jit_gguf_moe_mmq_staged_module(torch.bfloat16, t, staged)
         elif wide:
             from sglang.kernels.ops.moe.gguf_moe_mmq_wide import (
                 _jit_gguf_moe_mmq_wide_module,
             )
 
-            _jit_gguf_moe_mmq_wide_module(torch.bfloat16, _IQ2_S, wide, True)
+            for t in types:
+                _jit_gguf_moe_mmq_wide_module(torch.bfloat16, t, wide, True)
         elif mmq:
             from sglang.kernels.ops.moe.gguf_moe_mmq import _jit_gguf_moe_mmq_module
 
@@ -1642,7 +2181,6 @@ class ColdGGUFExperts(nn.Module):
                 x.device,
             )
         if self.groups is not None:
-            # the route split never groups a cold group's routes (decode_align_block)
             return cold_moe_groups(
                 x,
                 self.groups,
@@ -1656,6 +2194,7 @@ class ColdGGUFExperts(nn.Module):
                 collector=collector,
                 kernel=kernel,
                 fold_into=fold_into,
+                aligned=aligned,
             )
         return cold_moe(
             x,
@@ -1676,8 +2215,9 @@ class ColdGGUFExperts(nn.Module):
 
     def decode_align_block(self, tokens: int) -> int:
         """The block of routes when the layer's route split should also group this
-        batch's cold routes for the multi-route vector kernel, else 0 (always for a
-        layer of several cold groups: each group groups its own routes)."""
+        batch's cold routes for the multi-route vector kernel, else 0. A layer of
+        several cold groups: when a group runs that kernel in the groups' one call (the
+        alignment is over all cold slots, one for every group)."""
         if self.groups is not None:
-            return 0
+            return select_decode_align_groups(tokens, self.groups, self.num_cold)
         return select_decode_align(tokens, self.w13_type, self.w2_type, self.num_cold)

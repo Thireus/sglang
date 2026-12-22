@@ -25,6 +25,11 @@ namespace sglang {
 /// \param num_tokens_post_padded int32[>=1]; blocks at or past it are skipped on the device.
 /// \param output Zero-initialised [tokens * top_k, N]; only valid routes are written.
 /// \param quantized_input Private scratch, int32 [K / 128, tokens, 36].
+/// \param prequantized Nonzero: quantized_input already holds input's rows in this type's layout.
+/// \param layout The activation layout the caller keeps a shared quantized_input in (1: d4; 2: ds4, with
+///        the block sums; 0: a private scratch): it must be the type's own (MmqTraits kActSums).
+/// \param expert_lo, expert_hi weight holds the experts [expert_lo, expert_hi) of expert_ids (one cold
+/// group of a layer); a block of another expert is skipped.
 template <typename scalar_t, int kQuantType, int kBlock>
 void gguf_moe_mmq(
     tvm::ffi::TensorView input,
@@ -36,9 +41,17 @@ void gguf_moe_mmq(
     tvm::ffi::TensorView quantized_input,
     int64_t top_k,
     int64_t row,
-    int64_t tokens) {
+    int64_t tokens,
+    int64_t prequantized,
+    int64_t layout,
+    int64_t expert_lo,
+    int64_t expert_hi) {
   using namespace host;
   using Traits = gguf_mma::MmqTraits<kQuantType>;
+  constexpr int64_t kLayout = gguf_mma::mmq_act_sums<kQuantType>::value ? 2 : 1;
+  CHECK_HOST(layout == 0 || layout == kLayout)
+      << "GGUF MMQ activations in layout " << layout << " for type " << kQuantType << ", whose layout is " << kLayout;
+  CHECK_HOST(prequantized == 0 || layout != 0) << "prequantized GGUF MMQ activations need their layout";
   constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
   CHECK_HOST(tokens >= 0 && tokens <= kMaxIndex && top_k > 0 && top_k <= kMaxIndex);
   CHECK_HOST(row > 0 && row <= kMaxIndex);
@@ -62,6 +75,8 @@ void gguf_moe_mmq(
       << "GGUF MMQ row size differs from ggml_row_size for type " << kQuantType;
   CHECK_HOST(row_bytes.unwrap() % Traits::kAlignment == 0);
   CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxIndex);
+  CHECK_HOST(expert_lo >= 0 && expert_lo < expert_hi && expert_hi <= kMaxIndex);
+  CHECK_HOST(expert_hi - expert_lo == experts.unwrap()) << "the expert range must span the weight's experts";
   CHECK_HOST(row * row_bytes.unwrap() <= kMaxIndex) << "one expert row block must be addressable with int32 offsets";
   TensorMatcher({padded}).with_dtype<int32_t>().with_device(device).verify(sorted_token_ids);
   TensorMatcher({blocks}).with_dtype<int32_t>().with_device(device).verify(expert_ids);
@@ -75,12 +90,14 @@ void gguf_moe_mmq(
 
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
   // by the type: the D4 layout, or the one with the block sums (mmq_classic.cuh, lane KC)
-  gguf_mma::quantize_mmq_q8_1_cuda<scalar_t, kQuantType>(
-      static_cast<const scalar_t*>(input.data_ptr()),
-      quantized_input.data_ptr(),
-      static_cast<int>(k),
-      static_cast<int>(tokens),
-      stream);
+  if (!prequantized) {
+    gguf_mma::quantize_mmq_q8_1_cuda<scalar_t, kQuantType>(
+        static_cast<const scalar_t*>(input.data_ptr()),
+        quantized_input.data_ptr(),
+        static_cast<int>(k),
+        static_cast<int>(tokens),
+        stream);
+  }
 
   constexpr int kSharedBytes = gguf_mma::mmq_shared_words<kQuantType, kBlock>() * sizeof(int);
   const bool need_check = row % gguf_mma::kMmqY != 0;
@@ -106,7 +123,8 @@ void gguf_moe_mmq(
       static_cast<int>(tokens),
       static_cast<int>(top_k),
       static_cast<int>(tokens * top_k),
-      static_cast<int>(experts.unwrap()));
+      static_cast<int>(expert_lo),
+      static_cast<int>(expert_hi));
   CHECK_CUDA(cudaGetLastError());
 }
 

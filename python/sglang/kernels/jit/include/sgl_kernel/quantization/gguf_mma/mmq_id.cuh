@@ -99,7 +99,7 @@ static __device__ __forceinline__ int mmq_get_int_b4(const void* x, const int i3
 // quants plus fp32 scales. x points at the first row of the tile; stride is the row size in bytes
 // (row header included); kbx0 is the QK_K block index along K.
 
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq4_ks(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -108,7 +108,7 @@ static __device__ __forceinline__ void load_tiles_iq4_ks(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -132,7 +132,7 @@ static __device__ __forceinline__ void load_tiles_iq4_ks(
   }
 }
 
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_ks(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -141,7 +141,7 @@ static __device__ __forceinline__ void load_tiles_iq2_ks(
   const int kqsx = threadIdx.x % 16;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 2 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 2 * kWarps) {
     int i = i0 + 2 * threadIdx.y + threadIdx.x / 16;
 
     if (need_check) {
@@ -166,7 +166,7 @@ static __device__ __forceinline__ void load_tiles_iq2_ks(
   }
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 8) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 8) {
     int i = i0 + threadIdx.y * 8 + threadIdx.x / 4;
 
     if (need_check) {
@@ -185,7 +185,7 @@ static __device__ __forceinline__ void load_tiles_iq2_ks(
 }
 
 // IQ4_KSS: the tile of IQ4_KS from 16-bit words (block_iq4_kss): 8 fp32 scales a row.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq4_kss(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -194,7 +194,7 @@ static __device__ __forceinline__ void load_tiles_iq4_kss(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -224,7 +224,7 @@ static __device__ __forceinline__ void load_tiles_iq4_kss(
 
 // IQ5_KS: 8 fp32 scales a row (one per 32 values), row scale x ((scale byte & 254) - 127); bit 0
 // of the scale byte picks the table half, carried here as the sixth index bit.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq5_ks(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -239,7 +239,7 @@ static __device__ __forceinline__ void load_tiles_iq5_ks(
   const uint8_t* a8 = (const uint8_t*)aux32;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -270,7 +270,7 @@ static __device__ __forceinline__ void load_tiles_iq5_ks(
 }
 
 // IQ3_KS: 8 fp32 scales a row (one per 32 values), row scale x (5-bit sub-block scale - 16).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq3_ks(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -280,7 +280,7 @@ static __device__ __forceinline__ void load_tiles_iq3_ks(
   const int kqsx = threadIdx.x % qstep;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -320,7 +320,7 @@ static __device__ __forceinline__ void load_tiles_iq3_ks(
 }
 
 // IQ2_KL: 8 fp32 scales a row (one per 32 values), row scale x (6-bit sub-block scale - 32).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_kl(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -332,7 +332,7 @@ static __device__ __forceinline__ void load_tiles_iq2_kl(
   const uint8_t* a8 = (const uint8_t*)aux32;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -366,7 +366,7 @@ static __device__ __forceinline__ void load_tiles_iq2_kl(
 
 // IQ2_K: 16 fp32 scales a row (one per 16 values), block scale x (4-bit scale - 8): the block-16
 // tile layout and products of IQ2_S.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_k(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -376,7 +376,7 @@ static __device__ __forceinline__ void load_tiles_iq2_k(
   const int kqsx = threadIdx.x % qstep;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -409,7 +409,7 @@ static __device__ __forceinline__ void load_tiles_iq2_k(
 
 // IQ3_K: the block-16 tile of IQ2_K; block scale x +-(2 x (4-bit magnitude) + 1). Fields of 16
 // bits: a 110-byte block keeps a 2-byte address only.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq3_k(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -419,7 +419,7 @@ static __device__ __forceinline__ void load_tiles_iq3_k(
   const int kqsx = threadIdx.x % qstep;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -460,7 +460,7 @@ static __device__ __forceinline__ void load_tiles_iq3_k(
 
 // IQ4_K: block scale x (6-bit scale - 32); the table bit of a 16 values is a packed byte add
 // (the shifted half of the iq4k table is the first half plus 4).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq4_k(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -470,7 +470,7 @@ static __device__ __forceinline__ void load_tiles_iq4_k(
   const int kqsx = threadIdx.x % qstep;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -503,7 +503,7 @@ static __device__ __forceinline__ void load_tiles_iq4_k(
 
 // IQ5_K: block scale x (6-bit scale - 32); the fifth code bit (qh) and the table bit are part of
 // the index into the 64-entry iq5nl table.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq5_k(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -516,7 +516,7 @@ static __device__ __forceinline__ void load_tiles_iq5_k(
   const uint8_t* aux8 = (const uint8_t*)aux32;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -553,7 +553,7 @@ static __device__ __forceinline__ void load_tiles_iq5_k(
 // IQ6_K: block scale x the int8 scale of a 16 values, multiplied into fp32 here (ik keeps the
 // int8 scales for its Q6_K tile product); two high code bits a value (qh), the table bit part of
 // the index into the 128-entry int8 table.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq6_k(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -567,7 +567,7 @@ static __device__ __forceinline__ void load_tiles_iq6_k(
   const uint8_t* aux8 = (const uint8_t*)aux32;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -603,7 +603,7 @@ static __device__ __forceinline__ void load_tiles_iq6_k(
 // iqk_types.cuh; 8 fp32 scales a row (one per 32 values).
 //
 // IQ1_KT: row scale x iq4k[4 bits of sh].
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq1_kt(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -612,7 +612,7 @@ static __device__ __forceinline__ void load_tiles_iq1_kt(
   const int kqsx = threadIdx.x;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps) {
     int i = i0 + threadIdx.y;
 
     if (need_check) {
@@ -632,7 +632,7 @@ static __device__ __forceinline__ void load_tiles_iq1_kt(
   }
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 4) {
     int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
 
     if (need_check) {
@@ -649,7 +649,7 @@ static __device__ __forceinline__ void load_tiles_iq1_kt(
 }
 
 // IQ2_KT: row scale x iq4k[4 bits]; no further factor (see the note at the top).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_kt(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -658,7 +658,7 @@ static __device__ __forceinline__ void load_tiles_iq2_kt(
   const int kqsx = threadIdx.x;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps) {
     int i = i0 + threadIdx.y;
 
     if (need_check) {
@@ -678,7 +678,7 @@ static __device__ __forceinline__ void load_tiles_iq2_kt(
   }
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 4) {
     int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
 
     if (need_check) {
@@ -696,7 +696,7 @@ static __device__ __forceinline__ void load_tiles_iq2_kt(
 }
 
 // IQ3_KT: (row scale x 1.01) x the 4-bit scale; magnitudes with one sign bit a weight.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq3_kt(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -705,7 +705,7 @@ static __device__ __forceinline__ void load_tiles_iq3_kt(
   const int kqsx = threadIdx.x;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps) {
     int i = i0 + threadIdx.y;
 
     if (need_check) {
@@ -727,7 +727,7 @@ static __device__ __forceinline__ void load_tiles_iq3_kt(
   }
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 4) {
     int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
 
     if (need_check) {
@@ -745,7 +745,7 @@ static __device__ __forceinline__ void load_tiles_iq3_kt(
 }
 
 // IQ4_KT: a thread makes two groups of 4 values of a row; row scale x (7-bit scale - 64).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq4_kt(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -754,7 +754,7 @@ static __device__ __forceinline__ void load_tiles_iq4_kt(
   const int kqsx = threadIdx.x;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps) {
     int i = i0 + threadIdx.y;
 
     if (need_check) {
@@ -780,7 +780,7 @@ static __device__ __forceinline__ void load_tiles_iq4_kt(
   }
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * 4) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 4) {
     int i = i0 + threadIdx.y * 4 + threadIdx.x / (kWarpSize / 4);
 
     if (need_check) {
@@ -797,7 +797,7 @@ static __device__ __forceinline__ void load_tiles_iq4_kt(
 
 // Q6_0: eight blocks of 32 values a tile row, each with its own half scale: 8 fp32 scales a row,
 // the codes minus 32 (iqk_q6_0_values, as the vector kernel).
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_q6_0(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -806,7 +806,7 @@ static __device__ __forceinline__ void load_tiles_q6_0(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -826,7 +826,7 @@ static __device__ __forceinline__ void load_tiles_q6_0(
 }
 
 // Q8_KV: the row's int8 values as they are, the row's float scale for each of the 8 runs of 32.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_q8_kv(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -835,7 +835,7 @@ static __device__ __forceinline__ void load_tiles_q8_kv(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -855,7 +855,7 @@ static __device__ __forceinline__ void load_tiles_q8_kv(
 
 // IQ1_S_R4, as rows: eight blocks of 32 values a tile row, the values in eighths (8 g +- 1,
 // iqk_iq1_r4_values, as the vector kernel) and the block's scale: 8 fp32 scales a row.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq1_s_r4(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -864,7 +864,7 @@ static __device__ __forceinline__ void load_tiles_iq1_s_r4(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -888,7 +888,7 @@ static __device__ __forceinline__ void load_tiles_iq1_s_r4(
 
 // IQ1_M_R4, as rows: the block-16 tile (16 fp32 scales a row): a thread takes one block of 32
 // values, two runs of 16 with their 4-bit scale; the values in eighths as IQ1_S_R4's.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq1_m_r4(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -898,7 +898,7 @@ static __device__ __forceinline__ void load_tiles_iq1_m_r4(
   const int kqsx = threadIdx.x % qstep;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * kWarpSize / qstep) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * kWarpSize / qstep) {
     int i = i0 + threadIdx.y * (kWarpSize / qstep) + threadIdx.x / qstep;
 
     if (need_check) {
@@ -927,7 +927,7 @@ static __device__ __forceinline__ void load_tiles_iq1_m_r4(
 
 // Q8_K_R8, as rows: the block's int8 values as they are, its half scale for each of the 8 runs
 // of 32.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_q8_k_r8(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -936,7 +936,7 @@ static __device__ __forceinline__ void load_tiles_q8_k_r8(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -955,7 +955,7 @@ static __device__ __forceinline__ void load_tiles_q8_k_r8(
 
 // IQ2_BN: a thread takes a run of 32 values (two quarters of a block of 64); the row's float
 // scale for each of the 8 runs.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_bn(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -965,7 +965,7 @@ static __device__ __forceinline__ void load_tiles_iq2_bn(
   const int q = 2 * (kqsx % 2);
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -986,7 +986,7 @@ static __device__ __forceinline__ void load_tiles_iq2_bn(
 
 // IQ1_BN: a thread takes a run of 32 values (two runs of 16 of a block of 64); the row's half
 // scale for each of the 8 runs.
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq1_bn(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -995,7 +995,7 @@ static __device__ __forceinline__ void load_tiles_iq1_bn(
   const int kqsx = threadIdx.x / 4;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kNWarps) {
+  for (int i0 = 0; i0 < mmq_y; i0 += 4 * kWarps) {
     int i = i0 + 4 * threadIdx.y + threadIdx.x % 4;
 
     if (need_check) {
@@ -1018,7 +1018,7 @@ static __device__ __forceinline__ void load_tiles_iq1_bn(
   }
 }
 
-template <int mmq_y, bool need_check>
+template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq2_s(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
@@ -1029,7 +1029,7 @@ static __device__ __forceinline__ void load_tiles_iq2_s(
   const int kqsx = threadIdx.x % threads_per_row;
 
 #pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kNWarps * nrows) {
+  for (int i0 = 0; i0 < mmq_y; i0 += kWarps * nrows) {
     int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
 
     if (need_check) {
@@ -1228,9 +1228,9 @@ struct MmqTraits<GGML_TYPE_IQ2_S_ID> {
   static constexpr int kRowMeta = 0;
   static constexpr int kBlockBytes = sizeof(block_iq2_s);
   static constexpr int kAlignment = 2;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq2_s<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq2_s<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1244,9 +1244,9 @@ struct MmqTraits<GGML_TYPE_IQ4_KS_ID> {
   static constexpr int kRowMeta = IQ4_KS_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq4_ks);
   static constexpr int kAlignment = 4;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq4_ks<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq4_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1260,9 +1260,9 @@ struct MmqTraits<GGML_TYPE_IQ2_KS_ID> {
   static constexpr int kRowMeta = IQ2_KS_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq2_ks);
   static constexpr int kAlignment = 2;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq2_ks<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq2_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1276,9 +1276,9 @@ struct MmqTraits<GGML_TYPE_IQ4_KSS_ID> {
   static constexpr int kRowMeta = IQ4_KSS_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq4_kss);
   static constexpr int kAlignment = 4;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq4_kss<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq4_kss<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1292,9 +1292,9 @@ struct MmqTraits<GGML_TYPE_IQ5_KS_ID> {
   static constexpr int kRowMeta = IQ5_KS_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq5_ks);
   static constexpr int kAlignment = 4;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq5_ks<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq5_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1308,9 +1308,9 @@ struct MmqTraits<GGML_TYPE_IQ3_KS_ID> {
   static constexpr int kRowMeta = IQ3_KS_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq3_ks);
   static constexpr int kAlignment = 2;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq3_ks<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq3_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1324,9 +1324,9 @@ struct MmqTraits<GGML_TYPE_IQ2_KL_ID> {
   static constexpr int kRowMeta = IQ2_KL_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq2_kl);
   static constexpr int kAlignment = 2;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq2_kl<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq2_kl<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1340,9 +1340,9 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
   static constexpr int kRowMeta = IQ2_K_ROW_META;
   static constexpr int kBlockBytes = sizeof(block_iq2_k);
   static constexpr int kAlignment = IQ2_K_ALIGNMENT;
-  template <int mmq_y, bool need_check>
+  template <int mmq_y, bool need_check, int kWarps = kNWarps>
   static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) {
-    load_tiles_iq2_k<mmq_y, need_check>(x, t, kb, i_max, stride);
+    load_tiles_iq2_k<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
   static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
@@ -1358,9 +1358,9 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
     static constexpr int kRowMeta = 0;                                                                  \
     static constexpr int kBlockBytes = sizeof(block);                                                   \
     static constexpr int kAlignment = alignment;                                                        \
-    template <int mmq_y, bool need_check>                                                               \
+    template <int mmq_y, bool need_check, int kWarps = kNWarps>                                         \
     static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
-      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+      loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
     static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
@@ -1382,9 +1382,9 @@ SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ6_K_ID, block_iq6_k, IQ6_K_ALIGNMENT, load_til
     static constexpr int kRowMeta = IQK_KT_ROW_META;                                                    \
     static constexpr int kBlockBytes = sizeof(block);                                                   \
     static constexpr int kAlignment = 4;                                                                \
-    template <int mmq_y, bool need_check>                                                               \
+    template <int mmq_y, bool need_check, int kWarps = kNWarps>                                         \
     static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
-      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+      loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
     static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
@@ -1407,9 +1407,9 @@ SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ4_KT_ID, block_iq4_kt, load_tiles_iq4_kt);
     static constexpr int kRowMeta = meta;                                                               \
     static constexpr int kBlockBytes = sizeof(block);                                                   \
     static constexpr int kAlignment = alignment;                                                        \
-    template <int mmq_y, bool need_check>                                                               \
+    template <int mmq_y, bool need_check, int kWarps = kNWarps>                                         \
     static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
-      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+      loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
     static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
@@ -1432,9 +1432,9 @@ SGLANG_MMQ_TRAITS_SCALAR(GGML_TYPE_Q8_KV_ID, block_q8_kv, Q8_KV_ROW_META, Q8_KV_
     static constexpr int kRowMeta = meta;                                                               \
     static constexpr int kBlockBytes = sizeof(block);                                                   \
     static constexpr int kAlignment = alignment;                                                        \
-    template <int mmq_y, bool need_check>                                                               \
+    template <int mmq_y, bool need_check, int kWarps = kNWarps>                                         \
     static __device__ __forceinline__ void load(const char* x, int* t, int kb, int i_max, int stride) { \
-      loader<mmq_y, need_check>(x, t, kb, i_max, stride);                                               \
+      loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
     static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
@@ -1531,6 +1531,8 @@ static __device__ __forceinline__ void mmq_write_back_mma_id(
 // x: weights [E, N, row_bytes]; y: [K / 128][nrows_y] block_q8_1_mmq; dst: [numel, N].
 // A sorted id s < numel is route s: its activation row is s / top_k (top_k = 1 for the down
 // projection, whose input is already per route); s >= numel is padding.
+// x holds the experts [expert_lo, expert_hi) of expert_ids (one cold group of a layer of several
+// types; 0 and E otherwise): a block of another expert is skipped, x's expert is expert - expert_lo.
 template <typename scalar_t, int kType, int mmq_x, bool need_check>
 __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     const char* __restrict__ x,
@@ -1546,7 +1548,8 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     const int nrows_y,
     const int top_k,
     const int numel,
-    const int num_experts) {
+    const int expert_lo,
+    const int expert_hi) {
   using Traits = MmqTraits<kType>;
   static_assert(mmq_x % mmq_granularity(mmq_x) == 0, "mmq_x must be a multiple of the granularity");
 
@@ -1563,7 +1566,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
     return;
   }
   const int expert = expert_ids[jt];
-  if (expert < 0 || expert >= num_experts) {
+  if (expert < expert_lo || expert >= expert_hi) {
     return;
   }
 
@@ -1576,7 +1579,7 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
   }
   __syncthreads();
 
-  const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
+  const char* xt = x + (int64_t)(expert - expert_lo) * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
   const int tile_x_max_i = nrows_x - it * kMmqY - 1;
   const int blocks_per_row = ncols_x / QK_K;
 
