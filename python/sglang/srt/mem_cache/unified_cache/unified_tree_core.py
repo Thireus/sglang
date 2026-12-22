@@ -21,6 +21,7 @@ import logging
 import sys
 from array import array
 from collections import defaultdict
+from dataclasses import replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
 
@@ -556,6 +557,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 else "",
             )
         self.components_by_type: dict[ComponentType, TreeComponent] = components
+        self._first_insert_at_matched_node = (
+            self._insert_resume_at_last_node
+            and envs.SGLANG_RADIX_FIRST_INSERT_AT_MATCHED_NODE.get()
+        )
+        if self._first_insert_at_matched_node:
+            logger.info(
+                "A request's first insert starts at the node its match ended on"
+            )
         for component in components.values():
             component.tree_core = self
         self.components: tuple[TreeComponent, ...] = tuple(
@@ -1386,6 +1395,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 )
 
         start_node, start = self._insert_start(params, key, priority)
+        if not start and self._first_insert_at_matched_node:
+            start_node, start = self._first_insert_start(params, key, priority)
         self._ongoing_insert_walk_state = _InsertWalkState(
             phase=_InsertPhase.WALK,
             node=start_node,
@@ -1445,6 +1456,34 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self._touch_node(node)
             node.priority = max(node.priority, priority)
         return anchor, start
+
+    def _first_insert_start(
+        self, params: InsertParams, key: RadixKey, priority: int
+    ) -> tuple[UnifiedTreeNode, int]:
+        """Where a request's first insert starts: the node its prefix match ended
+        on, or the root.
+
+        The request holds that path under its lock like the path of an earlier
+        insert, so ``_insert_start`` can replay it. The walk would also count a hit
+        on every node past ``inserted_len``, which is added here. A hit can start a
+        write-through with HiCache or an external linker: those walk.
+        """
+        held = params.prev_prefix_len
+        if (
+            held <= params.inserted_len
+            or self.enable_hicache
+            or self.enable_external_cache_linker
+        ):
+            return self.root_node, 0
+        start_node, start = self._insert_start(
+            replace(params, inserted_len=held), key, priority
+        )
+        node, end = start_node, start
+        while end > params.inserted_len:
+            self._inc_hit_count_and_check(node)
+            end -= len(node.key)
+            node = node.parent
+        return start_node, start
 
     def _rotation_conflict(
         self, key: RadixKey, rotation_base: int

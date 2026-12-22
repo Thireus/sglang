@@ -921,6 +921,11 @@ class Envs:
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # On top of SGLANG_RADIX_INSERT_RESUME_AT_LAST_NODE, a request's first insert
+    # starts at the node its prefix match ended on; the path above it also gets
+    # its hit counts. With HiCache or an external cache linker, whose write-through
+    # reads those counts during the walk, a first insert walks from the root.
+    SGLANG_RADIX_FIRST_INSERT_AT_MATCHED_NODE = EnvBool(False)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)
