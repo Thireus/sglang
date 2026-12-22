@@ -78,6 +78,7 @@ def rounded(want32: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
 
 def heavy_tailed(rng: np.random.Generator, n: int, k: int) -> np.ndarray:
     """Student-t rows with per-row scales, 10 % exact zeros (half of them -0.0)."""
+    n = -(-n // 16) * 16  # whole groups of 16 rows (Q8_K_R16, IQ3_KS_R16)
     x = rng.standard_t(3, size=(n, k)) * np.exp(rng.normal(-4.0, 0.5, size=(n, 1)))
     z = rng.random((n, k)) < 0.10
     x[z] = 0.0

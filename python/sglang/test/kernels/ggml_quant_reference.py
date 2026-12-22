@@ -98,6 +98,8 @@ _TYPE_LIST = (
     QType(22, "IQ2_S", QK_K, 82),
     QType(23, "IQ4_XS", QK_K, 136),
     QType(29, "IQ1_M", QK_K, 56),
+    QType(42, "Q2_0", 64, 18),
+    QType(397, "Q8_K_R16", QK_K, 260, rows=16),
     QType(133, "Q6_0", 32, 26),
     QType(134, "IQ1_BN", 64, 13, header=2),
     QType(135, "IQ2_BN", 64, 16, header=4),
@@ -1041,6 +1043,26 @@ def dequantize(
 
 
 # --------------------------------------------------------------------------- random valid rows
+# Q2_0, Q8_K_R16 and IQ3_KS_R16, whose decoders are in ggml_quant_reference_ternary
+from sglang.test.kernels import ggml_quant_reference_ternary as _tern  # noqa: E402
+
+
+@dataclasses.dataclass(frozen=True)
+class _BandType(QType):
+    """IQ3_KS_R16: a row is its share of a band of 16 rows (ggml_row_size)."""
+
+    def row_bytes(self, k: int) -> int:
+        return _tern.iq3_ks_r16_row_bytes(k)
+
+
+TYPES[346] = _BandType(346, "IQ3_KS_R16", 32, 13, header=4, rows=16)
+TYPE_IDS["IQ3_KS_R16"] = 346
+_BLOCK_FN[42] = _tern.q2_0
+_GROUP_FN[397] = _tern.q8_k_r16
+_GROUP_FN[346] = _tern.iq3_ks_r16
+_TERNARY_RANDOM = frozenset({42, 346, 397})
+
+
 def _put_f16(dst: np.ndarray, vals: np.ndarray) -> None:
     dst[...] = vals.astype("<f2").reshape(*vals.shape, 1).view(np.uint8)
 
@@ -1072,6 +1094,8 @@ def random_rows(
     rb = t.row_bytes(k)
     if nrows % t.rows:
         raise ValueError(f"{t.name}: rows come in groups of {t.rows}")
+    if t.type_id in _TERNARY_RANDOM:
+        return _tern.random_rows(t.type_id, nrows, k, rng)
     a = rng.integers(0, 256, size=(nrows, rb), dtype=np.uint8)
     nb = k // t.block
     if t.scales_in_header:  # NT: a float row scale; the block scale bytes stay random
@@ -1121,6 +1145,7 @@ def nmse(y: np.ndarray, ref: np.ndarray) -> float:
 
 # --------------------------------------------------------------------------- libggml (tests)
 _LIB_NAMES = {f"q{i}_k": f"q{i}_K" for i in range(2, 7)} | {"q8_kv": "q8_KV"}
+_LIB_NAMES["iq3_ks_r16"] = "iq3ks_r16"
 
 
 class LibGGML:

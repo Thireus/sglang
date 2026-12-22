@@ -99,6 +99,11 @@ def served_type(tensor):
     t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t
+    from sglang.srt.model_loader.gguf_ik.ternary import is_source, served_type_of
+
+    if is_source(t):
+        # the 2-bit, 1-bit and base-3 types: written again at load in a served type
+        return served_type_of(t, tensor)
     st = resolve_type(int(t.repack_of[0])) if t.name in REPACKS else t
     if not served_today(st):
         raise _refuse(tensor.name, t)
@@ -122,6 +127,10 @@ def served_tensor(tensor, exact: Optional[Tuple] = None) -> Tuple[object, np.nda
     t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t, tensor.data
+    from sglang.srt.model_loader.gguf_ik.ternary import is_source, recode
+
+    if is_source(t):
+        return recode(t, tensor)
     st = served_type(tensor)
     if t.name in NT_TYPES:
         return st, with_exact_columns(

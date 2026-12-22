@@ -23,6 +23,8 @@
 #include <sgl_kernel/quantization/gguf/dequant/iqk.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/kt.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/nt.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/q2.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/r16.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/scalar.cuh>
 
 #include <cstdint>

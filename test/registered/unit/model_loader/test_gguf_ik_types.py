@@ -197,8 +197,8 @@ class TestTypeTable(CustomTestCase):
             T.row_size(T.BY_NAME["IQ4_KS"], 100)
 
     def test_refusals_name_the_id(self):
-        with self.assertRaisesRegex(T.GGMLTypeError, "142.*PQ2_0.*IQ2_TN"):
-            T.by_id(142)
+        # read as PQ2_0; the reader checks its size against IQ2_TN
+        self.assertEqual(T.by_id(142).name, "PQ2_0")
         with self.assertRaisesRegex(T.GGMLTypeError, "ggml type id 4000 is unknown"):
             T.by_id(4000)
         # retired ids are refused by name
@@ -223,7 +223,7 @@ class TestTypeTable(CustomTestCase):
         # types SGLang can read and has no kernel for at all
         msg = T.why_not_served(T.BY_NAME["Q2_0_R8"])
         self.assertIn("no dequantise or matmul kernel", msg)
-        msg = T.why_not_served(T.BY_NAME["IQ3_KS_R16"])
+        msg = T.why_not_served(T.BY_NAME["Q8_0_R16"])
         self.assertIn("no dequantise or matmul kernel", msg)
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(136))
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(395))
