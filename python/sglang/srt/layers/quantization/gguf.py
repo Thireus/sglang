@@ -1682,16 +1682,24 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             prepare_alignment()  # the wheel's MMQ kernel, above 64 tokens
         mode = moe_kernel_mode()
         w2 = getattr(layer, "w2_qweight", None)
-        top_k = getattr(layer, "top_k", None)
         if (
             mode == "legacy"
             or len(weights) != 2
             or w2 is None
             or isinstance(w2, UninitializedParameter)
-            or not top_k
         ):
             return
         (w13_type, _), (w2_type, _) = weights
+        # a batch's load, and with it its kernel, follows from the routes of a token
+        top_k = getattr(layer, "top_k", None)
+        if not top_k:
+            if any(moe_native_kernels(qweight, w2, w13_type, w2_type, 1)):
+                logger.warning_once(
+                    f"{type(layer).__name__} has GGUF experts and no top_k: the "
+                    "kernels its batches take are not built at load, the first batch "
+                    "that takes one compiles it."
+                )
+            return
         experts = qweight.shape[0]
         vec, mmq = moe_native_kernels(qweight, w2, w13_type, w2_type, top_k)
         in_use = moe_kernels_in_use(

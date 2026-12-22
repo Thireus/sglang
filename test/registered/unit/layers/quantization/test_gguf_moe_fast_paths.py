@@ -17,7 +17,8 @@ bits of every fast kernel against the kernel whose arithmetic it keeps.
 * "auto" gives the bits of the kernel ``select_moe_kernel`` names.
 * One CUDA-graph capture per path, replayed on new routes and activations.
 * A layer builds at load every module its forwards call, the activation and the route
-  alignment among them: no module load in service.
+  alignment among them: no module load in service; a layer without ``top_k`` says that
+  it does not.
 """
 
 import unittest
@@ -325,6 +326,19 @@ class TestGgufMoeFastPaths(CustomTestCase):
                 loads.names[at_load:], [], f"type {qtype}: modules loaded in service"
             )
             del w13, w2
+
+    def test_a_layer_without_top_k_says_what_it_does_not_build(self):
+        gen = torch.Generator(device="cuda").manual_seed(7400)
+        w13, w2 = _experts(IQ3_K, gen)
+        method = layer.GGUFMoEMethod(GGUFConfig())
+        moe = _moe_layer(w13, w2, IQ3_K)
+        with self.assertLogs(layer.logger, "WARNING") as logs:
+            method.process_weights_after_loading(moe)
+        self.assertIn("no top_k", logs.output[0])
+        # nothing is left out for the earlier launches: no warning
+        with envs.SGLANG_GGUF_MOE_KERNEL.override("legacy"):
+            with self.assertNoLogs(layer.logger, "WARNING"):
+                method.process_weights_after_loading(moe)
 
 
 if __name__ == "__main__":
