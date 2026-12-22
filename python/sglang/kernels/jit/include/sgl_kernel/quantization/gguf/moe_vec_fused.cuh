@@ -14,6 +14,7 @@
 
 #include "moe_vec_multi.cuh"
 #include "moe_vec_multi_gen.cuh"
+#include "moe_vec_multi_kt.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -43,7 +44,7 @@ static __device__ __forceinline__ const void* moe_vec_fused_row(
     *blocks_per_row = ncols / QK_K;
     return ((const block_iq2_s*)vx) + (int64_t)expert * nrows * *blocks_per_row + (int64_t)row * *blocks_per_row;
   } else {
-    using Dot = MoeVecMultiDot<kQuantType>;
+    using Dot = MoeVecFormat<kQuantType>;
     *blocks_per_row = ncols / Dot::kBlockSize;
     const int64_t row_size = Dot::kRowMeta + (int64_t)*blocks_per_row * Dot::kBlockBytes;
     return (const char*)vx + ((int64_t)expert * nrows + row) * row_size;
@@ -52,8 +53,10 @@ static __device__ __forceinline__ const void* moe_vec_fused_row(
 
 // The routes sids[0..kN) through the row x of a tensor of type kQuantType (moe_vec_fused_row).
 // kOwnBody: for IQ2_S the body of its own kernel (moe_vec_multi_iq2_s_routes: the weight sub-block
-// unpacked once for the routes) in place of the template's.
-template <typename scalar_t, int kQuantType, int kN, bool kOwnBody>
+// unpacked once for the routes) in place of the template's, and for a trellis type the body of
+// its kernel (moe_vec_multi_kt_routes) in a launch built for the blocks of kBlock routes that
+// kernel is taken for.
+template <typename scalar_t, int kQuantType, int kN, bool kOwnBody, int kBlock = 4>
 static __device__ __forceinline__ void moe_vec_fused_type_routes(
     const void* __restrict__ x,
     const void* __restrict__ vy,
@@ -67,6 +70,9 @@ static __device__ __forceinline__ void moe_vec_fused_type_routes(
   if constexpr (kOwnBody && kQuantType == 22) {
     moe_vec_multi_iq2_s_routes<scalar_t, kN>(
         (const block_iq2_s*)x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
+  } else if constexpr (kOwnBody && moe_vec_multi_kt_serves<kQuantType>(kBlock)) {
+    moe_vec_multi_kt_routes<scalar_t, kQuantType, kN>(
+        x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
   } else {
     moe_vec_multi_gen_routes<scalar_t, kQuantType, kN>(
         x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row);
@@ -115,7 +121,7 @@ static __device__ __forceinline__ void moe_vec_multi_fused_block(
 #define SGLANG_VEC_FUSED_CASE(N)                                              \
   case N:                                                                     \
     if constexpr (N <= kRoutes) {                                             \
-      moe_vec_fused_type_routes<scalar_t, kType, N, true>(                    \
+      moe_vec_fused_type_routes<scalar_t, kType, N, true, kRoutes>(           \
           x, vy, dst, sids, blocks_per_row, nrows, token_stride, top_k, row); \
     }                                                                         \
     break;

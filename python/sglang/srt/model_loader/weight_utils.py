@@ -1773,13 +1773,14 @@ def multi_thread_pt_weights_iterator(
 
 
 def get_gguf_extra_tensor_names(
-    gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
+    gguf_file: str, gguf_to_hf_name_map: Dict[str, str], tensor_infos=None
 ) -> List[str]:
     from sglang.srt.model_loader.gguf_ik import open_gguf
 
-    source = open_gguf(gguf_file)
+    if tensor_infos is None:
+        tensor_infos = open_gguf(gguf_file).tensor_infos()
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = set([tensor.name for tensor in source.tensor_infos()])
+    exact_gguf_keys = set([tensor.name for tensor in tensor_infos])
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 

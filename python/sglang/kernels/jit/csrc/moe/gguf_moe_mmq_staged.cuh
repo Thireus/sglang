@@ -49,10 +49,10 @@ void launch(
   constexpr bool kOwnBody = kQuantType == GGML_TYPE_IQ2_S_ID && !kGeneric;
   static_assert(
       kOwnBody || gguf_mma::mmq_product<kQuantType>() != gguf_mma::MmqProduct::kOther,
-      "the staged MMQ kernel has no product for this type (a type whose product reads the activation sums, Q2_K)");
+      "the staged MMQ kernel has no product for this type");
   static_assert(
       kOwnBody || gguf_mma::mmq_staged_types_fits<kQuantType, kWide>(),
-      "two staged tiles of this type do not fit the shared memory of one CTA with this many routes");
+      "not even one staged tile of this type fits the shared memory of one CTA with this many routes");
   constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
   CHECK_HOST(tokens >= 0 && tokens <= kMaxIndex && top_k > 0 && top_k <= kMaxIndex);
   CHECK_HOST(row > 0 && row <= kMaxIndex);
@@ -108,15 +108,16 @@ void launch(
   if (tokens == 0 || blocks.unwrap() == 0) return;
 
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
+  // by the type: the D4 layout, or the one with the block sums (mmq_classic.cuh), as the 16-route kernel
   if (row_count == nullptr) {
-    gguf_mma::quantize_mmq_q8_1_d4_cuda<scalar_t>(
+    gguf_mma::quantize_mmq_q8_1_cuda<scalar_t, kQuantType>(
         static_cast<const scalar_t*>(input.data_ptr()),
         quantized_input.data_ptr(),
         static_cast<int>(k),
         static_cast<int>(tokens),
         stream);
   } else {
-    gguf_mma::quantize_mmq_q8_1_d4_counted_cuda<scalar_t>(
+    gguf_mma::quantize_mmq_q8_1_counted_cuda<scalar_t, kQuantType>(
         static_cast<const scalar_t*>(input.data_ptr()),
         quantized_input.data_ptr(),
         static_cast<const int32_t*>(row_count->data_ptr()),
