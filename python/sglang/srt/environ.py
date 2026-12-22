@@ -1645,6 +1645,13 @@ class Envs:
     # adapter-free batches next to the adapter graph (two graphs per batch
     # size); off by default.
     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
+    # Per-request GLP steering (--glp-alpha-per-request): next to each decode and
+    # verify graph, which contains the steering plugin's edit, also capture one
+    # without it, replayed by the batches in which no request is steered (two
+    # graphs per batch size on the target; glp_alpha.py). Only with a plugin that
+    # declares it supports the unsteered capture. 0: one set, the edit on every
+    # replay, as before.
+    SGLANG_GLP_UNSTEERED_GRAPHS = EnvBool(True)
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
@@ -2493,7 +2500,7 @@ class Envs:
     # The ik_llama.cpp types that multiply straight from the packed rows where a
     # layer has such a kernel: IQ2_K, IQ2_KL, the KS types IQ2_KS to IQ5_KS, IQ4_KSS
     # and the trellis types IQ1_KT to IQ4_KT (blocks of 256) in a hot/cold cold tier, in
-    # an all-GGUF MoE layer (the vector kernel up to 64 tokens, MMQ above) and in a
+    # an all-GGUF MoE layer (its vector and MMQ kernels: SGLANG_GGUF_MOE_KERNEL) and in a
     # dense layer at decode-size batches (the vector kernel). "all" is every one of
     # them, "none" sends them back to dequantise-and-multiply, a comma separated
     # list of names keeps only those on their kernels. Every other layer kind and
@@ -2533,14 +2540,39 @@ class Envs:
     SGLANG_GGUF_DENSE_MMQ_STREAM_K = EnvBool(True)
     # ggml's classic types (Q4_0 to Q8_0, Q2_K to Q6_K and the i-quants) above the
     # vector kernel's rows: "mma" runs the int8 tensor-core kernels (a dense layer
-    # from two rows of input: the batched MMQ kernel; an all-GGUF MoE layer above 64
-    # tokens: the MoE MMQ kernel; kernels/ops/moe/gguf_moe_mmq.py), "legacy" the
+    # from two rows of input: the batched MMQ kernel; an all-GGUF MoE layer from the
+    # type's load on: the MoE MMQ kernels; kernels/ops/moe/gguf_moe_mmq.py), "legacy" the
     # earlier ones (the dp4a kernels in tiles of 4 rows of input for the standard
     # and K types, a dequantise of the whole matrix or the vector kernel for the
     # i-quants). SGLANG_GGUF_NATIVE_TYPES=none is "legacy" too. The tensor-core
     # kernels apply a type's offset to the 8-bit activations they multiply, the
     # dp4a kernels to the unrounded ones, so the two do not give the same bits.
     SGLANG_GGUF_CLASSIC_MMQ = EnvStr("mma")
+    # An all-GGUF MoE layer's kernels (fused_moe_gguf in layers/quantization/gguf.py),
+    # chosen by the batch's load, its routes per expert (tokens x top-k / experts): the
+    # vector kernels' time grows with the routes, the batched (MMQ) kernels unpack an
+    # expert's weights once for all of its routes of a block, so the two cross at a
+    # load, not at a token count. "auto": the vector kernel below a load of one route
+    # per expert; from there the multi-route vector kernel (VECM_ROUTES routes of one
+    # expert per block, the weights read once a block; the vector kernel's bits per
+    # route); from the type's MMQ load (0.5 to 4 routes per expert, the table in
+    # gguf.py) the staged MMQ kernel with MMQ_STAGED routes of one expert per CTA,
+    # the wide-block kernel (MMQ_WIDE) where the staged one does not serve the layer,
+    # the 16-route kernel where neither does (the 16-route kernel's bits all three);
+    # and the route weights and the sum over top-k in one launch (a top-k of 5 to 16,
+    # bf16 or fp16; the bits of the two launches). "legacy": the earlier launches (the
+    # vector kernel up to 64 tokens, the 16-route MMQ kernel above, weights and sum in
+    # two launches), for an A/B. "vec", "vecm", "mmq", "wide", "staged": that kernel
+    # at every batch size, for measurements; an error where it does not serve the
+    # layer's types. MMQ rounds a row's sum in another order than the vector kernels
+    # (at most 2 bf16 ulp per element), so "auto" and "legacy" differ by that much on
+    # the batches the two serve with different kernels (up to 64 tokens from a type's
+    # MMQ load on, and above 64 tokens below it).
+    SGLANG_GGUF_MOE_KERNEL = EnvStr("auto")
+    SGLANG_GGUF_MOE_MMQ_STAGED = EnvInt(64)
+    SGLANG_GGUF_MOE_MMQ_WIDE = EnvInt(64)
+    SGLANG_GGUF_MOE_VECM_ROUTES = EnvInt(4)
+    SGLANG_GGUF_MOE_VECM_LANES = EnvInt(16)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in
@@ -2650,18 +2682,32 @@ class Envs:
     # rounded to the dtype, the fp32 sum through torch's four interleaved
     # accumulators, rounded, then the dtype's add). A top-k of 5 to 16; not while
     # the layer's stats or dump read the cold tier's own output.
+    # DECODE_VEC_PACK: the vector kernel's own path of a one-type layer (below
+    # VEC_MULTI_MIN_TOKENS tokens: one and two by default; a type without the
+    # multi-route kernel: every batch that kernel takes in one grid) gets the same
+    # shape. Neither projection's output is zero-filled first (the kernel writes
+    # every element, zero for a route that is not cold) and, with
+    # DECODE_SWIGLU_Q8, the SwiGLU's launch writes the Q8_1 rows the down
+    # projection reads, for the rows of the cold routes only: three launches
+    # fewer a call (the two fills and that projection's quantisation).
     SGLANG_HOTCOLD_SPLIT_KERNEL = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_ALIGN = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8 = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SUM_FOLD = EnvBool(True)
+    SGLANG_HOTCOLD_DECODE_VEC_PACK = EnvBool(True)
     # A layer whose cold experts are in several groups of their own ggml types: on
     # the vector kernels' paths and on the staged MMQ one launch makes a projection
     # for all the groups (the kernel finds the group of a route, or of a block of
     # routes, from its expert and runs the code of that group's type; one module a
     # list of types: kernels/ops/moe/gguf_moe_vec_fused.py, gguf_moe_mmq_staged.py)
     # instead of one launch a group, each walking the whole grid, and the staged
-    # path quantises its activations once. Same output bits. 0 = one launch a
-    # group. A one-type layer is not concerned.
+    # path quantises its activations once. Same output bits, with one exception
+    # on SM 9.0: there the multi-route module of a list that mixes IQ2_S with
+    # another type is built with fast math (the flag of the multi-route template)
+    # while IQ2_S's own multi-route module is not, so an IQ2_S partial sum in the
+    # denormal range can round differently (flush to zero) at 3 to 64 tokens. On
+    # other architectures no module of these paths takes fast math. 0 = one launch
+    # a group. A one-type layer is not concerned.
     SGLANG_HOTCOLD_GROUP_FUSED = EnvBool(True)
     # The multi-route kernel's lanes by batch size: "tokens:lanes,..." with
     # ascending token counts; a batch takes the lanes of the first entry whose token

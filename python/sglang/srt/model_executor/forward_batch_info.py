@@ -713,7 +713,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # (an idle one an empty vector); draft forwards and the flag off carry
     # None/False. The steering plugin reads them off the forward batch; a
     # capture sets any_steered True so the recorded graph always contains the
-    # edit.
+    # edit, except a capture of the unsteered graph set, which sets it False
+    # and records none (glp_alpha.unsteered_capture).
     glp_alpha_rows: Optional[torch.Tensor] = None
     glp_any_steered: bool = False
     # For dumper: request IDs for cross-step sequence tracking

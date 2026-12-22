@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -41,6 +42,14 @@ from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_co
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.glp_alpha import (
+    GLP_UNSTEERED_VARIANT,
+    batch_is_unsteered,
+    capturing_unsteered_graph,
+    per_request_armed,
+    unsteered_capture,
+    unsteered_graphs_supported,
+)
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_can_run_graph,
     megakernel_tensor_graph_variants,
@@ -268,6 +277,23 @@ def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> boo
     )
 
 
+def glp_unsteered_graphs_off_reason(runner_cls: type) -> Optional[str]:
+    """Why a target runner of this class with the GLP alpha rows keeps one graph
+    set, or None when it also records the unsteered set: the switch is on, the
+    class is DecodeCudaGraphRunner itself (a subclass builds its own capture and
+    replay keys), and the plugin armed per-request mode and declared that it
+    supports the unsteered capture."""
+    if not envs.SGLANG_GLP_UNSTEERED_GRAPHS.get():
+        return "SGLANG_GLP_UNSTEERED_GRAPHS is off"
+    if runner_cls is not DecodeCudaGraphRunner:
+        return f"{runner_cls.__name__} builds its own graph keys"
+    if not per_request_armed():
+        return "no steering plugin armed per-request mode"
+    if not unsteered_graphs_supported():
+        return "the steering plugin does not support the unsteered capture"
+    return None
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -316,6 +342,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # Set in __init__ on a target runner with --glp-alpha-per-request: the
     # per-row GLP steering alpha slot.
     _glp_alpha_slot: Optional[GraphSlot] = None
+    # Set in __init__: every graph is also recorded without the steering plugin's
+    # edit, for the batches in which no request is steered (glp_alpha.py).
+    record_glp_unsteered_graph = False
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
     # input_ids kept out of the shared pool: the DSpark draft graph may write the verify
@@ -677,10 +706,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if get_serving().glp_alpha_per_request and not model_runner.is_draft_worker:
             # One fp32 alpha per token row, filled before every replay; the
             # zero-padded tail runs as alpha 0 (a numeric no-op in the edit).
-            # The capture batch below carries this slot too, so the recorded
-            # graph always contains the steering kernels. Target runners only
-            # (the plugin steers no draft), and bound to a tensor of this
-            # runner's own, so no other runner shares it through the pool.
+            # The capture batch below carries this slot too, so the graphs of
+            # the default set always contain the steering kernels. Target
+            # runners only (the plugin steers no draft), and bound to a tensor
+            # of this runner's own, so no other runner shares it through the
+            # pool.
             self._glp_alpha_slot = self.buffer_registry.register_slot(
                 GraphSlot(
                     "glp_alpha_rows",
@@ -693,6 +723,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     self.max_num_token, dtype=torch.float32, device=self.device
                 ),
             )
+        self.record_glp_unsteered_graph = self._records_glp_unsteered_graphs()
         if self._masks_verify_rows():
             self.buffer_registry.register_slot(moe_verify_row_mask_slot())
             logger.info(
@@ -919,6 +950,45 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return "lora"
         return "nolora"
 
+    def _records_glp_unsteered_graphs(self) -> bool:
+        """Whether every graph of this runner is recorded a second time, without
+        the steering plugin's edit.
+
+        A graph of the default set contains the edit and runs it on every
+        replay, whatever the alphas. The unsteered set is the same shapes
+        recorded while the plugin leaves the forward untouched; a batch in
+        which no request is steered replays it (``_resolve_glp_variant``).
+        Only this class records it (a subclass builds capture and replay keys
+        of its own), on a runner that carries the alpha rows, once the plugin
+        armed per-request mode and declared that it supports the unsteered
+        capture. SGLANG_GLP_UNSTEERED_GRAPHS=0 keeps the one set.
+        """
+        if self._glp_alpha_slot is None:
+            return False
+        why = glp_unsteered_graphs_off_reason(type(self))
+        if why is None:
+            return True
+        logger.info(
+            "GLP unsteered graphs off (%s): every batch replays the graphs that "
+            "contain the steering edit.",
+            why,
+        )
+        return False
+
+    def _with_glp_variant(self, key, glp_variant: Optional[str]):
+        if glp_variant is None:
+            return key
+        return dataclasses.replace(key, glp_variant=glp_variant)
+
+    def _resolve_glp_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
+        """The graph set a batch replays: the unsteered one only when the engine
+        built this batch's alpha rows and none of its requests is steered. Read
+        on the host from the batch's own flag, for every step; any other batch,
+        one without rows included, replays the graphs that contain the edit."""
+        if self.record_glp_unsteered_graph and batch_is_unsteered(forward_batch):
+            return GLP_UNSTEERED_VARIANT
+        return None
+
     @classmethod
     def decode_graph_gather_requirements(cls, model_runner) -> tuple[bool, bool]:
         """(mlp_tp_gather, attn_tp_gather) needed by this runner's decode graphs.
@@ -1077,17 +1147,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
-        graph_key = self._with_logits_variant(
-            self._make_graph_key(
-                cuda_graph_bs,
-                variant_label=self._resolve_lora_variant(forward_batch),
-                attention_variant=(
-                    self._resolve_attention_variant(forward_batch, cuda_graph_bs)
-                    if self.disable_padding
-                    else None
+        graph_key = self._with_glp_variant(
+            self._with_logits_variant(
+                self._make_graph_key(
+                    cuda_graph_bs,
+                    variant_label=self._resolve_lora_variant(forward_batch),
+                    attention_variant=(
+                        self._resolve_attention_variant(forward_batch, cuda_graph_bs)
+                        if self.disable_padding
+                        else None
+                    ),
                 ),
+                self._resolve_logits_variant(forward_batch),
             ),
-            self._resolve_logits_variant(forward_batch),
+            self._resolve_glp_variant(forward_batch),
         )
 
         is_bs_supported = (
@@ -1196,6 +1269,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             parts.append(logits_variant)
         if variant_label is not None:
             parts.append(variant_label)
+        if capturing_unsteered_graph():
+            parts.append(GLP_UNSTEERED_VARIANT)
         self._profile_trace_tag = "_".join(parts)
 
     def _profile_runner_name(self) -> str:
@@ -1377,14 +1452,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             attn_tp_sequence_sharded=attn_tp_sharded,
             global_forward_mode=self.capture_forward_mode,
             lora_ids=lora_ids,
-            # A captured graph must contain the steering edit, so the capture
-            # batch is armed even though its rows are all alpha 0 (the slot's
-            # initial zeros): the plugin then records the edit and a replay
-            # reads whatever the next fill writes.
+            # A graph of the default set must contain the steering edit, so its
+            # capture batch is armed even though its rows are all alpha 0 (the
+            # slot's initial zeros): the plugin then records the edit and a
+            # replay reads whatever the next fill writes. A capture of the
+            # unsteered set carries the same rows and says that nobody is
+            # steered, which is what its replays will say.
             glp_alpha_rows=(
                 _slot("glp_alpha_rows") if registry.has_slot("glp_alpha_rows") else None
             ),
-            glp_any_steered=registry.has_slot("glp_alpha_rows"),
+            glp_any_steered=registry.has_slot("glp_alpha_rows")
+            and not capturing_unsteered_graph(),
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
@@ -1529,6 +1607,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else reversed(self.capture_bs)
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
+        unsteered_graphs, unsteered_time, unsteered_mem = 0, 0.0, 0.0
         for bs in capture_range:
             attention_variants = (
                 self.attention_graph_variants.capture_labels
@@ -1550,28 +1629,73 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     for attention_variant in attention_variants:
                         _set_capture_attention_variant(attention_variant)
                         for logits_variant in self.logits_graph_variants:
-                            self._set_profile_trace_tag(
-                                bs,
-                                variant_label,
-                                attention_variant,
-                                logits_variant,
+                            self._capture_one_variant(
+                                bs, variant_label, attention_variant, logits_variant
                             )
-                            with (
-                                capture_logits_variant(logits_variant),
-                                self.backend.prepare_capture_forward(
-                                    self.model_runner.model,
-                                    enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self.captured_req_width,
-                                    tp_group=get_parallel().tp_group,
-                                ) as forward,
-                            ):
-                                self.capture_one_shape(
-                                    bs,
-                                    forward,
-                                    variant_label,
-                                    attention_variant,
+                            if not self.record_glp_unsteered_graph:
+                                continue
+                            # The same shape again without the steering edit,
+                            # right after the graph that contains it: it runs a
+                            # subset of that graph's kernels, so its temporaries
+                            # fit the pool blocks that capture just freed.
+                            tic = time.perf_counter()
+                            free_before = self._free_capture_memory()
+                            with unsteered_capture():
+                                self._capture_one_variant(
+                                    bs, variant_label, attention_variant, logits_variant
                                 )
+                            unsteered_graphs += 1
+                            unsteered_time += time.perf_counter() - tic
+                            unsteered_mem += free_before - self._free_capture_memory()
         _set_capture_attention_variant(None)
+        if self.record_glp_unsteered_graph:
+            logger.info(
+                "GLP unsteered graphs captured beside the steered ones: "
+                "mode=%s, bs=%s, graphs=%d, elapsed=%.2f s, mem usage=%.2f GB.",
+                self.capture_forward_mode.name,
+                self.capture_bs,
+                unsteered_graphs,
+                unsteered_time,
+                unsteered_mem,
+            )
+
+    def _free_capture_memory(self) -> float:
+        return get_available_gpu_memory(
+            self.model_runner.device,
+            self.model_runner.gpu_id,
+            empty_cache=False,
+        )
+
+    def _capture_one_variant(
+        self,
+        bs: int,
+        variant_label: Optional[str],
+        attention_variant: Optional[str],
+        logits_variant: Optional[str],
+    ) -> None:
+        """Capture one graph: a batch size under the variant labels given, and
+        under whatever capture scope the caller holds."""
+        self._set_profile_trace_tag(
+            bs,
+            variant_label,
+            attention_variant,
+            logits_variant,
+        )
+        with (
+            capture_logits_variant(logits_variant),
+            self.backend.prepare_capture_forward(
+                self.model_runner.model,
+                enable_compile=bs in self.compile_bs,
+                num_tokens=bs * self.captured_req_width,
+                tp_group=get_parallel().tp_group,
+            ) as forward,
+        ):
+            self.capture_one_shape(
+                bs,
+                forward,
+                variant_label,
+                attention_variant,
+            )
 
     def capture_one_shape(
         self,
@@ -1681,13 +1805,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
             with canary_ctx:
-                shape_key = self._with_logits_variant(
-                    self._make_graph_key(
-                        self._capture_graph_size(bs=bs, num_tokens=num_tokens),
-                        variant_label,
-                        attention_variant,
+                shape_key = self._with_glp_variant(
+                    self._with_logits_variant(
+                        self._make_graph_key(
+                            self._capture_graph_size(bs=bs, num_tokens=num_tokens),
+                            variant_label,
+                            attention_variant,
+                        ),
+                        get_capture_logits_variant(),
                     ),
-                    get_capture_logits_variant(),
+                    GLP_UNSTEERED_VARIANT if capturing_unsteered_graph() else None,
                 )
                 # Adaptive runners may own a different backend than model_runner.
                 post_warmup_hook = getattr(
@@ -1881,14 +2008,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
-            self._replay_graph_key = self._with_logits_variant(
-                self._make_graph_key(graph_size_key, variant_label, attention_variant),
-                self._resolve_logits_variant(
-                    forward_batch,
-                    padded=self._replay_pads_rows(
-                        raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
+            # The GLP set is chosen from the batch this replay runs, the one
+            # whose alpha rows _copy_replay_inputs just wrote.
+            self._replay_graph_key = self._with_glp_variant(
+                self._with_logits_variant(
+                    self._make_graph_key(
+                        graph_size_key, variant_label, attention_variant
+                    ),
+                    self._resolve_logits_variant(
+                        forward_batch,
+                        padded=self._replay_pads_rows(
+                            raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
+                        ),
                     ),
                 ),
+                self._resolve_glp_variant(forward_batch),
             )
             return
 
@@ -1997,14 +2131,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.hisparse_coordinator.num_real_reqs.fill_(raw_bs)
 
         variant_label = self._resolve_lora_variant(forward_batch)
-        self._replay_graph_key = self._with_logits_variant(
-            self._make_graph_key(graph_size_key, variant_label, attention_variant),
-            self._resolve_logits_variant(
-                forward_batch,
-                padded=self._replay_pads_rows(
-                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
+        self._replay_graph_key = self._with_glp_variant(
+            self._with_logits_variant(
+                self._make_graph_key(graph_size_key, variant_label, attention_variant),
+                self._resolve_logits_variant(
+                    forward_batch,
+                    padded=self._replay_pads_rows(
+                        raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
+                    ),
                 ),
             ),
+            self._resolve_glp_variant(forward_batch),
         )
 
     def _staged_signature(self, forward_batch: ForwardBatch) -> Optional[tuple]:
@@ -2261,7 +2398,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "
-                    "attention=%s%s",
+                    "attention=%s%s%s",
                     "draft" if self.model_runner.is_draft_worker else "target",
                     self._replay_graph_key.size,
                     "num_tokens" if self.ragged_verify_mode else "bs",
@@ -2271,6 +2408,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     (
                         f" slots={self._ragged_capture_slots(self._replay_graph_key.size)}"
                         if self.ragged_verify_mode
+                        else ""
+                    ),
+                    (
+                        f" glp={self._replay_graph_key.glp_variant}"
+                        if self._replay_graph_key.glp_variant is not None
                         else ""
                     ),
                 )
