@@ -198,7 +198,8 @@ class TestNativeSwitch(CustomTestCase):
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
             | {"Q6_0", "Q8_KV"}
             | {"IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8"}
-            | {"IQ1_BN", "IQ2_BN"},
+            | {"IQ1_BN", "IQ2_BN"}
+            | {"IQ4_NT", "IQ3_NT"},
         )
 
     def test_cold_table_matches(self):
@@ -219,11 +220,28 @@ class TestNativeSwitch(CustomTestCase):
 
     def test_kernel_tables_match(self):
         try:
-            from sglang.kernels.ops.moe.gguf_moe_mmq import GGUF_MOE_MMQ_TYPES
-            from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
+            from sglang.kernels.ops.moe.gguf_moe_mmq import (
+                GGUF_MOE_MMQ_NT_TYPES,
+                GGUF_MOE_MMQ_TYPES,
+            )
+            from sglang.kernels.ops.moe.gguf_moe_vec import (
+                GGUF_MOE_VEC_IK_TYPES,
+                GGUF_MOE_VEC_NT_TYPES,
+                gguf_moe_vec_nt_row_bytes,
+            )
         except ImportError as e:  # pragma: no cover - kernels missing on this host
             self.skipTest(f"the kernel modules do not import here: {e}")
-        for tid in T.GGUF_NATIVE_IDS:
+        # the nibble trellis types: tables of their own (rows of another layout)
+        for tid, code in GGUF_MOE_VEC_NT_TYPES.items():
+            t = T.BY_ID[tid]
+            self.assertIn(tid, T.GGUF_NATIVE_IDS)
+            self.assertIn(tid, GGUF_MOE_MMQ_NT_TYPES)
+            self.assertEqual(code, T.NT_TYPES[t.name])
+            for k in (256, 2304, 5120):
+                self.assertEqual(
+                    gguf_moe_vec_nt_row_bytes(tid, k), T.served_row_size(t, k)
+                )
+        for tid in T.GGUF_NATIVE_IDS - set(GGUF_MOE_VEC_NT_TYPES):
             self.assertIn(tid, GGUF_MOE_VEC_IK_TYPES)
             self.assertIn(tid, GGUF_MOE_MMQ_TYPES)
         for tid, (meta, block, alignment) in GGUF_MOE_VEC_IK_TYPES.items():

@@ -372,8 +372,10 @@ class TestGgufMoeIkNative(CustomTestCase):
         """One layout a type in the vector op, the MMQ op, the loader and the cold tier."""
         from sglang.srt.model_loader.hotcold_manifest import COLD_GGML_TYPES
 
-        self.assertEqual(set(TYPES), set(T.GGUF_NATIVE_IDS))
-        self.assertEqual(set(GGUF_ONLY), set(T.GGUF_ONLY_NATIVE_IDS))
+        # the nibble trellis types have a test of their own (test_gguf_nt_kernels.py)
+        nt = {171, 172}
+        self.assertEqual(set(TYPES) | nt, set(T.GGUF_NATIVE_IDS))
+        self.assertEqual(set(GGUF_ONLY) | nt, set(T.GGUF_ONLY_NATIVE_IDS))
         for qtype in TYPES:
             meta, block, _ = GGUF_MOE_VEC_IK_TYPES[qtype]
             self.assertEqual(GGUF_MOE_MMQ_TYPES[qtype], (meta, block))

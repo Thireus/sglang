@@ -71,7 +71,7 @@ void gguf_moe_vec_multi_gen(
   TensorMatcher({tokens, columns}).with_dtype<scalar_t>().template with_device<kDLGPU>(device).verify(input);
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k % Format::kBlockSize == 0 && k <= kMaxIndex - 511);
-  const int64_t packed_columns = Format::kRowMeta + k / Format::kBlockSize * Format::kBlockBytes;
+  const int64_t packed_columns = gguf::vec_row_bytes<Format>(k);
   constexpr int kWeightAlignment = std::max({2, Format::kAlignment, Format::kRowMeta});
   TensorMatcher({experts, row, packed_columns})
       .with_dtype<uint8_t>()

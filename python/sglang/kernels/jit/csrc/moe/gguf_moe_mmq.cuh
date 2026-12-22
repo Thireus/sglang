@@ -11,6 +11,7 @@
 
 #include <sgl_kernel/quantization/gguf_mma/mmq_classic.cuh>  // the classic types (lane KC)
 #include <sgl_kernel/quantization/gguf_mma/mmq_id.cuh>
+#include <sgl_kernel/quantization/gguf_mma/mmq_nt.cuh>
 
 #include <cstdint>
 #include <limits>
@@ -71,7 +72,7 @@ void gguf_moe_mmq(
       .with_device(device)
       .ensure_alignment(Traits::kAlignment)
       .verify(weight);
-  CHECK_HOST(row_bytes.unwrap() == Traits::kRowMeta + k / QK_K * Traits::kBlockBytes)
+  CHECK_HOST(row_bytes.unwrap() == gguf_mma::mmq_row_bytes<Traits>(k))
       << "GGUF MMQ row size differs from ggml_row_size for type " << kQuantType;
   CHECK_HOST(row_bytes.unwrap() % Traits::kAlignment == 0);
   CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxIndex);

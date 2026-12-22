@@ -10,6 +10,7 @@
 #pragma once
 
 #include "moe_vec_iqk.cuh"
+#include "moe_vec_nt.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -141,6 +142,12 @@ SGLANG_MOE_VEC_FORMAT_IQK(229, block_iq1_m_r4_x8, IQ1_M_R4_ROW_META, IQ1_M_R4_AL
 SGLANG_MOE_VEC_FORMAT_IQK(399, block_q8_k_r8_row, Q8_K_R8_ROW_META, Q8_K_R8_ALIGNMENT, vec_dot_q8_k_r8_q8_1);
 SGLANG_MOE_VEC_FORMAT_IQK(135, block_iq2_bn_x4, IQ2_BN_ROW_META, IQ2_BN_ALIGNMENT, vec_dot_iq2_bn_q8_1);
 SGLANG_MOE_VEC_FORMAT_IQK(134, block_iq1_bn_x4, IQ1_BN_ROW_META, IQ1_BN_ALIGNMENT, vec_dot_iq1_bn_q8_1);
+
+// IQ4_NT and IQ3_NT: rows of another layout (vec_row_layout.cuh), the kernel of moe_vec_nt.cuh.
+template <>
+struct MoeVecFormat<171> : MoeVecNtFormat<64> {};
+template <>
+struct MoeVecFormat<172> : MoeVecNtFormat<48> {};
 
 #undef SGLANG_MOE_VEC_FORMAT_GGML
 #undef SGLANG_MOE_VEC_FORMAT_IQK
