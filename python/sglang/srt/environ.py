@@ -2555,7 +2555,8 @@ class Envs:
     # and the route weights and the sum over top-k in one launch (a top-k of 5 to 16,
     # bf16 or fp16; the bits of the two launches). "legacy": the earlier launches (the
     # vector kernel up to 64 tokens, the 16-route MMQ kernel above, weights and sum in
-    # two launches), for an A/B. "vec", "vecm", "mmq", "wide", "staged": that kernel
+    # two launches), for an A/B. "vec", "vecm", "mmq", "wide", "staged", "run" (the
+    # staged kernel's run form, MMQ_STAGED_RUN below): that kernel
     # at every batch size, for measurements; an error where it does not serve the
     # layer's types. MMQ rounds a row's sum in another order than the vector kernels
     # (at most 2 bf16 ulp per element), so "auto" and "legacy" differ by that much on
@@ -2563,6 +2564,12 @@ class Envs:
     # MMQ load on, and above 64 tokens below it).
     SGLANG_GGUF_MOE_KERNEL = EnvStr("auto")
     SGLANG_GGUF_MOE_MMQ_STAGED = EnvInt(64)
+    # The staged kernel's run form: from a load of 64 routes per expert (128 for IQ2_S)
+    # a CTA takes up to this many consecutive blocks of MMQ_STAGED routes of one expert
+    # (2, 3 or 4, at 64 routes a block) and unpacks the expert's weights once for all of
+    # them instead of once a block (the same bits). 0 or 1: one block a CTA at every
+    # load. "run" of SGLANG_GGUF_MOE_KERNEL takes it at every batch size.
+    SGLANG_GGUF_MOE_MMQ_STAGED_RUN = EnvInt(3)
     SGLANG_GGUF_MOE_MMQ_WIDE = EnvInt(64)
     SGLANG_GGUF_MOE_VECM_ROUTES = EnvInt(4)
     SGLANG_GGUF_MOE_VECM_LANES = EnvInt(16)

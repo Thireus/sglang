@@ -909,7 +909,9 @@ class TestGgufMoeIkNative(CustomTestCase):
                     *served,
                     *layer.moe_fast_kernels(w13, w2, qtype, qtype, *served),
                 )
-                self.assertIn(kernel, ("vec", "vecm", "mmq", "wide", "staged"), name)
+                self.assertIn(
+                    kernel, ("vec", "vecm", "mmq", "wide", "staged", "run"), name
+                )
                 project = vec if kernel in ("vec", "vecm") else mmq
                 ids32 = ids.to(torch.int32)
                 h = layer.silu_and_mul(project(x, w13, ids32, qtype, top_k))
