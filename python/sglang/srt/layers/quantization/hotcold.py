@@ -340,6 +340,24 @@ def select_decode_swiglu_q8(
     return _swiglu_q8_serves(h.dtype, h.shape[1] // 2)
 
 
+def select_decode_vec_pack(tokens: int, top_k: int) -> bool:
+    """Whether a call on the vector kernel's own path (a one-type layer below the
+    multi-route kernel's first batch size, or of a type that kernel does not serve)
+    takes the decode pack's shape (SGLANG_HOTCOLD_DECODE_VEC_PACK). Neither
+    projection's output is zero-filled first: with the layer's own experts as its
+    range the kernel writes every element, zero for a route that is not cold. With
+    select_decode_swiglu_q8 the SwiGLU's launch also writes the Q8_1 rows the down
+    projection reads, for the rows of the cold routes, and that projection makes no
+    quantisation launch of its own. Same output bits from three launches fewer (the
+    two fills and that quantisation). A batch the kernel takes in one grid only;
+    one answer per (tokens, top_k), so a captured graph and its replay agree."""
+    if not envs.SGLANG_HOTCOLD_DECODE_VEC_PACK.get():
+        return False
+    if _cold_kernel_mode() == "legacy":
+        return False
+    return tokens * top_k <= VEC_MAX_ROWS
+
+
 def select_decode_sum_fold(
     y: torch.Tensor, top_k: int, fold_into: Optional[torch.Tensor]
 ) -> bool:
@@ -868,6 +886,28 @@ def _vecm_project_q8(
     )
 
 
+def _vec_project_q8(a, quantized, weight, ids, qtype, rows, routes):
+    """The down projection of a vector-kernel call whose activations come quantised
+    (select_decode_vec_pack): one launch into a buffer it does not fill first. The
+    kernel writes zero for a route that is not cold without reading its row of
+    ``quantized``, and reads the blocks of ``a``'s columns for the others."""
+    from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec
+
+    return gguf_moe_a8_vec(
+        a,
+        weight,
+        ids,
+        1,
+        qtype,
+        rows,
+        routes,
+        rows_per_block=_vec_rows_per_block(),
+        out=a.new_empty((routes, rows)),
+        quantized_input=quantized,
+        prequantized=True,
+    )
+
+
 def _dense_sum_fold(y, topk_weights, ids, fold_into):
     """fold_into += sum over top-k of weight * y, the rows of the cold routes only: one launch."""
     from sglang.kernels.ops.moe.gguf_moe_cold_sum import gguf_moe_cold_sum
@@ -1128,6 +1168,42 @@ def cold_moe(
                 1,
                 tokens * top_k,
                 block,
+            )
+    elif kernel == "vec" and select_decode_vec_pack(tokens, top_k):
+        # Decode pack on the vector kernel's own path (one grid: no chunks). The
+        # kernel writes every element of its output with this layer's experts as its
+        # range (zero for a route that is not cold, without reading a weight or an
+        # activation), so neither buffer is filled first. The SwiGLU's launch leaves
+        # the rows of the other routes unwritten in a and in the Q8_1 rows: the down
+        # projection reads a row of them for a cold route only. Same bits per route
+        # as the launches below, and y is the same in every element.
+        routes = tokens * top_k
+        h = _vec_project(
+            x,
+            w13_qweight,
+            ids,
+            top_k,
+            w13_type,
+            inter2,
+            tokens,
+            out=x.new_empty((routes, inter2)),
+        )
+        if select_decode_swiglu_q8(h, swiglu_limit, collector):
+            a, quantized = _swiglu_q8(h, ids, swiglu_limit)
+            y = _vec_project_q8(a, quantized, w2_qweight, ids, w2_type, rows2, routes)
+        else:
+            a = _clamped_swiglu(h, swiglu_limit)
+            if collector is not None:
+                collector.accumulate(layer_id, x, a, cold_ids)
+            y = _vec_project(
+                a,
+                w2_qweight,
+                ids,
+                1,
+                w2_type,
+                rows2,
+                routes,
+                out=x.new_empty((routes, rows2)),
             )
     else:
         # The vector kernel's grid holds tokens * top_k <= 65535 rows: an eager
@@ -2212,8 +2288,12 @@ class ColdGGUFExperts(nn.Module):
                 )
             if grouped:
                 pack.append("cold routes grouped in the split")
+        # The vector kernel's own calls take the pack's shape too
+        # (select_decode_vec_pack): the SwiGLU with Q8_1 is then built for a type
+        # without the multi-route kernel as well, so no call compiles it later.
+        vec_pack = mode != "legacy" and bool(envs.SGLANG_HOTCOLD_DECODE_VEC_PACK.get())
         if (
-            multi
+            (multi or vec_pack)
             and mode != "legacy"
             and self.swiglu_limit is not None
             and envs.SGLANG_HOTCOLD_DECODE_SWIGLU_Q8.get()
@@ -2232,6 +2312,8 @@ class ColdGGUFExperts(nn.Module):
             # built for DeepSeek-V4's top-k of six, as the compact sum below
             _jit_gguf_moe_cold_sum_module(torch.bfloat16, 6, True, True)
             pack.append("sum folded into the hot output")
+        if vec_pack:
+            pack.append("vector kernel calls packed")
         mmq = mode not in ("vec", "vecm") and set(types) <= _mmq_types()
         # one answer per types: the token count does not enter
         staged = select_mmq_staged(0, w13_type, w2_type) if mmq else 0
