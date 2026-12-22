@@ -26,7 +26,7 @@ from __future__ import annotations
 import functools
 from typing import Dict, Optional, Tuple
 
-IK_SOURCE = "ik_llama.cpp 77183881"
+IK_SOURCE = "ik_llama.cpp 789e8921"
 
 QK_K = 256
 
@@ -108,6 +108,8 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (168, "NVFP4_KS", 64, 36, 4),
     (169, "F8_E4M3_KS", 1, 1, 16),
     (170, "F8_E4M3_B128", 128, 132, 0),
+    (171, "IQ4_NT", 128, 65, 4),
+    (172, "IQ3_NT", 128, 49, 4),
     (202, "Q4_0_R8", 32, 18, 0),
     (206, "Q5_0_R4", 32, 22, 0),
     (208, "Q8_0_R8", 32, 34, 0),
@@ -139,6 +141,7 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (352, "IQ5_KS_R4", 256, 168, 4),
     (353, "MXFP4_R8", 32, 17, 0),
     (354, "Q2_0_R8", 64, 18, 0),
+    (395, "Q8_K128_R16", 128, 132, 0),
     (396, "Q8_0_R16", 32, 36, 0),
     (397, "Q8_K_R16", 256, 260, 0),
     (398, "Q8_KV_R8", 32, 32, 4),
@@ -151,11 +154,13 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
 # get_repack_info; BF16 and F16 both give BF16_R16), with ik's row counts, plus IQ4_KS_R16 and IQ5_KS_R16, which
 # ik's quantiser writes as the base rows repacked (quantize_iq4_ks_r16): the ones
 # whose inverse is written and proven bit for bit. Of the other six,
-# Q8_K_R8 is no regrouping (NOT_REPACKS below) and five wait for their base
-# type to be served: Q2_0_R8, MXFP4_R8, PQ2_0_R8, Q1_0_G128_R8 and PTQ1_0_R8.
-# IQ3_KS_R16 is a quantiser of its own (an fp32 scale a row and blocks of 32,
-# not IQ3_KS regrouped); Q8_0_R16 and Q8_K_R16 are activation-side types that
-# no file holds. All of these are refused like any type without a kernel.
+# Q8_K_R8 is no regrouping (NOT_REPACKS below), MXFP4_R8 goes with MXFP4, and
+# the four repacks of the 2-bit, 1-bit and base-3 types (Q2_0_R8, PQ2_0_R8,
+# Q1_0_G128_R8, PTQ1_0_R8) are decoded with their base types and written again
+# in a served type (ternary.py). IQ3_KS_R16 (an fp32 scale a row and blocks of
+# 32, not IQ3_KS regrouped) and Q8_K_R16 (written by llama-quantize since ik's
+# request 2765) are quantisers of their own stored as groups of 16 rows
+# (ROW_GROUPS); Q8_0_R16 is an activation-side type that no file holds.
 REPACKS: Dict[str, Tuple[str, int]] = {
     "Q4_0_R8": ("Q4_0", 8),
     "Q5_0_R4": ("Q5_0", 4),
@@ -204,10 +209,8 @@ ROW_GROUPS: Dict[str, int] = {"IQ1_S_R4": 4, "IQ1_M_R4": 4, "Q8_K_R8": 8}
 
 # Ids a reader cannot size without knowing which ik_llama.cpp a file came from.
 AMBIGUOUS_IDS: Dict[int, str] = {
-    142: "PQ2_0 in ik_llama.cpp since 7c1deaf3 but IQ2_TN in older trees (a0f1047e)",
-    143: "PTQ1_0 in ik_llama.cpp since 7c1deaf3 but IQ1_TN in older trees (a0f1047e)",
-    36: "I2_S keeps one scale for the whole tensor after its data, which a "
-    "per-row reader cannot place",
+    # none at present: ids 142 and 143, which meant IQ2_TN and IQ1_TN before ik
+    # 5c42877a, are told apart by the bytes their tensors take (ternary.py)
 }
 
 # Ids ggml and ik_llama.cpp retired (commented out of ik's enum ggml_type): no
@@ -240,7 +243,7 @@ HOTCOLD_COLD_IDS = frozenset(
 # keeps the two equal). SGLANG_GGUF_DEQUANT_TYPES names the ones in use.
 GGUF_DEQUANT_IDS = frozenset(
     {133, 134, 135, 137, 138, 139, 140, 141, 144, 145, 146, 151, 152}
-    | {153, 154, 155, 156, 157, 158, 219, 229, 399}
+    | {153, 154, 155, 156, 157, 158, 171, 172, 219, 229, 399}
 )
 DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 
@@ -274,8 +277,37 @@ HOTCOLD_COLD_IDS |= _CLASSIC_COLD_IDS
 # trained ternary is served whole, no cold tier is made of them.
 GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
+# The 2-bit, 1-bit and base-3 types (Q2_0, PQ2_0, Q1_0_G128, PTQ1_0, their 8-row
+# repacks, I2_S) are written again at load as IQ2_BN or IQ1_BN where every row has
+# one scale, else as Q2_0 (ternary.py; ids 142 and 143 after a size check, as they
+# meant IQ2_TN and IQ1_TN before 2024-10-24): Q2_0 is served by dequantising.
+# Q8_K_R16 and IQ3_KS_R16 are regrouped at load into self-contained rows
+# (rowgroups.py) and served by dequantising.
+GGUF_DEQUANT_IDS |= frozenset({42, 346, 397})
+ROW_GROUPS.update({"Q8_K_R16": 16, "IQ3_KS_R16": 16})
+NOT_REPACKS.update(
+    {
+        "Q8_K_R16": "stores each block scale as a float and the codes unsigned, "
+        "without Q8_K's block sums, so no Q8_K bytes can be restored from it",
+        "IQ3_KS_R16": "is a quantiser of its own (a float scale a row, blocks of "
+        "32), not IQ3_KS regrouped by rows",
+    }
+)
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
+
+# The nibble trellis types. A row is a float scale, one byte of block scale for
+# every block of 128 values, two bytes and the padding to 4 bytes, then the codes
+# (ggml_row_size); a block's scale byte is counted in its type_size but stored in
+# the row header, so a row is not the header plus whole blocks.
+NT_TYPES = {"IQ4_NT": 64, "IQ3_NT": 48}  # name -> code bytes a block
+# Bytes the loader appends to every row of these types (``nt.with_exact_columns``):
+# the exact columns llama-quantize keeps beside an NT tensor quantised with an
+# imatrix (``<name>.nt_cols`` / ``.nt_vals``), four uint16 columns then four bf16
+# corrections, so that a row carries them through merges, expert stacking and
+# row splits. The dequantiser adds the corrections to their columns.
+NT_EXACT_BYTES = 16
+NT_EXACT_COLUMNS = 4
 
 
 class GGMLType(int):
@@ -385,6 +417,9 @@ def row_size(t, ne0: int) -> int:
         return nb256 * t.type_size + (0 if ntail == 0 else 4 + 32 * ntail)
     if t.name == "IQ3_KS_R16":
         return _pad(64 + (ne0 // 32) * 204, 16) // 16
+    if t.name in NT_TYPES:
+        nb = ne0 // t.blck_size
+        return _pad(t.row_meta + nb + 2, 4) + nb * NT_TYPES[t.name]
     if t.name in _KT_TAIL:
         nt = (ne0 % QK_K) // 32
         if t.name == "IQ1_KT":
@@ -397,6 +432,14 @@ def row_size(t, ne0: int) -> int:
             tail = 16 * nt
         return _pad(t.row_meta + t.type_size * (ne0 // QK_K) + tail, 4)
     return t.row_meta + t.type_size * ne0 // t.blck_size
+
+
+def served_row_size(t, ne0: int) -> int:
+    """Bytes of one row as the GGUF loader hands it to the layers: ``row_size``,
+    plus the exact-column bytes the loader appends to a row of an NT type."""
+    if not isinstance(t, GGMLType):
+        t = by_id(int(t))
+    return row_size(t, ne0) + (NT_EXACT_BYTES if t.name in NT_TYPES else 0)
 
 
 def dequant_served_ids() -> frozenset:
