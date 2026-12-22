@@ -138,7 +138,7 @@ class TestTypeTable(CustomTestCase):
         self.assertEqual(len(T.BY_ID), len(T._ROWS))
         self.assertEqual(len(T.BY_NAME), len(T._ROWS))
         # every member of ik's enum ggml_type at IK_SOURCE, none retired
-        self.assertEqual(len(T._ROWS), 111)
+        self.assertEqual(len(T._ROWS), 114)
         self.assertFalse(set(T.RETIRED_IDS) & set(T.BY_ID))
 
     def test_repacks_share_the_base_layout(self):
@@ -186,12 +186,19 @@ class TestTypeTable(CustomTestCase):
         self.assertEqual(T.row_size(T.BY_NAME["IQ1_S_R4"], 5120), 2 + 160 * 6)
         self.assertEqual(T.row_size(T.BY_NAME["IQ2_KT"], 5120), 4 + 20 * 68)
         self.assertEqual(T.row_size(22, 512), 164)
+        # the NT types keep a scale byte a block of 128 in the row header (pad4(4 + nb + 2))
+        self.assertEqual(T.row_size(T.BY_NAME["IQ4_NT"], 5120), 48 + 2560)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ3_NT"], 5120), 48 + 1920)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ4_NT"], 128), 8 + 64)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ3_NT"], 2304), 24 + 864)
+        self.assertEqual(T.served_row_size(T.BY_NAME["IQ3_NT"], 2304), 24 + 864 + 16)
+        self.assertEqual(T.served_row_size(T.BY_NAME["IQ4_KS"], 5120), 4 + 20 * 136)
         with self.assertRaisesRegex(T.GGMLTypeError, "not a multiple"):
             T.row_size(T.BY_NAME["IQ4_KS"], 100)
 
     def test_refusals_name_the_id(self):
-        with self.assertRaisesRegex(T.GGMLTypeError, "142.*PQ2_0.*IQ2_TN"):
-            T.by_id(142)
+        # read as PQ2_0; the reader checks its size against IQ2_TN
+        self.assertEqual(T.by_id(142).name, "PQ2_0")
         with self.assertRaisesRegex(T.GGMLTypeError, "ggml type id 4000 is unknown"):
             T.by_id(4000)
         # retired ids are refused by name
@@ -216,11 +223,12 @@ class TestTypeTable(CustomTestCase):
         # types SGLang can read and has no kernel for at all
         msg = T.why_not_served(T.BY_NAME["Q2_0_R8"])
         self.assertIn("no dequantise or matmul kernel", msg)
-        msg = T.why_not_served(T.BY_NAME["IQ3_KS_R16"])
+        msg = T.why_not_served(T.BY_NAME["Q8_0_R16"])
         self.assertIn("no dequantise or matmul kernel", msg)
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(136))
+        self.assertIn("no dequantise or matmul kernel", T.why_not_served(395))
         # a type served by dequantising is refused only when the switch leaves it out
-        for name in ("IQ1_S_R4", "IQ4_KS", "IQ3_KS", "Q8_K_R8"):
+        for name in ("IQ1_S_R4", "IQ4_KS", "IQ3_KS", "Q8_K_R8", "IQ4_NT", "IQ3_NT"):
             self.assertTrue(T.served_today(T.BY_NAME[name]), name)
             self.assertIn("dequantising on the GPU", T.why_not_served(T.BY_NAME[name]))
         msg = T.why_not_served(T.BY_NAME["IQ2_K_R4"])

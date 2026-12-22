@@ -73,6 +73,66 @@ class TestResolveMinFreeSlotsRule(unittest.TestCase):
             self.assertIn("ignored", why)
 
 
+class TestPipelineDefaultOverAllRunning(unittest.TestCase):
+    """The DFlash-family default under pipeline parallelism, given the
+    scheduler's limit on all running requests (running_cap)."""
+
+    def test_production_shape_holds_for_four(self):
+        # 27 running over 3 micro-batches of 9: min(4, max(2, (27 + 5) // 6)).
+        threshold, why = resolve_min_free_slots_rule(
+            None, 9, is_dflash_family=True, pp_size=3, running_cap=27
+        )
+        self.assertEqual(threshold, 4)
+        self.assertIn("under pipeline parallelism", why)
+        self.assertIn("(27 + 5) // 6", why)
+        self.assertIn("micro-batch of 9", why)
+
+    def test_values_over_the_running_cap(self):
+        for running_cap, cap, expected in (
+            (27, 9, 4),
+            (16, 8, 3),
+            (24, 8, 4),
+            (12, 4, 2),
+            # 4 of a micro-batch of 4 would never be met: the stock rule (off).
+            (24, 4, None),
+            # Under 8 running: no default, as the stock rule.
+            (7, 7, None),
+        ):
+            threshold, _ = resolve_min_free_slots_rule(
+                None, cap, is_dflash_family=True, pp_size=3, running_cap=running_cap
+            )
+            self.assertEqual(threshold, expected, (running_cap, cap))
+
+    def test_unchanged_without_the_pipeline_or_dflash_family(self):
+        for cap, kwargs in (
+            (9, dict(is_dflash_family=True, pp_size=1)),
+            (27, dict(is_dflash_family=True, pp_size=1)),
+            (9, dict(is_dflash_family=False, pp_size=3)),
+        ):
+            threshold, why = resolve_min_free_slots_rule(
+                None, cap, running_cap=27, **kwargs
+            )
+            self.assertEqual(
+                threshold,
+                resolve_min_free_slots(None, cap, kwargs["is_dflash_family"]),
+            )
+            self.assertNotIn("under pipeline parallelism", why)
+
+    def test_the_switch_still_replaces_it(self):
+        for value, expected in ((1, None), (2, 2), (3, 3), (12, 9)):
+            threshold, why = resolve_min_free_slots_rule(
+                None,
+                9,
+                is_dflash_family=True,
+                pp_size=3,
+                pp_value=value,
+                running_cap=27,
+            )
+            self.assertEqual(threshold, expected, value)
+            self.assertIn(f"SGLANG_PP_DSPARK_MIN_FREE_SLOTS={value}", why)
+            self.assertIn("stock: 4", why)
+
+
 class TestReadPpMinFreeSlots(unittest.TestCase):
     """The switch as the launch environment gives it."""
 

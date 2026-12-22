@@ -47,7 +47,8 @@ ROW_BYTES_5120 = {
     "IQ3_KS": 2042, "IQ4_KS": 2724, "IQ4_KSS": 2564, "IQ5_KS": 3364,
     "IQ2_KL": 1722, "IQ1_KT": 1124, "IQ2_KT": 1364, "IQ3_KT": 2004,
     "IQ4_KT": 2564, "IQ1_BN": 1042, "IQ2_BN": 1284, "IQ1_S_R4": 962,
-    "IQ1_M_R4": 1122, "Q8_K_R8": 5160,
+    "Q2_0": 1440, "Q8_K_R16": 5200, "IQ3_KS_R16": 2044,
+    "IQ1_M_R4": 1122, "Q8_K_R8": 5160, "IQ4_NT": 2608, "IQ3_NT": 1968,
 }  # fmt: skip
 
 
@@ -85,6 +86,7 @@ def round_f32(v: Fraction) -> np.float32:
 
 def heavy_tailed(rng: np.random.Generator, n: int, k: int) -> np.ndarray:
     """Student-t rows with per-row scales, 10 % exact zeros (half of them -0.0)."""
+    n = -(-n // 16) * 16  # whole groups of 16 rows (Q8_K_R16, IQ3_KS_R16)
     x = rng.standard_t(3, size=(n, k)) * np.exp(rng.normal(-4.0, 0.5, size=(n, 1)))
     z = rng.random((n, k)) < 0.10
     x[z] = 0.0
@@ -104,9 +106,9 @@ class TestGgmlQuantReferenceLayout(unittest.TestCase):
         for t in ref.TYPES.values():
             with self.subTest(t.name):
                 y = ref.dequantize(
-                    t.type_id, ref.random_rows(t.type_id, 8, 512, rng), 512
+                    t.type_id, ref.random_rows(t.type_id, 16, 512, rng), 512
                 )
-                self.assertEqual(y.shape, (8, 512))
+                self.assertEqual(y.shape, (16, 512))
                 self.assertTrue(np.isfinite(y).all())
 
     def test_bn_scale(self):

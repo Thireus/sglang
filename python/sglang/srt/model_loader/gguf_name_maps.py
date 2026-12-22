@@ -314,10 +314,10 @@ class Qwen3_5GGUFWeightTransform:
                 .contiguous()
             )
 
-        from sglang.srt.model_loader.gguf_ik.types import by_id, row_size
+        from sglang.srt.model_loader.gguf_ik.types import by_id, served_row_size
 
         quant = by_id(int(weight_type))
-        expected = row_size(quant, self.value_dim)
+        expected = served_row_size(quant, self.value_dim)
         if tensor.shape[1] != expected:
             raise ValueError(
                 f"{name}: {tensor.shape[1]} bytes per row, expected "

@@ -38,6 +38,14 @@ def decode_row(name: str, row: np.ndarray, k: int) -> np.ndarray:
     """One self-contained row -> float32 [k], from ik's field definitions."""
     grid = ref._grid("IQ1_S")
     y = np.empty(k, F32)
+    if name == "Q8_K_R16":  # [float d][256 unsigned codes]: fma(d, u, -128 d)
+        blk = row.reshape(k // 256, 260)
+        d = blk[:, 0:4].copy().view("<f4")
+        m = (F32(-128.0) * d).astype(np.float64)
+        return (d.astype(np.float64) * blk[:, 4:] + m).astype(F32).reshape(k)
+    if name == "IQ3_KS_R16":  # float d, then IQ3_KS's blocks
+        d = row[0:4].copy().view("<f4")[0]
+        return ref._iq3_ks(row[4:].reshape(1, k // 256, 102), d, False).reshape(k)
     if name == "Q8_K_R8":
         blk = row.reshape(k // 256, 258)
         for b in range(k // 256):
@@ -84,6 +92,9 @@ class TestRowGroups(CustomTestCase):
                     split_row_groups(int(t), join_row_groups(t, stored)), stored
                 )
                 # every byte of a group lands in exactly one place of its rows
+                # (IQ3_KS_R16 moves bits: rowgroups checks its map is a permutation)
+                if name == "IQ3_KS_R16":
+                    continue
                 one = np.arange(group * rb, dtype=np.int64)
                 tag = (one % 251).astype(np.uint8).reshape(group, rb)
                 np.testing.assert_array_equal(

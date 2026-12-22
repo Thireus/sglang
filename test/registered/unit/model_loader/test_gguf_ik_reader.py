@@ -300,10 +300,7 @@ class TestIkTypes(_Tmp):
             ],
         )
         a, b, c, d = IkGGUFReader(self.p("x.gguf")).tensors
-        with self.assertRaisesRegex(
-            GGMLTypeError, "a.weight: type IQ3_KS_R16 .*no dequantise or matmul kernel"
-        ):
-            served_type(a)
+        self.assertEqual(served_type(a).name, "IQ3_KS_R16")  # regrouped at load
         # Q8_KV_R8 is restored to Q8_KV, whose rows carry 4 more bytes (the sum)
         st, rows = served_tensor(d)
         self.assertEqual(st.name, "Q8_KV")
@@ -338,6 +335,117 @@ class TestIkTypes(_Tmp):
                 int(got[pre + ".qweight_type"]), int(gguf.GGMLQuantizationType.IQ4_NL)
             )
             np.testing.assert_array_equal(got[pre + ".qweight"].numpy(), base[e])
+
+
+class TestNtExactColumns(_Tmp):
+    """IQ4_NT / IQ3_NT rows get their exact-column companions appended (gguf_ik/nt.py)."""
+
+    def _bf16(self, n, seed):
+        v = np.random.default_rng(seed).standard_normal(n).astype(np.float32) * 1e-3
+        return (v.view(np.uint32) >> 16).astype("<u2")
+
+    def test_dense_rows_with_and_without_companions(self):
+        for name in ("IQ4_NT", "IQ3_NT"):
+            t = T.BY_NAME[name]
+            k, rows = 384, 6
+            rb = T.row_size(t, k)
+            self.assertEqual(rb, (4 + 3 + 2 + 3) // 4 * 4 + 3 * T.NT_TYPES[name])
+            self.assertEqual(T.served_row_size(t, k), rb + T.NT_EXACT_BYTES)
+            data = rand_bytes(rows * rb, 7)
+            cols = np.array([5, 383, 0, 128], "<i4")
+            vals = self._bf16(4 * rows, 8)  # [4, rows]: ggml ne = (rows, 4)
+            write_gguf(
+                self.p(f"{name}.gguf"),
+                [
+                    ("a.weight", (k, rows), int(t), data),
+                    ("b.weight", (k, rows), int(t), data),
+                    ("b.nt_cols", (4,), 26, cols.tobytes()),
+                    ("b.nt_vals", (rows, 4), 30, vals.tobytes()),
+                ],
+            )
+            by = {x.name: x for x in IkGGUFReader(self.p(f"{name}.gguf")).tensors}
+            st, plain = served_tensor(by["a.weight"])
+            self.assertIs(st, t)
+            self.assertEqual(plain.shape, (rows, rb + 16))
+            # the reserved header bytes (after the 3 block scales, up to the codes) are zeroed
+            hdr = T.row_size(t, k) - 3 * T.NT_TYPES[name]
+            np.testing.assert_array_equal(plain[:, 7:hdr], 0)
+            np.testing.assert_array_equal(plain[:, :7], by["a.weight"].data[:, :7])
+            np.testing.assert_array_equal(
+                plain[:, hdr:rb], by["a.weight"].data[:, hdr:]
+            )
+            self.assertFalse(plain[:, rb:].any())
+            st, full = served_tensor(by["b.weight"], (by["b.nt_cols"], by["b.nt_vals"]))
+            tr = np.ascontiguousarray(full[:, rb:]).view("<u2")
+            np.testing.assert_array_equal(tr[:, :4], np.broadcast_to(cols, (rows, 4)))
+            np.testing.assert_array_equal(tr[:, 4:], vals.reshape(4, rows).T)
+            # the weight iterator finds the companions by name
+            got = dict(
+                gguf_quant_weights_iterator(
+                    self.p(f"{name}.gguf"),
+                    {"a.weight": "x.weight", "b.weight": "y.weight"},
+                )
+            )
+            np.testing.assert_array_equal(got["y.qweight"].numpy(), full)
+            np.testing.assert_array_equal(got["x.qweight"].numpy(), plain)
+            self.assertEqual(int(got["y.qweight_type"]), int(t))
+
+    def test_moe_experts_carry_their_own_columns(self):
+        t = T.BY_NAME["IQ3_NT"]
+        k, rows, E = 256, 4, 3
+        rb = T.row_size(t, k)
+        cols = np.array([[1, 2, 3, 4], [255, 0, 7, 9], [10, 20, 30, 40]], "<i4")
+        vals = self._bf16(E * 4 * rows, 9)  # [E, 4, rows]
+        write_gguf(
+            self.p("moe.gguf"),
+            [
+                (
+                    "blk.2.ffn_up_exps.weight",
+                    (k, rows, E),
+                    int(t),
+                    rand_bytes(E * rows * rb, 3),
+                ),
+                ("blk.2.ffn_up_exps.nt_cols", (4, E), 26, cols.tobytes()),
+                ("blk.2.ffn_up_exps.nt_vals", (rows, 4, E), 30, vals.tobytes()),
+            ],
+        )
+        got = dict(gguf_quant_weights_iterator(self.p("moe.gguf"), {}))
+        v = vals.reshape(E, 4, rows)
+        for e in range(E):
+            w = got[f"model.layers.2.mlp.experts.{e}.up_proj.qweight"].numpy()
+            self.assertEqual(w.shape, (rows, rb + 16))
+            tr = np.ascontiguousarray(w[:, rb:]).view("<u2")
+            np.testing.assert_array_equal(
+                tr[:, :4], np.broadcast_to(cols[e], (rows, 4))
+            )
+            np.testing.assert_array_equal(tr[:, 4:], v[e].T)
+
+    def test_refusals(self):
+        t = T.BY_NAME["IQ4_NT"]
+        k, rows = 256, 2
+        rb = T.row_size(t, k)
+        f32 = np.zeros(4 * rows, "<f4").tobytes()
+        write_gguf(
+            self.p("bad.gguf"),
+            [
+                ("w.weight", (k, rows), int(t), rand_bytes(rows * rb)),
+                ("w.nt_cols", (4,), 26, np.array([0, 1, 2, 256], "<i4").tobytes()),
+                ("w.nt_vals", (rows, 4), 30, rand_bytes(8 * rows)),
+                ("w.nt_f32", (rows, 4), 0, f32),
+            ],
+        )
+        by = {x.name: x for x in IkGGUFReader(self.p("bad.gguf")).tensors}
+        w = by["w.weight"]
+        with self.assertRaisesRegex(GGMLTypeError, "a column outside"):
+            served_tensor(w, (by["w.nt_cols"], by["w.nt_vals"]))
+        with self.assertRaisesRegex(GGMLTypeError, "only one of its exact-column"):
+            served_tensor(w, (by["w.nt_cols"], None))
+        with self.assertRaisesRegex(GGMLTypeError, "bf16 values"):
+            served_tensor(w, (by["w.nt_cols"], by["w.nt_f32"]))
+        with self.assertRaisesRegex(
+            GGMLTypeError, "not a multiple of the block of 128"
+        ):
+            T.row_size(t, 192)
 
 
 class TestSplitSets(_Tmp):
