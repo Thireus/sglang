@@ -42,15 +42,10 @@ MoeVecFusedTensors<sizeof...(kTypes)> moe_vec_fused_tensors(
   using namespace host;
   constexpr int kCount = sizeof...(kTypes);
   static_assert(kCount >= 2, "one tensor has the kernels of its own");
-  // one row layout for the one-tensor kernels and these, and whole warps of threads per block
+  // whole warps of threads per block (the row layout is the one-tensor kernels': one table)
   static_assert(
-      ((MoeVecMultiDot<kTypes>::kBlockSize == MoeVecFormat<kTypes>::kBlockSize &&
-        MoeVecMultiDot<kTypes>::kRowMeta == MoeVecFormat<kTypes>::kRowMeta &&
-        MoeVecMultiDot<kTypes>::kBlockBytes == MoeVecFormat<kTypes>::kBlockBytes) &&
-       ...));
-  static_assert(
-      ((MoeVecMultiDot<kTypes>::kWords % MoeVecMultiDot<kTypes>::kVdr == 0 &&
-        WARP_SIZE % (MoeVecMultiDot<kTypes>::kWords / MoeVecMultiDot<kTypes>::kVdr) == 0) &&
+      ((MoeVecFormat<kTypes>::kWords % MoeVecFormat<kTypes>::kVdr == 0 &&
+        WARP_SIZE % (MoeVecFormat<kTypes>::kWords / MoeVecFormat<kTypes>::kVdr) == 0) &&
        ...));
   constexpr int kBlockSize[] = {MoeVecFormat<kTypes>::kBlockSize...};
   constexpr int kRowMeta[] = {MoeVecFormat<kTypes>::kRowMeta...};
