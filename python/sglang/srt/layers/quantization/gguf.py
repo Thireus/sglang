@@ -58,6 +58,7 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
     from sglang.kernels.ops.moe.gguf_moe_mmq import (
         GGUF_MOE_MMQ_CLASSIC_TYPES,
+        GGUF_MOE_MMQ_NT_TYPES,
         GGUF_MOE_MMQ_TYPES,
         _jit_gguf_moe_mmq_module,
         gguf_mmq_matmul,
@@ -70,6 +71,7 @@ if _is_cuda:
     from sglang.kernels.ops.moe.gguf_moe_vec import (
         GGUF_MOE_VEC_IK_TYPES,
         GGUF_MOE_VEC_MAX_ROUTES,
+        GGUF_MOE_VEC_NT_TYPES,
         _jit_gguf_moe_vec_module,
         gguf_a8_vec_matmul,
         gguf_a8_vec_matmul_serves,
@@ -238,9 +240,17 @@ JIT_DEQUANT_TYPES = frozenset(GGUF_DEQUANTIZE_TYPES) if _is_cuda else frozenset(
 # kernel (an all-GGUF MoE layer above 64 tokens). Every other layer kind and shape
 # takes the dequantise path. SGLANG_GGUF_NATIVE_TYPES names the ones in use
 # (sglang.srt.model_loader.gguf_ik.types GGUF_NATIVE_IDS).
-_VEC_IK_TYPES = frozenset(GGUF_MOE_VEC_IK_TYPES) if _is_cuda else frozenset()
+# The nibble trellis types IQ4_NT and IQ3_NT are among them, in tables of their own
+# (their packed rows are not a header and whole blocks).
+_VEC_IK_TYPES = (
+    frozenset(GGUF_MOE_VEC_IK_TYPES) | frozenset(GGUF_MOE_VEC_NT_TYPES)
+    if _is_cuda
+    else frozenset()
+)
 _MMQ_IK_TYPES = (
-    frozenset(GGUF_MOE_MMQ_TYPES) & _VEC_IK_TYPES if _is_cuda else frozenset()
+    (frozenset(GGUF_MOE_MMQ_TYPES) | GGUF_MOE_MMQ_NT_TYPES) & _VEC_IK_TYPES
+    if _is_cuda
+    else frozenset()
 )
 # An all-GGUF MoE layer takes MMQ above this many tokens, as the classic types do.
 MOE_MMQ_MIN_TOKENS = 64
@@ -290,6 +300,8 @@ _NATIVE_VEC_DEFAULT_MAX_ROWS = {
     156: 3,
     157: 3,
     158: 4,
+    171: 4,
+    172: 4,
 }
 # A small matrix keeps the vector kernel further on every type, up to the rows of the
 # first size here that holds it: the batched kernel's call costs 7 to 9 us on a 96 x
@@ -349,7 +361,9 @@ def _mma_capable() -> bool:
 
 # The types a dense layer may run on the batched MMQ kernel: the kernel's own table
 # says which (a type gains the route with its entry there), the switch which are in use.
-_MMQ_DENSE_TYPES = frozenset(GGUF_MOE_MMQ_TYPES) if _is_cuda else frozenset()
+_MMQ_DENSE_TYPES = (
+    frozenset(GGUF_MOE_MMQ_TYPES) | GGUF_MOE_MMQ_NT_TYPES if _is_cuda else frozenset()
+)
 # The first row count of that route for a type with no vector kernel of the kind
 # above (such a type keeps its other paths below it), and the last one per type
 # where it is not SGLANG_GGUF_NATIVE_DENSE_MMQ_MAX_ROWS. A type with a vector kernel

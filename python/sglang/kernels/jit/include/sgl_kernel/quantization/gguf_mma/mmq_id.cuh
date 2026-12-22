@@ -61,6 +61,8 @@
 #include <sgl_kernel/quantization/gguf_mma/quantize_mmq.cuh>
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace sglang {
 namespace gguf_mma {
@@ -1485,6 +1487,25 @@ SGLANG_MMQ_TRAITS_ROWS(
 
 #undef SGLANG_MMQ_TRAITS_ROWS
 
+// A type whose packed rows are not a row header and whole blocks (ik_llama.cpp's nibble trellis
+// types, mmq_nt.cuh) gives the bytes of a row of k values with row_bytes(k), and starts a tile's
+// sums from what its rows carry outside their blocks with begin(...). The kernels on MmqTraits
+// and their host entries ask here; for every other type a row is kRowMeta + k / 256 * kBlockBytes
+// bytes (ggml_row_size) and a tile's sums start from zero.
+template <typename Traits, typename = void>
+inline constexpr bool kMmqRowLayout = false;
+template <typename Traits>
+inline constexpr bool kMmqRowLayout<Traits, std::void_t<decltype(Traits::row_bytes(int64_t{0}))>> = true;
+
+template <typename Traits>
+constexpr __host__ __device__ int64_t mmq_row_bytes(const int64_t k) {
+  if constexpr (kMmqRowLayout<Traits>) {
+    return Traits::row_bytes(k);
+  } else {
+    return Traits::kRowMeta + k / QK_K * Traits::kBlockBytes;
+  }
+}
+
 template <int kType, int mmq_x>
 constexpr __host__ __device__ int mmq_shared_words() {
   // ids_dst + ids_src, the y tile padded to the thread count, the x tile
@@ -1584,6 +1605,10 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
   const int blocks_per_row = ncols_x / QK_K;
 
   float sum[mmq_x * kMmqY / (kNWarps * kWarpSize)] = {0.0f};
+  if constexpr (kMmqRowLayout<Traits>) {
+    Traits::template begin<mmq_x, kMmqY, need_check>(
+        xt, stride_row_x, tile_x_max_i, y, nrows_y, ids_src, 0, tile_x, sum);
+  }
 
   for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
     Traits::template load<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);

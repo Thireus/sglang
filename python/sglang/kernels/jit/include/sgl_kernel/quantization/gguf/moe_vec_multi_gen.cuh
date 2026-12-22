@@ -13,6 +13,8 @@
 #pragma once
 
 #include "moe_vec_iqk.cuh"
+#include "moe_vec_nt.cuh"
+#include "vec_row_layout.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -101,6 +103,12 @@ SGLANG_VEC_MULTI_IQK(399, block_q8_k_r8_row, Q8_K_R8_ROW_META, vec_dot_q8_k_r8_q
 SGLANG_VEC_MULTI_IQK(135, block_iq2_bn_x4, IQ2_BN_ROW_META, vec_dot_iq2_bn_q8_1);
 SGLANG_VEC_MULTI_IQK(134, block_iq1_bn_x4, IQ1_BN_ROW_META, vec_dot_iq1_bn_q8_1);
 
+// IQ4_NT and IQ3_NT: rows of another layout (vec_row_layout.cuh), the dot product of moe_vec_nt.cuh.
+template <>
+struct MoeVecMultiDot<171> : MoeVecNtFormat<64> {};
+template <>
+struct MoeVecMultiDot<172> : MoeVecNtFormat<48> {};
+
 #undef SGLANG_VEC_MULTI_GGML
 #undef SGLANG_VEC_MULTI_IQK
 
@@ -129,15 +137,17 @@ static __device__ __forceinline__ void moe_vec_multi_gen_routes(
     tmp[r] = 0.0f;
   }
 
+  const int ncols = blocks_per_row * Dot::kBlockSize;
   for (int i = threadIdx.x / kThreads; i < blocks_per_row; i += kBlocksPerWarp) {
 #pragma unroll
     for (int r = 0; r < kN; ++r) {
-      Dot::add(x, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
+      vec_row_add<Dot>(x, ncols, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
     }
   }
 
 #pragma unroll
   for (int r = 0; r < kN; ++r) {
+    vec_row_finish<Dot>(x, ncols, y[r], &tmp[r]);
     float t = tmp[r];
 #pragma unroll
     for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
@@ -179,7 +189,7 @@ static __global__ void moe_vec_multi_gen(
   }
   const int num_blocks = min(num_post_padded[0] / kRoutes, max_blocks);
   const int blocks_per_row = ncols / Dot::kBlockSize;
-  const int64_t row_size = Dot::kRowMeta + (int64_t)blocks_per_row * Dot::kBlockBytes;
+  const int64_t row_size = vec_row_bytes<Dot>(ncols);
 
   for (int jb = blockIdx.y; jb < num_blocks; jb += gridDim.y) {
     const int expert = expert_ids[jb];
@@ -245,12 +255,15 @@ static __global__ void moe_vec_multi_gen(
         if (route[r] < 0) {
           continue;
         }
-        Dot::add(x, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
+        vec_row_add<Dot>(x, ncols, y[r] + i * (Dot::kBlockSize / QK8_1), i, iqs, &tmp[r]);
       }
     }
 
 #pragma unroll
     for (int r = 0; r < kRoutes; ++r) {
+      if (route[r] >= 0) {
+        vec_row_finish<Dot>(x, ncols, y[r], &tmp[r]);
+      }
       float t = tmp[r];
 #pragma unroll
       for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {

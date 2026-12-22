@@ -55,17 +55,51 @@ GGUF_MOE_VEC_IK_TYPES: Dict[int, Tuple[int, int, int]] = {
     134: (2, 52, 2),  # IQ1_BN
     135: (4, 64, 4),  # IQ2_BN
 }
+# ik_llama.cpp's nibble trellis types of the kernel: ggml type id -> code bytes a block
+# of 128 values. Their packed rows are not a header and whole blocks: a float, one scale
+# byte a block, two bytes, the padding to 4 bytes, the codes, then the 16 bytes of the
+# row's exact columns the loader appends (gguf_ik/nt.py). A row starts on 4 bytes.
+GGUF_MOE_VEC_NT_TYPES: Dict[int, int] = {
+    171: 64,  # IQ4_NT
+    172: 48,  # IQ3_NT
+}
+GGUF_MOE_VEC_NT_ALIGNMENT = 4
 # The kernel's grid holds tokens * top_k <= 65535 routes (gguf_moe_vec.cuh).
 GGUF_MOE_VEC_MAX_ROUTES = 65535
+
+
+def gguf_moe_vec_nt_row_bytes(type: int, k: int) -> int:
+    """Bytes of a served row of ``k`` values of a nibble trellis type."""
+    blocks = k // 128
+    return (
+        (4 + blocks + 2 + 3) // 4 * 4 + blocks * GGUF_MOE_VEC_NT_TYPES[int(type)] + 16
+    )
+
+
+def gguf_moe_vec_columns(row_bytes: int, type: int) -> int:
+    """The values of packed rows of ``row_bytes`` bytes of an ik type when they are
+    whole steps of 256 values, which is what the vector and MMQ kernels take; 0 when
+    they are not."""
+    code = GGUF_MOE_VEC_NT_TYPES.get(int(type))
+    if code is not None:
+        # the header is the blocks plus 6 to 9 bytes
+        blocks = (row_bytes - 22) // (code + 1)
+        k = blocks * 128
+        whole = blocks > 0 and blocks % 2 == 0
+        return k if whole and gguf_moe_vec_nt_row_bytes(type, k) == row_bytes else 0
+    meta, block, _ = GGUF_MOE_VEC_IK_TYPES[int(type)]
+    if row_bytes > meta and (row_bytes - meta) % block == 0:
+        return (row_bytes - meta) // block * 256
+    return 0
 
 
 def gguf_moe_vec_whole_rows(row_bytes: int, type: int) -> bool:
     """Whether packed rows of ``row_bytes`` bytes of an ik type are a row header and
     whole steps of 256 values, which is what the vector and MMQ kernels take. Rows of
-    256-value blocks always are; a row of a type with blocks of 32 or 64 values is any
-    multiple of that wide, and a layer of a width off 256 stays on dequantise-and-multiply."""
-    meta, block, _ = GGUF_MOE_VEC_IK_TYPES[int(type)]
-    return row_bytes > meta and (row_bytes - meta) % block == 0
+    256-value blocks always are; a row of a type with blocks of 32, 64 or 128 values is
+    any multiple of that wide, and a layer of a width off 256 stays on
+    dequantise-and-multiply."""
+    return gguf_moe_vec_columns(row_bytes, type) > 0
 
 
 def gguf_moe_vec_rows_per_block() -> int:
@@ -84,7 +118,11 @@ def _jit_gguf_moe_vec_module(
 ) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
+    if (
+        quant_type not in _GGML_VEC_TYPES
+        and quant_type not in GGUF_MOE_VEC_IK_TYPES
+        and quant_type not in GGUF_MOE_VEC_NT_TYPES
+    ):
         raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
     args = make_cpp_args(dtype, quant_type)
     # Match the AOT common_ops SM90 fast-math build; its other build is precise.
@@ -221,21 +259,24 @@ def gguf_a8_vec_matmul_serves(
     are whole (row header + blocks of 256), contiguous and start on the address
     the type's dot product needs. A caller falls back to dequantise-and-multiply
     when it does not."""
-    layout = GGUF_MOE_VEC_IK_TYPES.get(int(type))
-    if layout is None or x.dim() != 2 or qweight.dim() != 2:
+    if int(type) in GGUF_MOE_VEC_NT_TYPES:
+        alignment = GGUF_MOE_VEC_NT_ALIGNMENT
+    elif int(type) in GGUF_MOE_VEC_IK_TYPES:
+        alignment = GGUF_MOE_VEC_IK_TYPES[int(type)][2]
+    else:
+        return False
+    if x.dim() != 2 or qweight.dim() != 2:
         return False
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
-    meta, block, alignment = layout
     row_bytes = qweight.shape[1]
     return (
         qweight.dtype == torch.uint8
         and x.is_cuda
         and qweight.device == x.device
         and qweight.is_contiguous()
-        and row_bytes > meta
-        and (row_bytes - meta) % block == 0
-        and x.shape[1] == (row_bytes - meta) // block * 256
+        and x.shape[1] > 0
+        and x.shape[1] == gguf_moe_vec_columns(row_bytes, type)
         and row_bytes % alignment == 0
         and qweight.data_ptr() % alignment == 0
     )
@@ -288,7 +329,7 @@ def gguf_vec_rows_shape(
             return 0, 1
         if tokens == 1 and (
             2 * row_bytes >= columns
-            if int(type) in GGUF_MOE_VEC_IK_TYPES
+            if int(type) in GGUF_MOE_VEC_IK_TYPES or int(type) in GGUF_MOE_VEC_NT_TYPES
             else int(type) in _VEC_ROWS_ONE_ROW_GGML_TYPES
         ):
             return 0, 1
@@ -300,7 +341,11 @@ def gguf_vec_rows_shape(
 def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
-    if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
+    if (
+        quant_type not in _GGML_VEC_TYPES
+        and quant_type not in GGUF_MOE_VEC_IK_TYPES
+        and quant_type not in GGUF_MOE_VEC_NT_TYPES
+    ):
         raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
     args = make_cpp_args(dtype, quant_type)
     # the flags of the MoE vector kernel: with one warp a row the sums are the same
@@ -325,7 +370,11 @@ def gguf_vec_rows_prepare(dtype: torch.dtype, types) -> None:
         return
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return
-    served = _GGML_VEC_TYPES | frozenset(GGUF_MOE_VEC_IK_TYPES)
+    served = (
+        _GGML_VEC_TYPES
+        | frozenset(GGUF_MOE_VEC_IK_TYPES)
+        | frozenset(GGUF_MOE_VEC_NT_TYPES)
+    )
     parallel_compile(
         [
             (lambda t=t: _jit_gguf_vec_rows_module(dtype, t))

@@ -7,7 +7,9 @@
 
 #include <sgl_kernel/quantization/gguf/moe_vec.cuh>
 #include <sgl_kernel/quantization/gguf/moe_vec_iqk.cuh>
+#include <sgl_kernel/quantization/gguf/moe_vec_nt.cuh>
 #include <sgl_kernel/quantization/gguf/quantize_q8_1.cuh>
+#include <sgl_kernel/quantization/gguf/vec_row_layout.cuh>
 #include <sgl_kernel/quantization/gguf/vecdotq.cuh>
 
 #include <cstdint>
@@ -98,6 +100,12 @@ GGUF_MOE_VEC_FORMAT_ALIGNED(
 GGUF_MOE_VEC_FORMAT_ALIGNED(135, QK_K, block_iq2_bn_x4, IQ2_BN_ROW_META, IQ2_BN_ALIGNMENT, moe_vec_iq2_bn_q8_1_cuda);
 GGUF_MOE_VEC_FORMAT_ALIGNED(134, QK_K, block_iq1_bn_x4, IQ1_BN_ROW_META, IQ1_BN_ALIGNMENT, moe_vec_iq1_bn_q8_1_cuda);
 
+// IQ4_NT and IQ3_NT: rows of another layout (vec_row_layout.cuh), the kernel of moe_vec_nt.cuh.
+template <>
+struct MoeVecFormat<171> : MoeVecNtFormat<64> {};
+template <>
+struct MoeVecFormat<172> : MoeVecNtFormat<48> {};
+
 #undef GGUF_MOE_VEC_FORMAT
 #undef GGUF_MOE_VEC_FORMAT_META
 #undef GGUF_MOE_VEC_FORMAT_ALIGNED
@@ -137,7 +145,7 @@ void gguf_moe_a8_vec(
   TensorMatcher({tokens, columns}).with_dtype<scalar_t>().template with_device<kDLGPU>(device).verify(input);
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k <= kMaxIndex - 511 && k % Format::kBlockSize == 0);
-  const int64_t packed_columns = Format::kRowMeta + k / Format::kBlockSize * Format::kBlockBytes;
+  const int64_t packed_columns = gguf::vec_row_bytes<Format>(k);
   constexpr int kWeightAlignment = std::max({2, Format::kAlignment, Format::kRowMeta});
   TensorMatcher({experts, row, packed_columns})
       .with_dtype<uint8_t>()

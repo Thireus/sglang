@@ -201,6 +201,14 @@ static __device__ __forceinline__ void mmq_dense_process_tile(
   mmq_dense_copy_y<mmq_x>(y, tile_y0, 2 * (int64_t)kb0_start, nrows_y, col0, columns);
   mmq_dense_cp_async_commit();
 
+  // what the rows carry outside their blocks belongs to the part that starts the tile
+  if constexpr (kMmqRowLayout<Traits>) {
+    if (kb0_start == 0) {
+      Traits::template begin<mmq_x, kMmqY, need_check>(
+          xt, stride_row_x, tile_x_max_i, y, nrows_y, nullptr, col0, tile_x, sum);
+    }
+  }
+
   for (int kb0 = kb0_start; kb0 < kb0_stop; ++kb0) {
     // the second half travels while the block's weights are unpacked
     mmq_dense_copy_y<mmq_x>(y, tile_y1, 2 * (int64_t)kb0 + 1, nrows_y, col0, columns);

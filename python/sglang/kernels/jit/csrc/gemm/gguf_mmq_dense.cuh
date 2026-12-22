@@ -12,6 +12,7 @@
 
 #include <sgl_kernel/quantization/gguf_mma/mmq_classic.cuh>
 #include <sgl_kernel/quantization/gguf_mma/mmq_dense.cuh>
+#include <sgl_kernel/quantization/gguf_mma/mmq_nt.cuh>
 
 #include <cstdint>
 #include <limits>
@@ -56,7 +57,7 @@ void gguf_mmq_dense(
       .ensure_alignment(Traits::kAlignment)
       .verify(weight);
   const int64_t row = rows.unwrap();
-  CHECK_HOST(row_bytes.unwrap() == Traits::kRowMeta + k / QK_K * Traits::kBlockBytes)
+  CHECK_HOST(row_bytes.unwrap() == gguf_mma::mmq_row_bytes<Traits>(k))
       << "GGUF MMQ row size differs from ggml_row_size for type " << kQuantType;
   CHECK_HOST(row_bytes.unwrap() % Traits::kAlignment == 0);
   CHECK_HOST(row > 0 && row * row_bytes.unwrap() <= kMaxIndex) << "the matrix must be addressable with int32 offsets";
