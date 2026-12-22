@@ -1071,8 +1071,20 @@ static __device__ __forceinline__ void load_tiles_iq2_s(
 // Tile products. x: the loaded x tile; y: mmq_x columns of one block_q8_1_mmq (36 words each);
 // k00: 0 or 32, the half of the 64-word x tile that this y block covers.
 
+// The products, by the float parameters of a row. kScale32, kScale16: a scale a 32 or a 16 values
+// on the D4 activation layout. kPair32: a scale and a min a 32 values, the block sums of
+// quantize_mmq_q8_1_ds4 (Q4_1, Q5_1, Q4_K, Q5_K). kPair16: a scale and a min a 16 values on the D4
+// layout (Q2_K).
+enum class MmqProduct { kScale32, kScale16, kPair32, kPair16, kOther };
+
+// What a product returns: its name and no value. MmqTraits<kType>::dot returns what its product
+// does, so a kernel with a form of its own of the products (mmq_staged.cuh) can check at compile
+// time that it runs the form of the one the type's traits call.
+template <MmqProduct kProduct>
+struct MmqProductName {};
+
 template <int mmq_x, int mmq_y>
-static __device__ __forceinline__ void
+static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
 vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
   typedef tile<16, 8, int> tile_A;
   typedef tile<8, 8, int> tile_B;
@@ -1140,10 +1152,11 @@ vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, floa
       }
     }
   }
+  return {};
 }
 
 template <int mmq_x, int mmq_y>
-static __device__ __forceinline__ void
+static __device__ __forceinline__ MmqProductName<MmqProduct::kScale16>
 vec_dot_q8_0_16_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
   typedef tile<16, 4, int> tile_A;
   typedef tile<16, 8, int> tile_A_8;
@@ -1215,6 +1228,7 @@ vec_dot_q8_0_16_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, f
       }
     }
   }
+  return {};
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1233,8 +1247,9 @@ struct MmqTraits<GGML_TYPE_IQ2_S_ID> {
     load_tiles_iq2_s<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale16>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1249,8 +1264,9 @@ struct MmqTraits<GGML_TYPE_IQ4_KS_ID> {
     load_tiles_iq4_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1265,8 +1281,9 @@ struct MmqTraits<GGML_TYPE_IQ2_KS_ID> {
     load_tiles_iq2_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1281,8 +1298,9 @@ struct MmqTraits<GGML_TYPE_IQ4_KSS_ID> {
     load_tiles_iq4_kss<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1297,8 +1315,9 @@ struct MmqTraits<GGML_TYPE_IQ5_KS_ID> {
     load_tiles_iq5_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1313,8 +1332,9 @@ struct MmqTraits<GGML_TYPE_IQ3_KS_ID> {
     load_tiles_iq3_ks<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1329,8 +1349,9 @@ struct MmqTraits<GGML_TYPE_IQ2_KL_ID> {
     load_tiles_iq2_kl<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale32>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1345,8 +1366,9 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
     load_tiles_iq2_k<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);
   }
   template <int mmq_x, int mmq_y>
-  static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {
-    vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
+  static __device__ __forceinline__ MmqProductName<MmqProduct::kScale16>
+  dot(const int* x, const int* y, float* sum, int k00) {
+    return vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);
   }
 };
 
@@ -1363,8 +1385,9 @@ struct MmqTraits<GGML_TYPE_IQ2_K_ID> {
       loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
-    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
-      vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                           \
+    static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00)         \
+        -> decltype(vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00)) {                           \
+      return vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                    \
     }                                                                                                   \
   }
 
@@ -1387,8 +1410,9 @@ SGLANG_MMQ_TRAITS_K16(GGML_TYPE_IQ6_K_ID, block_iq6_k, IQ6_K_ALIGNMENT, load_til
       loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
-    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
-      vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                              \
+    static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00)         \
+        -> decltype(vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00)) {                              \
+      return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                       \
     }                                                                                                   \
   }
 
@@ -1412,8 +1436,9 @@ SGLANG_MMQ_TRAITS_KT(GGML_TYPE_IQ4_KT_ID, block_iq4_kt, load_tiles_iq4_kt);
       loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
-    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
-      vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                              \
+    static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00)         \
+        -> decltype(vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00)) {                              \
+      return vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y>(x, y, sum, k00);                                       \
     }                                                                                                   \
   }
 
@@ -1437,8 +1462,9 @@ SGLANG_MMQ_TRAITS_SCALAR(GGML_TYPE_Q8_KV_ID, block_q8_kv, Q8_KV_ROW_META, Q8_KV_
       loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
-    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
-      product<mmq_x, mmq_y>(x, y, sum, k00);                                                            \
+    static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00)         \
+        -> decltype(product<mmq_x, mmq_y>(x, y, sum, k00)) {                                            \
+      return product<mmq_x, mmq_y>(x, y, sum, k00);                                                     \
     }                                                                                                   \
   }
 
