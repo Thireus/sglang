@@ -7,8 +7,10 @@ weight rows once for all of its routes: the weights of an expert are read once p
 block of ``routes`` routes instead of once per route.
 
 IQ2_S has a kernel of its own (the weight block is unpacked once, then multiplied
-with each route's activations). Every other type runs one kernel template that calls
-the dot product of the type's single-route kernel once per route.
+with each route's activations). Every other type of the vector kernel runs one kernel
+template that calls the dot product of the type's single-route kernel once per route;
+both kernels of a type are built from one row of one table
+(sgl_kernel/quantization/gguf/moe_vec_types.cuh).
 """
 
 from __future__ import annotations
@@ -20,17 +22,19 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.moe.gguf_moe_vec import (
+    GGUF_MOE_VEC_IK_TYPES,
+    GGUF_VEC_GGML_TYPES,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _IQ2_S = 22
-# The types the op builds: IQ2_S, ggml's Q4_0, and ik_llama.cpp's IQ3_K (138),
-# IQ2_KT (153), IQ3_KS (156) and IQ1_KT (158). The kernel template covers every
-# type of the vector kernel (gguf_moe_vec.py); a type joins this table once its
-# rows have been compared bit for bit with ``gguf_moe_a8_vec``'s
-# (test_gguf_moe_vec_multi_types.py).
-GGUF_MOE_VEC_MULTI_TYPES = (_IQ2_S, 2, 138, 153, 156, 158)
+# The types the op builds: every type of the vector kernel (gguf_moe_vec.py), ggml's
+# and ik_llama.cpp's. The rows of each are compared bit for bit with
+# ``gguf_moe_a8_vec``'s in test_gguf_moe_vec_multi_types.py.
+GGUF_MOE_VEC_MULTI_TYPES = (*GGUF_VEC_GGML_TYPES, *GGUF_MOE_VEC_IK_TYPES)
 GGUF_MOE_VEC_MULTI_ROUTES = (2, 4, 8)
 GGUF_MOE_VEC_MULTI_DEFAULT_ROUTES = 4
 GGUF_MOE_VEC_MULTI_DEFAULT_ROWS = 8

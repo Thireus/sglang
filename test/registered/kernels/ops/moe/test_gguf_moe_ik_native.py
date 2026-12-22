@@ -896,8 +896,21 @@ class TestGgufMoeIkNative(CustomTestCase):
                 )
                 self.assertLessEqual(err, 4 * NMSE_BOUND)
                 self.assertFalse(torch.equal(native, fallback))
-                # the kernels' own composition, bit for bit
-                project = mmq if tokens > layer.MOE_MMQ_MIN_TOKENS else vec
+                # the kernels' own composition, bit for bit: the vector kernel's bits
+                # from the vector kernels, the 16-route kernel's from the batched ones
+                served = layer.moe_native_kernels(w13, w2, qtype, qtype, tokens * top_k)
+                kernel, _ = layer.select_moe_kernel(
+                    layer.moe_kernel_mode(),
+                    tokens,
+                    top_k,
+                    experts,
+                    qtype,
+                    qtype,
+                    *served,
+                    *layer.moe_fast_kernels(w13, w2, qtype, qtype, *served),
+                )
+                self.assertIn(kernel, ("vec", "vecm", "mmq", "wide", "staged"), name)
+                project = vec if kernel in ("vec", "vecm") else mmq
                 ids32 = ids.to(torch.int32)
                 h = layer.silu_and_mul(project(x, w13, ids32, qtype, top_k))
                 y = project(h, w2, ids32.reshape(-1, 1).contiguous(), qtype, 1)

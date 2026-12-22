@@ -14,10 +14,15 @@ bytes are on their way from memory.
 The routing comes from ``moe_align_block_size(ids, wide, E, pad_expert_ids=True)``.
 
 IQ2_S runs the kernel written for it (its unpack reads the staged rows and the
-grid table in shared memory). The other types of ``GGUF_MOE_MMQ_STAGED_TYPES`` run
-one template: the packed rows staged the same way, then the type's own tile loader
-of ``gguf_moe_mmq`` on the staged copy (its tables stay where they are) and the
-type's product; ``generic=True`` runs IQ2_S on that template too.
+grid table in shared memory). The other types of ``GGUF_MOE_MMQ_STAGED_TYPES`` (every
+type of ``gguf_moe_mmq``) run one template: the packed rows staged the same way, then
+the type's own tile loader of ``gguf_moe_mmq`` on the staged copy (its tables stay
+where they are) and the type's product; ``generic=True`` runs IQ2_S on that template
+too. A type whose packed rows are too long for two staged tiles in one CTA keeps one:
+its next tile travels while the current one is multiplied instead of from its unpack
+on (the kernel chooses at its build). The types whose product reads the sums of the
+8-bit activations (Q4_1, Q5_1, Q4_K, Q5_K) quantise into the layout that carries
+them, as in ``gguf_moe_mmq``; the compact input's quantisation has both forms.
 
 ``gguf_moe_mmq_staged_fused`` is the same projection for a layer whose experts sit in
 several packed tensors, each of a type of its own, in one launch instead of one per
@@ -33,22 +38,24 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.moe.gguf_moe_mmq import (
+    GGUF_MOE_MMQ_CLASSIC_TYPES,
+    GGUF_MOE_MMQ_TYPES,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 GGUF_MOE_MMQ_STAGED_BLOCKS = (32, 64)
 GGUF_MOE_MMQ_STAGED_DEFAULT_BLOCK = 64
-# type -> the routes of one expert per CTA its staged kernel is built for: what fits the
-# shared memory of one CTA (two staged tiles of packed rows, the activations of the block
-# and the unpacked tile; the kernel asserts the total at its build).
+# type -> the routes of one expert per CTA its staged kernel is built for. Every type of
+# gguf_moe_mmq fits the shared memory of one CTA at 32 and at 64 routes (the staged
+# packed rows, the activations of the block and the unpacked tile), with two staged
+# tiles or with one; the kernel asserts the total at its build. The rows of each type
+# are compared bit for bit with the 16-route kernel's in test_gguf_moe_staged_types.py.
 GGUF_MOE_MMQ_STAGED_TYPES = {
-    22: (32, 64),  # IQ2_S
-    2: (32,),  # Q4_0: 144 bytes a step
-    138: (32, 64),  # IQ3_K
-    153: (32, 64),  # IQ2_KT
-    156: (32, 64),  # IQ3_KS
-    158: (32, 64),  # IQ1_KT
+    quant_type: GGUF_MOE_MMQ_STAGED_BLOCKS
+    for quant_type in (*GGUF_MOE_MMQ_TYPES, *GGUF_MOE_MMQ_CLASSIC_TYPES)
 }
 
 
