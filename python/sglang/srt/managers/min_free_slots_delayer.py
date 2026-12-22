@@ -141,5 +141,9 @@ class MinFreeSlotsDelayer:
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
 
+    @property
+    def min_free_slots(self) -> int:
+        return self._min_free_slots
+
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
         return running_bs > 0 and num_allocatable_reqs < self._min_free_slots

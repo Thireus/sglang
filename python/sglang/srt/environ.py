@@ -794,6 +794,16 @@ class Envs:
     # micro-batch has a free slot; N >= 2 waits until N of its slots are free.
     # Anything but a whole number stops the launch (read_pp_min_free_slots).
     SGLANG_PP_DSPARK_MIN_FREE_SLOTS = EnvInt(None)
+    # PP: a waiting request joins the micro-batch that holds the fewest requests
+    # instead of the one being served, whatever it holds (the largest micro-batch
+    # paces the loop). Requests that run never move. A micro-batch under the
+    # admission hold takes nobody, and with one micro-batch open the rule is the
+    # one without the switch. /set_internal_state flips it (pp_even_seating).
+    # Not with data-parallel attention, --enable-mixed-chunk, a disaggregated
+    # launch or priority preemption, where it is ignored.
+    # Not exercised: HiSparse, LoRA, dynamic chunking, the unified cache's
+    # external linker.
+    SGLANG_PP_EVEN_SEATING = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
@@ -2109,6 +2119,16 @@ class Envs:
     # (1: a single stream, where the first stage waits for that round); with
     # more in flight the round keeps its one message. 0: no limit.
     SGLANG_PP_DSPARK_ACCEPT_FIRST_MAX_SLOTS = EnvInt(0)
+    # DSpark on the pipeline: a stage sends a verify round's rows to the next stage
+    # right behind the launch, before it waits for the next micro-batch's output
+    # (scheduler_components/pp_send_behind_launch.py). The rows are copied behind
+    # the forward and wait for it on a stream of their own. Every forward keeps its
+    # inputs and its order, and the stages see the same messages in the same order.
+    # /set_internal_state flips it (pp_send_behind_launch). Needs
+    # SGLANG_PP_DSPARK_LAUNCH_FIRST, three stages or more and
+    # --pp-async-batch-depth 0; ignored elsewhere. Not exercised: more than one
+    # card a stage.
+    SGLANG_PP_SEND_BEHIND_LAUNCH = EnvBool(False)
     # Measurement only: a path prefix. Each pipeline stage writes
     # <prefix>.pp<rank>.<pid>.jsonl, one line an iteration of its loop with the
     # host time between the loop's named points and, on a card, the start and
