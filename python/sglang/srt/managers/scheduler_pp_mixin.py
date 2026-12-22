@@ -38,6 +38,11 @@ from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.pp_host_accept import (
+    FirstStageHostAccept,
+    LastStageHostAccept,
+    set_host_accept,
+)
 from sglang.srt.managers.scheduler_components.pp_send_behind_launch import (
     SendBehindLaunch,
     set_send_behind_launch,
@@ -249,6 +254,9 @@ class SchedulerPPMixin:
     # SGLANG_PP_SEND_BEHIND_LAUNCH: this stage's early sends; None when off and on
     # the last stage.
     _pp_send_behind: Optional[SendBehindLaunch] = None
+    # SGLANG_PP_DSPARK_HOST_ACCEPT: the first or the last stage's part of it; None
+    # when off and on the stages between.
+    _pp_host_accept: Union[FirstStageHostAccept, LastStageHostAccept, None] = None
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
     # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
@@ -345,6 +353,14 @@ class SchedulerPPMixin:
                     # The chain behind the accept this stage has processed, before
                     # the launch that verifies it.
                     self._pp_dspark_recv_chain()
+                    if trace is not None:
+                        trace.mark("recv_chain")
+                if (
+                    self._pp_host_accept is not None
+                    and self.pp_group.is_first_rank
+                    and self._pp_host_accept.output_due
+                ):
+                    self._pp_host_accept.take_output(mb_id)
                     if trace is not None:
                         trace.mark("recv_chain")
                 if self._pp_dspark_pending_round is not None:
@@ -1293,6 +1309,8 @@ class SchedulerPPMixin:
         self._pp_init_stage_capacity()
         if envs.SGLANG_PP_SEND_BEHIND_LAUNCH.get():
             set_send_behind_launch(self, True)
+        if envs.SGLANG_PP_DSPARK_HOST_ACCEPT.get():
+            set_host_accept(self, True)
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -2447,6 +2465,14 @@ class SchedulerPPMixin:
                 return
             if trace is not None:
                 trace.mark("exchange")
+            if self._pp_host_accept is not None and self.pp_group.is_first_rank:
+                taken = self._pp_host_accept.take(target, mb_metadata[next_mb_id])
+                if taken is not None:
+                    # The output follows, before the launch that needs it.
+                    batch_result, d2h_event = taken
+                    if trace is not None:
+                        trace.mark("prep_result")
+                    return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
                 # An early recv spins on an SM and can stall or hang kernels that need every SM
                 # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
@@ -2756,6 +2782,8 @@ class SchedulerPPMixin:
                     trace.mark("launch_deps")
                     device_start = trace.device_event()
                 pending = self._pp_dspark_run_batch_begin(cur_batch, pp_proxy_tensors)
+                if self._pp_host_accept is not None:
+                    self._pp_host_accept.queue(pending)
                 if trace is not None:
                     trace.mark("run_batch")
                     trace.device_span("verify", device_start, trace.device_event())
@@ -2788,6 +2816,10 @@ class SchedulerPPMixin:
                 pending.launched.synchronize()
                 if trace is not None:
                     trace.mark("card_wait")
+                if self._pp_host_accept is not None:
+                    self._pp_host_accept.send(pending)
+                    if trace is not None:
+                        trace.mark("accept_send")
                 # The draft is a launch of its own: a micro-batch was scheduled
                 # since the verify's, so it follows the schedule stream as a
                 # launch does, and the write-after-read barrier follows it.
@@ -2825,6 +2857,8 @@ class SchedulerPPMixin:
                         for key, value in tensor_dict.items()
                         if key not in pending.accept_keys
                     }
+                if self._pp_host_accept is not None:
+                    self._pp_host_accept.attach(pending, tensor_dict)
                 ready_event = event
                 if pp_output_rows_to_host(tensor_dict):
                     # The send waits for these copies, which follow the forward.

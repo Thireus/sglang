@@ -21,6 +21,10 @@ from sglang.srt.managers.scheduler_components.even_seating import (
     set_even_seating,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.managers.scheduler_components.pp_host_accept import (
+    host_accept_refusal,
+    set_host_accept,
+)
 from sglang.srt.managers.scheduler_components.pp_send_behind_launch import (
     send_behind_launch_refusal,
     set_send_behind_launch,
@@ -250,6 +254,9 @@ class SchedulerInternalStateController:
             "pp_send_behind_launch": _UpdateHandler(
                 self._validate_send_behind_launch, self._apply_send_behind_launch
             ),
+            "pp_host_accept": _UpdateHandler(
+                self._validate_host_accept, self._apply_host_accept
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -367,6 +374,16 @@ class SchedulerInternalStateController:
 
     def _apply_send_behind_launch(self, key: str, value: Any) -> None:
         set_send_behind_launch(self.scheduler, bool(value))
+
+    def _validate_host_accept(self, key: str, value: Any) -> None:
+        if value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value}.")
+        refusal = host_accept_refusal(self.scheduler) if value else None
+        if refusal is not None:
+            raise UpdateRejected(f"Updating {key} is rejected: {refusal}.")
+
+    def _apply_host_accept(self, key: str, value: Any) -> None:
+        set_host_accept(self.scheduler, bool(value))
 
     # ------------------------------------------------------------------ shared
 
