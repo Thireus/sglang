@@ -14,6 +14,7 @@ from sglang.kernels.jit.utils import (
     parallel_compile,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.moe.gguf_type_headers import gguf_kernel_sources
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -98,7 +99,7 @@ def _jit_gguf_moe_vec_module(
     return load_jit(
         "gguf_moe_vec",
         *args,
-        cuda_files=["moe/gguf_moe_vec.cuh"],
+        cuda_files=gguf_kernel_sources("vec", quant_type, "moe/gguf_moe_vec.cuh"),
         cuda_wrappers=[
             ("project", f"gguf_moe_a8_vec<{args}>"),
             ("quantize", f"gguf_moe_a8_vec_quantize<{args}>"),
@@ -309,7 +310,9 @@ def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
     return load_jit(
         "gguf_vec_rows",
         *args,
-        cuda_files=["gemm/gguf_vec_rows.cuh"],
+        cuda_files=gguf_kernel_sources(
+            "vec_rows", quant_type, "gemm/gguf_vec_rows.cuh"
+        ),
         cuda_wrappers=[("run", f"gguf_vec_rows<{args}>")],
         extra_cuda_cflags=flags,
     )
