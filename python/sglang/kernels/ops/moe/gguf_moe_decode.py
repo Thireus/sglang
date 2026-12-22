@@ -41,7 +41,7 @@ GGUF_MOE_VEC_DOWN_SUM_ROWS = (1, 2, 4, 8)
 # Rows of an expert a warp takes: more for the IQ1 types, which are bound by their
 # unpacking and read the activations of a block once for the rows (moe_vec_iq1.cuh).
 GGUF_MOE_VEC_DOWN_SUM_DEFAULT_ROWS = 2
-_DOWN_SUM_ROWS_BY_TYPE = {19: 4, 29: 4, 219: 4, 229: 8}
+_DOWN_SUM_ROWS_BY_TYPE = {19: 4, 29: 8, 219: 8, 229: 8}
 
 
 def _vector_flags() -> list:
