@@ -110,11 +110,13 @@ def _jit_gguf_moe_mmq_module(dtype: torch.dtype, quant_type: int, block: int) ->
     _mmq_row_layout(quant_type)
     if block not in GGUF_MOE_MMQ_BLOCKS:
         raise ValueError(f"Unsupported GGUF MMQ block size: {block}")
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
+
     args = make_cpp_args(dtype, quant_type, block)
     return load_jit(
         "gguf_moe_mmq",
         *args,
-        cuda_files=["moe/gguf_moe_mmq.cuh"],
+        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq.cuh"),
         cuda_wrappers=[("project", f"gguf_moe_mmq<{args}>")],
     )
 
@@ -242,11 +244,13 @@ def _jit_gguf_mmq_dense_module(
     _mmq_row_layout(quant_type)
     if tile not in GGUF_MMQ_DENSE_TILES:
         raise ValueError(f"Unsupported GGUF dense MMQ tile: {tile}")
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
+
     args = make_cpp_args(dtype, quant_type, tile)
     return load_jit(
         "gguf_mmq_dense",
         *args,
-        cuda_files=["gemm/gguf_mmq_dense.cuh"],
+        cuda_files=gguf_mmq_sources(quant_type, "gemm/gguf_mmq_dense.cuh"),
         cuda_wrappers=[("run", f"gguf_mmq_dense<{args}>")],
     )
 

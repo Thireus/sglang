@@ -86,6 +86,8 @@ def _jit_gguf_moe_vec_module(
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
         raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_vec_sources
+
     args = make_cpp_args(dtype, quant_type)
     # Match the AOT common_ops SM90 fast-math build; its other build is precise.
     sm90 = current_arch().is_sm(9, 0)
@@ -98,7 +100,7 @@ def _jit_gguf_moe_vec_module(
     return load_jit(
         "gguf_moe_vec",
         *args,
-        cuda_files=["moe/gguf_moe_vec.cuh"],
+        cuda_files=gguf_vec_sources(quant_type, "moe/gguf_moe_vec.cuh"),
         cuda_wrappers=[
             ("project", f"gguf_moe_a8_vec<{args}>"),
             ("quantize", f"gguf_moe_a8_vec_quantize<{args}>"),
@@ -302,6 +304,8 @@ def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if quant_type not in _GGML_VEC_TYPES and quant_type not in GGUF_MOE_VEC_IK_TYPES:
         raise ValueError(f"Unsupported GGUF vector quantization type: {quant_type}")
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_vec_sources
+
     args = make_cpp_args(dtype, quant_type)
     # the flags of the MoE vector kernel: with one warp a row the sums are the same
     flags = ["--use_fast_math"] if current_arch().is_sm(9, 0) else []
@@ -309,7 +313,7 @@ def _jit_gguf_vec_rows_module(dtype: torch.dtype, quant_type: int) -> Module:
     return load_jit(
         "gguf_vec_rows",
         *args,
-        cuda_files=["gemm/gguf_vec_rows.cuh"],
+        cuda_files=gguf_vec_sources(quant_type, "gemm/gguf_vec_rows.cuh"),
         cuda_wrappers=[("run", f"gguf_vec_rows<{args}>")],
         extra_cuda_cflags=flags,
     )
