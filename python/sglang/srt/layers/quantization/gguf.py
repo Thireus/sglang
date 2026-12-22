@@ -1080,6 +1080,12 @@ class GGUFLinearMethod(LinearMethodBase):
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
         layer.gguf_merged_type = _merged_ik_type(layer)
+        # FP4 / FP8 layers on the native Marlin kernels (gguf_native_bridge)
+        from sglang.srt.layers.quantization.gguf_native_bridge import attach_dense
+
+        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
+        if not isinstance(self, GGUFEmbeddingMethod) and attach_dense(layer, dtype):
+            return
         self._prepare_jit_dequant(layer)
 
     def _prepare_jit_dequant(self, layer: torch.nn.Module):
@@ -1223,6 +1229,9 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = layer.qweight.shard_id
 
         merged_type = getattr(layer, "gguf_merged_type", None)
+        native = getattr(layer, "gguf_native", None)
+        if native is not None:  # an FP4 / FP8 layer on Marlin (gguf_native_bridge)
+            return native.apply(x, bias)
         if merged_type is not None:
             # shards of one ik type, each the padded width: the packed matrix is
             # one matrix of that type, and one call gives the concatenated output
@@ -1342,6 +1351,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         if not qweight.is_cuda:
             return
         dtype = torch.bfloat16
+        # experts all MXFP4 or FP8: the Marlin MoE kernel (gguf_native_bridge)
+        from sglang.srt.layers.quantization.gguf_native_bridge import attach_moe
+
+        if attach_moe(layer, dtype):
+            return
         for qweight_type in sorted(types & native_vec_types()):
             _jit_gguf_moe_vec_module(dtype, qweight_type)
         # above 64 tokens the layer runs the MoE MMQ kernel when every projection's
@@ -1388,6 +1402,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
+        native = getattr(layer, "gguf_native_moe", None)
+        if native is not None:  # FP4 / FP8 experts on Marlin (gguf_native_bridge)
+            out = native.apply(x, topk_weights, topk_ids)
+            return StandardCombineInput(hidden_states=out)
         output = fused_moe_gguf(
             x=x,
             w1=layer.w13_qweight,
