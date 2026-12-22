@@ -25,15 +25,26 @@ plugin (``weightless_sglang``); this module only routes and isolates it:
 
 Alpha 0 adds no namespace, so unsteered conversations share the cache as
 they do today. Its rows are not always the plugin's stock path, though: the
-plugin skips an eager forward whose rows are all zero, but every captured
-decode and verify graph runs the edit, and so does a batch that mixes
-alphas; there an alpha-0 row goes through the edit as a numeric no-op.
+plugin skips an eager forward whose rows are all zero, but a captured decode
+or verify graph that contains the edit runs it on every replay, and so does a
+batch that mixes alphas; there an alpha-0 row goes through the edit as a
+numeric no-op.
+
+The unsteered graph set removes that cost where no request is steered. When
+the plugin declares that it leaves a capture untouched on request
+(``mark_unsteered_graphs_supported``), the decode graph runner records every
+graph twice: once with the edit, as before, and once under
+``unsteered_capture``, where the plugin records nothing. A batch whose
+requests are all at alpha 0 (``batch_is_unsteered``, read on the host) then
+replays the second set, which is the stock graph; any other batch replays the
+first. ``SGLANG_GLP_UNSTEERED_GRAPHS=0`` keeps the one set.
 """
 
 from __future__ import annotations
 
 import math
 import secrets
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
@@ -467,3 +478,63 @@ def mark_per_request_armed(*, file_sha256: Optional[str]) -> None:
 def per_request_armed() -> bool:
     """Whether the steering plugin armed per-request mode in this process."""
     return _ARMED
+
+
+# The unsteered graph set. A graph key's ``glp_variant`` is None for the graphs
+# that contain the plugin's edit and this label for the ones recorded without
+# it, so every path that does not know the field replays a graph with the edit.
+GLP_UNSTEERED_VARIANT = "glp_unsteered"
+
+# The plugin's promise, per process: while ``capturing_unsteered_graph()`` is
+# true its sites leave the forward as the model wrote it. Without the promise
+# a second capture would record the edit again, so none is made.
+_UNSTEERED_GRAPHS = False
+
+# True while the decode graph runner records a graph of the unsteered set
+# (its warm-up forwards included). The plugin reads it at each site.
+_UNSTEERED_CAPTURE = False
+
+
+def mark_unsteered_graphs_supported() -> None:
+    """Called by the steering plugin, before any capture, when it honours
+    ``capturing_unsteered_graph``. One-way for the life of the process, like
+    the arming."""
+    global _UNSTEERED_GRAPHS
+    _UNSTEERED_GRAPHS = True
+
+
+def unsteered_graphs_supported() -> bool:
+    """Whether the plugin declared it leaves an unsteered capture untouched."""
+    return _UNSTEERED_GRAPHS
+
+
+@contextmanager
+def unsteered_capture():
+    """Scope one capture of the unsteered set, so no later capture inherits it."""
+    global _UNSTEERED_CAPTURE
+    previous = _UNSTEERED_CAPTURE
+    _UNSTEERED_CAPTURE = True
+    try:
+        yield
+    finally:
+        _UNSTEERED_CAPTURE = previous
+
+
+def capturing_unsteered_graph() -> bool:
+    """Whether the forward being run records a graph of the unsteered set."""
+    return _UNSTEERED_CAPTURE
+
+
+def batch_is_unsteered(forward_batch) -> bool:
+    """Whether this forward may replay a graph of the unsteered set.
+
+    True only when the engine built alpha rows for the batch and none of its
+    requests is steered: ``glp_any_steered`` is the host-side flag
+    ``build_alpha_rows`` returned from the requests' own alphas, so nothing is
+    read from the device. A batch without rows, or without the flag, is not
+    known to be unsteered and keeps the graphs that contain the edit.
+    """
+    return (
+        getattr(forward_batch, "glp_alpha_rows", None) is not None
+        and getattr(forward_batch, "glp_any_steered", None) is False
+    )

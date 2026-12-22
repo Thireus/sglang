@@ -1645,6 +1645,13 @@ class Envs:
     # adapter-free batches next to the adapter graph (two graphs per batch
     # size); off by default.
     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
+    # Per-request GLP steering (--glp-alpha-per-request): next to each decode and
+    # verify graph, which contains the steering plugin's edit, also capture one
+    # without it, replayed by the batches in which no request is steered (two
+    # graphs per batch size on the target; glp_alpha.py). Only with a plugin that
+    # declares it supports the unsteered capture. 0: one set, the edit on every
+    # replay, as before.
+    SGLANG_GLP_UNSTEERED_GRAPHS = EnvBool(True)
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
@@ -2675,18 +2682,32 @@ class Envs:
     # rounded to the dtype, the fp32 sum through torch's four interleaved
     # accumulators, rounded, then the dtype's add). A top-k of 5 to 16; not while
     # the layer's stats or dump read the cold tier's own output.
+    # DECODE_VEC_PACK: the vector kernel's own path of a one-type layer (below
+    # VEC_MULTI_MIN_TOKENS tokens: one and two by default; a type without the
+    # multi-route kernel: every batch that kernel takes in one grid) gets the same
+    # shape. Neither projection's output is zero-filled first (the kernel writes
+    # every element, zero for a route that is not cold) and, with
+    # DECODE_SWIGLU_Q8, the SwiGLU's launch writes the Q8_1 rows the down
+    # projection reads, for the rows of the cold routes only: three launches
+    # fewer a call (the two fills and that projection's quantisation).
     SGLANG_HOTCOLD_SPLIT_KERNEL = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_ALIGN = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8 = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SUM_FOLD = EnvBool(True)
+    SGLANG_HOTCOLD_DECODE_VEC_PACK = EnvBool(True)
     # A layer whose cold experts are in several groups of their own ggml types: on
     # the vector kernels' paths and on the staged MMQ one launch makes a projection
     # for all the groups (the kernel finds the group of a route, or of a block of
     # routes, from its expert and runs the code of that group's type; one module a
     # list of types: kernels/ops/moe/gguf_moe_vec_fused.py, gguf_moe_mmq_staged.py)
     # instead of one launch a group, each walking the whole grid, and the staged
-    # path quantises its activations once. Same output bits. 0 = one launch a
-    # group. A one-type layer is not concerned.
+    # path quantises its activations once. Same output bits, with one exception
+    # on SM 9.0: there the multi-route module of a list that mixes IQ2_S with
+    # another type is built with fast math (the flag of the multi-route template)
+    # while IQ2_S's own multi-route module is not, so an IQ2_S partial sum in the
+    # denormal range can round differently (flush to zero) at 3 to 64 tokens. On
+    # other architectures no module of these paths takes fast math. 0 = one launch
+    # a group. A one-type layer is not concerned.
     SGLANG_HOTCOLD_GROUP_FUSED = EnvBool(True)
     # The multi-route kernel's lanes by batch size: "tokens:lanes,..." with
     # ascending token counts; a batch takes the lanes of the first entry whose token

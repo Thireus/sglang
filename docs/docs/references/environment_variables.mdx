@@ -479,6 +479,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_USE_AG_AFTER_QLORA` | Delay all-gather until after QLoRA for better DeepSeek V3.2 performance. | `false` |
 | `SGLANG_EXPERIMENTAL_LORA_OPTI` | Master switch for the experimental TRT-LLM LoRA fast path. When off, all fine-grained opt switches read false. | `false` |
 | `SGLANG_ENABLE_LORA_DUAL_GRAPH` | With the `triton_v2` LoRA backend, also capture a base-only decode CUDA graph next to the adapter graph for every batch size, so adapter-free batches replay the base-only graph. Two graphs per batch size; check the serving command with the `sglang-multi-graph-check` skill before enabling. | `false` |
+| `SGLANG_GLP_UNSTEERED_GRAPHS` | With `--glp-alpha-per-request` and a steering plugin that supports it, also capture every decode and verify CUDA graph of the target model without the steering edit, next to the graph that contains it. A batch in which no request is steered replays that graph, so it pays nothing for the plugin; any other batch replays the graph with the edit. Two graphs per batch size, captured at start-up in the same memory pool. Set `0` to keep the one set, where every replay runs the edit. | `true` |
 | `SGLANG_ZBAL_LOCAL_MEM_SIZE` | Local memory size for the ZBAL (zero-buffer accelerate library) path (NPU only). | `0` |
 | `SGLANG_ZBAL_BOOTSTRAP_URL` | Bootstrap URL for the ZBAL path (NPU only). | `""` |
 

@@ -27,6 +27,31 @@ def resolve_min_free_slots(
     return None
 
 
+def resolve_pp_dflash_default(
+    admission_cap: int,
+    running_cap: Optional[int],
+) -> Optional[int]:
+    """The hold of a DFlash-family algorithm under pipeline parallelism when
+    nothing sets it (None = no default of its own).
+
+    The legacy formula over all running requests, counted against the free
+    slots of one micro-batch: with 27 running and 9 a micro-batch, 4. Sized to
+    the micro-batch alone (upstream's default) it is 2, and with DSpark on a
+    3-stage pipeline the 25-stream agent load ran about 7 % slower: each
+    admission is a target and a draft prefill pass, and the smaller hold
+    admits about twice as often. A value at or above the micro-batch would
+    never be met while a request runs, so it gives no default.
+    """
+    if running_cap is None:
+        return None
+    cap = max(0, int(admission_cap))
+    total = max(0, int(running_cap))
+    if total < 8:
+        return None
+    value = min(4, max(2, (total + 5) // 6))
+    return value if 1 < value < cap else None
+
+
 def resolve_min_free_slots_rule(
     user_value: Optional[int],
     admission_cap: int,
@@ -34,16 +59,20 @@ def resolve_min_free_slots_rule(
     *,
     pp_size: int = 1,
     pp_value: Optional[int] = None,
+    running_cap: Optional[int] = None,
 ) -> Tuple[Optional[int], str]:
     """The threshold the scheduler uses (None = no hold) and why, for its log.
 
     admission_cap is the scheduler's get_admission_cap(): under pipeline
-    parallelism the micro-batch size (--pp-max-micro-batch-size), so with 27
-    running and 9 a micro-batch a DFlash-family algorithm (DSpark) holds for 2
-    free slots. pp_value (SGLANG_PP_DSPARK_MIN_FREE_SLOTS) replaces that default
-    under pipeline parallelism, where --min-free-slots-delay is refused: <= 1
-    turns the hold off, N >= 2 holds for N free slots (at most the cap). Unset,
-    or in any other launch, the result is resolve_min_free_slots's.
+    parallelism the micro-batch size (--pp-max-micro-batch-size). running_cap
+    is the scheduler's limit on all running requests: given, a DFlash-family
+    algorithm (DSpark) under pipeline parallelism holds by
+    resolve_pp_dflash_default (4 free slots with 27 running and 9 a
+    micro-batch); not given, by resolve_min_free_slots over the micro-batch (2).
+    pp_value (SGLANG_PP_DSPARK_MIN_FREE_SLOTS) replaces that default under
+    pipeline parallelism, where --min-free-slots-delay is refused: <= 1 turns
+    the hold off, N >= 2 holds for N free slots (at most the cap). In any other
+    launch the result is resolve_min_free_slots's.
     """
     cap = max(0, int(admission_cap))
     stock = resolve_min_free_slots(user_value, cap, is_dflash_family)
@@ -53,6 +82,15 @@ def resolve_min_free_slots_rule(
         why = f"the DFlash-family default min(4, max(2, ({cap} + 5) // 6))"
     else:
         why = "no --min-free-slots-delay and no DFlash-family default"
+    if user_value is None and is_dflash_family and pp_size > 1:
+        pp_default = resolve_pp_dflash_default(cap, running_cap)
+        if pp_default is not None:
+            stock = pp_default
+            why = (
+                "the DFlash-family default under pipeline parallelism "
+                f"min(4, max(2, ({int(running_cap)} + 5) // 6)) over all running "
+                f"requests (micro-batch of {cap})"
+            )
     if pp_value is None:
         return stock, why
     if pp_size <= 1 or not is_dflash_family:
