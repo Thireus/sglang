@@ -284,7 +284,7 @@ class TestLayers(CustomTestCase):
         split = FakeLinear(kept.numpy(), part=width // 2)
         if grouped:
             with mock.patch(
-                "sglang.srt.layers.linear.get_group_rank_size", return_value=(1, 2)
+                "sglang.srt.distributed.utils.get_group_rank_size", return_value=(1, 2)
             ):
                 P.attach_rotation(
                     split, "model.layers.0.linear_attn.out_proj", p, t, tr, "cpu"
@@ -297,7 +297,7 @@ class TestLayers(CustomTestCase):
             )
         else:
             with mock.patch(
-                "sglang.srt.layers.linear.get_group_rank_size", return_value=(1, 2)
+                "sglang.srt.distributed.utils.get_group_rank_size", return_value=(1, 2)
             ):
                 with self.assertRaises(P.PrismHadamardError):
                     P.attach_rotation(
@@ -323,7 +323,8 @@ class TestLayers(CustomTestCase):
             shard = FakeLinear(w_file[:, lo:hi], part=HIDDEN // 2)
             shard.input_size = HIDDEN
             with mock.patch(
-                "sglang.srt.layers.linear.get_group_rank_size", return_value=(rank, 2)
+                "sglang.srt.distributed.utils.get_group_rank_size",
+                return_value=(rank, 2),
             ):
                 P.attach_rotation(
                     shard, "model.layers.0.mlp.down_proj", p, t, None, "cpu"
@@ -338,7 +339,7 @@ class TestLayers(CustomTestCase):
         cut = FakeLinear(w_file[:, :96], part=96)
         cut.input_size = HIDDEN
         with mock.patch(
-            "sglang.srt.layers.linear.get_group_rank_size", return_value=(1, 3)
+            "sglang.srt.distributed.utils.get_group_rank_size", return_value=(1, 3)
         ):
             with self.assertRaises(P.PrismHadamardError):
                 P.attach_rotation(

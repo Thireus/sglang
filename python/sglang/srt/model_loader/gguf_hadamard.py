@@ -489,7 +489,7 @@ def attach_rotation(
         part = int(getattr(module, "input_size_per_partition", full))
         start = 0
         if part != full:
-            from sglang.srt.layers.linear import get_group_rank_size
+            from sglang.srt.distributed.utils import get_group_rank_size
 
             rank, _ = get_group_rank_size(module.tp_group)
             start = rank * part
