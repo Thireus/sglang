@@ -4,13 +4,14 @@ bits of every fast kernel against the kernel whose arithmetic it keeps.
 * ``select_moe_kernel``: the vector kernel below one route per expert and for a batch of
   one token, the multi-route vector kernel from there to the types' MMQ load, the staged
   MMQ kernel from that load on (the wide-block kernel, then the 16-route kernel, where the
-  one before does not serve the layer); the earlier choice under "legacy"; an error for a
+  one before does not serve the layer), its run form from 64 routes per expert on; the
+  earlier choice under "legacy"; an error for a
   kernel named by the switch that does not serve the layer; and ``moe_kernels_in_use``,
   which a layer builds at load.
 * ``fused_moe_gguf`` on IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K and IQ4_XS experts, top-6 and
   top-8, 1 to 512 tokens, routes with inactive entries: the multi-route vector kernel
   against the vector kernel, the wide-block and the staged kernel (32 and 64 routes per
-  CTA) against the 16-route kernel, ``torch.equal``.
+  CTA; 2, 3 and 4 blocks of 64 per CTA) against the 16-route kernel, ``torch.equal``.
 * The one-launch route weights and sum: the earlier launches ("legacy": the vector kernel
   up to 64 tokens, the 16-route kernel above, weights and sum in two launches) against
   the same kernel with the one launch.
@@ -37,10 +38,10 @@ register_cuda_ci(est_time=300, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, EXPERTS = 1024, 512, 32
 IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K, IQ4_XS, Q8_0 = 144, 138, 153, 229, 12, 23, 8
-IQ2_XS = 17
+IQ2_XS, IQ2_S = 17, 22
 TYPES = (IQ4_KS, IQ3_K, IQ2_KT, IQ1_M_R4, Q4_K, IQ4_XS)
 TOKENS = (1, 3, 16, 64, 65, 512)
-BATCHED = ("mmq", "wide", "staged")
+BATCHED = ("mmq", "wide", "staged", "run")
 
 
 def _experts(qtype, gen):
@@ -116,6 +117,27 @@ class TestSelectMoeKernel(CustomTestCase):
         self.assertEqual(self._select(1, top_k=8, experts=8), ("vec", 0))
         self.assertEqual(self._select(2, top_k=8, experts=8), ("staged", 64))
 
+    def test_auto_takes_the_run_form_from_64_routes_per_expert(self):
+        # 256 experts, top-8: 2048 tokens are 64 routes per expert
+        self.assertEqual(self._select(2047, run=3), ("staged", 64))
+        self.assertEqual(self._select(2048, run=3), ("run", 64))
+        self.assertEqual(self._select(8192, run=4), ("run", 64))
+        self.assertEqual(self._select(1024, experts=128, run=3), ("run", 64))
+        self.assertEqual(self._select(1023, experts=128, run=3), ("staged", 64))
+        # IQ2_S keeps its own staged kernel up to 128 routes per expert, and a layer
+        # of two types takes the larger value
+        iq2_s = {"types": (IQ2_S, IQ2_S), "run": 3}
+        self.assertEqual(self._select(4095, **iq2_s), ("staged", 64))
+        self.assertEqual(self._select(4096, **iq2_s), ("run", 64))
+        self.assertEqual(
+            self._select(2048, types=(IQ2_S, IQ3_K), run=3), ("staged", 64)
+        )
+        self.assertEqual(layer.moe_run_min_load(IQ3_K, IQ3_K), 64.0)
+        self.assertEqual(layer.moe_run_min_load(IQ3_K, IQ2_S), 128.0)
+        # off by the switch, or no staged kernel for the layer: as before
+        self.assertEqual(self._select(8192, run=0), ("staged", 64))
+        self.assertEqual(self._select(8192, staged=0, run=0), ("wide", 64))
+
     def test_auto_falls_back_kernel_by_kernel(self):
         self.assertEqual(self._select(64, staged=0), ("wide", 64))
         self.assertEqual(self._select(64, staged=0, wide=0), ("mmq", 16))
@@ -143,18 +165,20 @@ class TestSelectMoeKernel(CustomTestCase):
             ("mmq", ("mmq", 16)),
             ("wide", ("wide", 64)),
             ("staged", ("staged", 64)),
+            ("run", ("run", 64)),
         ):
             for tokens in (1, 64, 8192):
-                self.assertEqual(self._select(tokens, mode=mode), want)
+                self.assertEqual(self._select(tokens, mode=mode, run=3), want)
         for mode, missing in (
             ("vec", {"vec": False}),
             ("vecm", {"vecm": 0}),
             ("mmq", {"mmq": False}),
             ("wide", {"wide": 0}),
             ("staged", {"staged": 0}),
+            ("run", {"run": 0}),
         ):
             with self.assertRaises(RuntimeError, msg=mode):
-                self._select(64, mode=mode, **missing)
+                self._select(64, mode=mode, **{"run": 3, **missing})
         with envs.SGLANG_GGUF_MOE_KERNEL.override("fastest"):
             with self.assertRaises(ValueError):
                 layer.moe_kernel_mode()
@@ -182,6 +206,16 @@ class TestSelectMoeKernel(CustomTestCase):
                 self.assertEqual(
                     in_use(top_k=top_k, experts=experts, types=types), walk
                 )
+                # with the run form: up to 64 routes per expert and past them
+                walk = {
+                    self._select(t, top_k=top_k, experts=experts, types=types, run=3)
+                    for t in range(1, 33 * experts)
+                }
+                self.assertIn(("run", 64), walk)
+                self.assertEqual(
+                    in_use(top_k=top_k, experts=experts, types=types, run=3), walk
+                )
+        self.assertEqual(in_use("run", run=3), {("run", 64)})
 
 
 class TestGgufMoeFastPaths(CustomTestCase):
@@ -209,6 +243,9 @@ class TestGgufMoeFastPaths(CustomTestCase):
                     for block in (32, 64):
                         got = run("staged", SGLANG_GGUF_MOE_MMQ_STAGED=block)
                         self.assertTrue(torch.equal(got, mmq), f"{msg} staged {block}")
+                    for blocks in (2, 3, 4):
+                        got = run("run", SGLANG_GGUF_MOE_MMQ_STAGED_RUN=blocks)
+                        self.assertTrue(torch.equal(got, mmq), f"{msg} run {blocks}")
                     # the earlier launches: the same kernel, weights and sum in two
                     legacy = run("legacy")
                     same = vec if tokens <= layer.MOE_MMQ_MIN_TOKENS else mmq
@@ -222,10 +259,17 @@ class TestGgufMoeFastPaths(CustomTestCase):
 
     @torch.inference_mode()
     def test_graph_replay_on_new_routes(self):
-        qtype, top_k, tokens = IQ3_K, 8, 64
+        qtype, top_k = IQ3_K, 8
         gen = torch.Generator(device="cuda").manual_seed(7200)
         w13, w2 = _experts(qtype, gen)
-        for mode, reference in (("vecm", "vec"), ("staged", "mmq"), ("auto", "mmq")):
+        # (300 tokens on 32 experts: 75 routes per expert, two blocks of the run form)
+        for mode, reference, tokens in (
+            ("vecm", "vec", 64),
+            ("staged", "mmq", 64),
+            ("auto", "mmq", 64),
+            ("run", "mmq", 300),
+            ("auto", "mmq", 300),
+        ):
             x, weights, ids = _batch(tokens, top_k, gen)
             call = lambda m: _run(m, x, w13, w2, weights, ids, qtype)
             call(mode)
@@ -297,7 +341,7 @@ class TestGgufMoeFastPaths(CustomTestCase):
             finally:
                 for p in patches:
                     p.stop()
-            self.assertEqual(kernels, {"vec", "vecm", "staged"}, qtype)
+            self.assertEqual(kernels, {"vec", "vecm", "staged", "run"}, qtype)
             self.assertEqual(loads, [], f"type {qtype}: modules loaded in service")
             del w13, w2
 
