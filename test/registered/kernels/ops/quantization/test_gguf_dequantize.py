@@ -309,7 +309,11 @@ class TestGgufDequantize(CustomTestCase):
                 self.assertEqual(int(back), tid)
                 self._check(tid, restored, k, f"restored from {name}")
                 seen += 1
-        served = [b for b, _ in T.REPACKS.values() if int(T.BY_NAME[b]) in GGUF_DEQUANTIZE_TYPES]
+        served = [
+            b
+            for b, _ in T.REPACKS.values()
+            if int(T.BY_NAME[b]) in GGUF_DEQUANTIZE_TYPES
+        ]
         self.assertEqual(seen, len(served))
         self.assertGreaterEqual(seen, 11)
 
