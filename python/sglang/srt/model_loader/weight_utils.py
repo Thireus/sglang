@@ -1799,9 +1799,29 @@ def gguf_quant_weights_iterator(
 
     import gguf
 
-    from sglang.srt.model_loader.gguf_ik import open_gguf, served_tensor, served_type
+    from sglang.srt.model_loader.gguf_ik import (
+        companion_names,
+        open_gguf,
+        served_tensor,
+        served_type,
+    )
+    from sglang.srt.model_loader.gguf_ik.fp import check_companions
 
     source = open_gguf(gguf_file)
+    # the exact-column companions of IQ4_NT / IQ3_NT tensors (found in the first
+    # pass), appended to their rows in the second
+    companions = {}
+
+    def exact(tensor):
+        from sglang.srt.model_loader.gguf_ik.fp import companions_of
+
+        fp_pair = companions_of(tensor, companions)
+        if fp_pair is not None:
+            return fp_pair
+        cols, vals = companion_names(tensor.name)
+        if cols in companions or vals in companions:
+            return companions.get(cols), companions.get(vals)
+        return None
 
     # MoE expert weight name patterns
     MOE_WEIGHT_PATTERNS = {
@@ -1811,8 +1831,14 @@ def gguf_quant_weights_iterator(
     }
 
     # First pass: yield weight types
+    taken = {}  # name -> ggml type of every tensor the model takes
     for tensor in source.tensors():
         tensor_name = tensor.name
+        if tensor_name.endswith((".nt_cols", ".nt_vals")):
+            companions[tensor_name] = tensor
+        elif tensor_name.endswith((".scale", ".input_scale")):
+            # the scales of FP4 / FP8 tensors (gguf_ik/fp.py)
+            companions[tensor_name] = tensor
 
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
@@ -1830,6 +1856,8 @@ def gguf_quant_weights_iterator(
                 weight_pattern = match.group(2)
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
                 weight_type = served_type(tensor) if hf_weight_name else None
+                if hf_weight_name:
+                    taken[tensor_name] = tensor.tensor_type
 
                 if hf_weight_name and weight_type.name != "F32":
                     # Yield weight type for each expert
@@ -1842,10 +1870,14 @@ def gguf_quant_weights_iterator(
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
             weight_type = served_type(tensor)
+            taken[tensor_name] = tensor.tensor_type
 
             if weight_type.name != "F32":
                 weight_type_name = name.replace("weight", "qweight_type")
                 yield weight_type_name, torch.tensor(weight_type)
+
+    # no scale of a weight is dropped without a word
+    check_companions(gguf_file, companions, taken)
 
     # Second pass: yield actual weights
     for tensor in source.tensors():
@@ -1867,7 +1899,7 @@ def gguf_quant_weights_iterator(
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
 
                 if hf_weight_name:
-                    weight_type, weight = served_tensor(tensor)
+                    weight_type, weight = served_tensor(tensor, exact(tensor))
                     # Packed format: [num_experts, ...]
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
@@ -1882,7 +1914,7 @@ def gguf_quant_weights_iterator(
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
-            weight_type, weight = served_tensor(tensor)
+            weight_type, weight = served_tensor(tensor, exact(tensor))
 
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")

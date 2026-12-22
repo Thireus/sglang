@@ -19,9 +19,12 @@
 
 #include <sgl_kernel/quantization/gguf/dequant/bn.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/common.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/f8.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/fp4.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/iq1_r4.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/iqk.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/kt.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/nt.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/scalar.cuh>
 
 #include <cstdint>
@@ -48,10 +51,14 @@ __global__ void __launch_bounds__(kGgufDequantizeThreads) gguf_dequantize_kernel
   const int64_t r = g / units_per_row;
   const int c = static_cast<int>(g - r * units_per_row);
   const uint8_t* row = weight + r * row_bytes;
-  const uint8_t* blk = row + Format::kRowMeta + static_cast<int64_t>(c / kUnitsPerBlock) * Format::kBlockBytes;
 
   float v[kUnit];
-  Format::unit(row, blk, c % kUnitsPerBlock, v);
+  if constexpr (gguf::dequant::kRowFormat<Format>) {
+    Format::row_unit(row, units_per_row * kUnit, c, v);
+  } else {
+    const uint8_t* blk = row + Format::kRowMeta + static_cast<int64_t>(c / kUnitsPerBlock) * Format::kBlockBytes;
+    Format::unit(row, blk, c % kUnitsPerBlock, v);
+  }
 
   scalar_t* out = output + g * kUnit;
 #pragma unroll
@@ -63,7 +70,8 @@ __global__ void __launch_bounds__(kGgufDequantizeThreads) gguf_dequantize_kernel
 /// \brief Dequantise packed rows of ggml type kQuantType into a dense matrix.
 /// \param weight uint8 [rows, row_bytes], contiguous; row_bytes is ggml_row_size of the output width
 ///        (the row header of the type included). For the types ik stores as interleaved row groups
-///        (IQ1_S_R4, IQ1_M_R4, Q8_K_R8) the rows are the regrouped, one-after-the-other layout.
+///        (IQ1_S_R4, IQ1_M_R4, Q8_K_R8) the rows are the regrouped, one-after-the-other layout; an
+///        IQ4_NT / IQ3_NT row ends in the 16 bytes of exact columns the loader appends.
 /// \param output [rows, columns] in scalar_t (fp32, fp16 or bf16), contiguous; every value is written.
 template <typename scalar_t, int kQuantType>
 void gguf_dequantize(tvm::ffi::TensorView weight, tvm::ffi::TensorView output) {
@@ -83,7 +91,8 @@ void gguf_dequantize(tvm::ffi::TensorView weight, tvm::ffi::TensorView output) {
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k % Format::kBlock == 0) << "GGUF type " << kQuantType << ": a row of " << k
                                                << " values is not a whole number of blocks of " << Format::kBlock;
-  const int64_t expected = Format::kRowMeta + k / Format::kBlock * Format::kBlockBytes;
+  int64_t expected = Format::kRowMeta + k / Format::kBlock * Format::kBlockBytes;
+  if constexpr (gguf::dequant::kRowFormat<Format>) expected = Format::row_bytes(k);
   CHECK_HOST(row_bytes.unwrap() == expected) << "GGUF type " << kQuantType << ": " << row_bytes.unwrap()
                                              << " bytes a row, expected " << expected << " for " << k << " values";
   if (n == 0) return;

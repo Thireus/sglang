@@ -34,6 +34,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization import gguf as gguf_layer
 from sglang.srt.model_loader.gguf_ik import repack as RP
 from sglang.srt.model_loader.gguf_ik import types as T
+from sglang.srt.model_loader.gguf_ik.nt import with_exact_columns
 from sglang.srt.model_loader.gguf_ik.reader import IkGGUFReader
 from sglang.srt.model_loader.gguf_ik.rowgroups import split_row_groups
 from sglang.srt.model_loader.gguf_ik.split import read_tensors_map
@@ -45,7 +46,7 @@ register_cuda_ci(est_time=600, stage="nightly", runner_config="1-gpu-large")
 
 TYPE_IDS = sorted(GGUF_DEQUANTIZE_TYPES)
 # a 16-bit float besides bf16, for one type a family
-FP16_IDS = (133, 134, 141, 156, 158, 219, 399)
+FP16_IDS = (133, 134, 141, 156, 158, 171, 219, 399)
 LIB = os.environ.get(ref.LIB_ENV)
 COLLECTION = os.environ.get("SGLANG_GGUF_SPLIT_COLLECTION")
 SHARD_BUDGET = 64 << 20
@@ -57,6 +58,9 @@ def kernel_rows(tid: int, disk_rows: np.ndarray) -> torch.Tensor:
     t = T.BY_ID[tid]
     if t.name in T.ROW_GROUPS:
         disk_rows = split_row_groups(t, disk_rows)
+    if t.name in T.NT_TYPES:
+        # no exact columns (a tensor quantised without an imatrix)
+        disk_rows = with_exact_columns(t, t.name, np.ascontiguousarray(disk_rows))
     return torch.from_numpy(np.ascontiguousarray(disk_rows)).cuda()
 
 
@@ -121,7 +125,7 @@ class TestGgufDequantize(CustomTestCase):
             )
             self.assertEqual(q.rows, T.ROW_GROUPS.get(name, 1))
             self.assertEqual(
-                gguf_dequantize_columns(tid, T.row_size(t, 5120)), 5120, name
+                gguf_dequantize_columns(tid, T.served_row_size(t, 5120)), 5120, name
             )
 
     @torch.inference_mode()
@@ -145,8 +149,93 @@ class TestGgufDequantize(CustomTestCase):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
                 k = 2304
                 x = heavy_tailed(rng, 8, k)
+                if not lib.can_quantize(tid):
+                    continue  # written only by a converter
                 rows = lib.quantize(tid, x, np.ones(k, np.float32))
                 self._check(tid, rows, k, "quantiser rows")
+
+    @torch.inference_mode()
+    def test_nt_exact_columns(self):
+        """IQ4_NT / IQ3_NT rows with the exact columns the loader appends: each nonzero value is
+        added to its column, in fp32, and every other value stays the CPU dequantiser's."""
+        rng = np.random.default_rng(171)
+        for tid in (171, 172):
+            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
+                n, k = 24, 1280
+                rows = ref.random_rows(tid, n, k, rng)
+                cols = np.array([0, 7, 640, 1279])
+                vals = (
+                    (rng.standard_normal((4, n)).astype(np.float32) * 1e-2).view(
+                        np.uint32
+                    )
+                    >> 16
+                ).astype(np.uint16)
+                vals[1, :3] = 0  # a zero value adds nothing
+                vals[2, 3] = 0x8000  # nor does a negative zero
+                served = np.concatenate(
+                    [rows, ref.nt_exact_trailer(cols, vals)], axis=1
+                )
+                want = ref.nt_add_exact(ref.dequantize(tid, rows, k), cols, vals)
+                w = torch.from_numpy(served).cuda()
+                for dtype in (torch.float32, torch.bfloat16):
+                    y = gguf_dequantize(w, tid, dtype)
+                    self.assertTrue(same_bits(y, rounded(want, dtype)), str(dtype))
+                plain = ref.dequantize(tid, rows, k)
+                y32 = gguf_dequantize(w, tid, torch.float32).cpu().numpy()
+                other = np.ones(k, bool)
+                other[cols] = False
+                self.assertTrue(
+                    np.array_equal(
+                        y32[:, other].view(np.uint32), plain[:, other].view(np.uint32)
+                    )
+                )
+
+    @unittest.skipUnless(LIB, f"set {ref.LIB_ENV} to ik_llama.cpp's libggml.so")
+    @torch.inference_mode()
+    def test_nt_quantiser_rows_with_exact_columns(self):
+        """Rows ik's quantiser wrote with an imatrix, and the companions llama-quantize computes
+        for them (iqk_nt_exact_columns; source minus decoded, rounded to bf16)."""
+        import ctypes
+
+        lib = ref.LibGGML(LIB)
+        lib.g.iqk_nt_exact_columns.restype = ctypes.c_int
+        lib.g.iqk_nt_exact_columns.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        rng = np.random.default_rng(172)
+        for tid in (171, 172):
+            with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
+                n, k = 16, 2304
+                x = heavy_tailed(rng, n, k)
+                imp = rng.uniform(0.1, 4.0, size=k).astype(np.float32)
+                rows = lib.quantize(tid, x, imp)
+                got = np.zeros(16, np.int32)
+                m = lib.g.iqk_nt_exact_columns(imp.ctypes.data, k, got.ctypes.data)
+                self.assertEqual(m, 4)
+                cols = got[:4].astype(np.int64)
+                self.assertEqual(set(cols), set(np.argsort(-imp, kind="stable")[:4]))
+                dec = lib.dequant(tid, rows, k)
+                res = (x[:, cols] - dec[:, cols]).T.astype(np.float32)
+                vals = (
+                    (
+                        res.view(np.uint32).astype(np.uint64)
+                        + 0x7FFF
+                        + ((res.view(np.uint32) >> 16) & 1)
+                    )
+                    >> 16
+                ).astype(np.uint16)
+                served = np.concatenate(
+                    [rows, ref.nt_exact_trailer(cols, vals)], axis=1
+                )
+                want = ref.nt_add_exact(dec, cols, vals)
+                y = gguf_dequantize(torch.from_numpy(served).cuda(), tid, torch.float32)
+                self.assertTrue(same_bits(y, rounded(want, torch.float32)))
+                # the exact columns are what makes those weights right
+                err_with = np.abs(want[:, cols] - x[:, cols]).max()
+                err_without = np.abs(dec[:, cols] - x[:, cols]).max()
+                self.assertLess(err_with, err_without)
 
     @torch.inference_mode()
     def test_nan_filled_output_and_guard_rows(self):
@@ -220,7 +309,13 @@ class TestGgufDequantize(CustomTestCase):
                 self.assertEqual(int(back), tid)
                 self._check(tid, restored, k, f"restored from {name}")
                 seen += 1
-        self.assertEqual(seen, 11)
+        served = [
+            b
+            for b, _ in T.REPACKS.values()
+            if int(T.BY_NAME[b]) in GGUF_DEQUANTIZE_TYPES
+        ]
+        self.assertEqual(seen, len(served))
+        self.assertGreaterEqual(seen, 11)
 
     def test_wrong_row_size_is_refused(self):
         for tid in TYPE_IDS:
@@ -267,7 +362,7 @@ class TestGgufDequantize(CustomTestCase):
     def test_matmul_through_the_scratch_buffer(self):
         rng = np.random.default_rng(162)
         gen = torch.Generator(device="cuda").manual_seed(162)
-        for tid in (133, 141, 151, 156, 157, 154, 229, 399):
+        for tid in (133, 141, 151, 156, 157, 154, 172, 229, 399):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
                 n, k = 640, 1024
                 rows = ref.random_rows(tid, n, k, rng)
@@ -340,7 +435,7 @@ class TestGgufDequantize(CustomTestCase):
         """A GGUF linear layer of such a type: type id, packed rows, the load hook, a forward."""
         rng = np.random.default_rng(165)
         gen = torch.Generator(device="cuda").manual_seed(165)
-        for tid in (156, 158, 219, 399):
+        for tid in (156, 158, 171, 219, 399):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]), dequantise_path():
                 n, k = 96, 512
                 rows = ref.random_rows(tid, n, k, rng)
@@ -372,7 +467,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(164)
         gen = torch.Generator(device="cuda").manual_seed(164)
         E, inter, hidden, tokens, top_k = 4, 256, 512, 5, 2
-        for tid in (156, 153, 219):
+        for tid in (156, 153, 172, 219):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]), dequantise_path():
                 up = ref.random_rows(tid, E * 2 * inter, hidden, rng)
                 down = ref.random_rows(tid, E * hidden, inter, rng)

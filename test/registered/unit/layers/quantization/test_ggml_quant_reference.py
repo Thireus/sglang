@@ -47,7 +47,8 @@ ROW_BYTES_5120 = {
     "IQ3_KS": 2042, "IQ4_KS": 2724, "IQ4_KSS": 2564, "IQ5_KS": 3364,
     "IQ2_KL": 1722, "IQ1_KT": 1124, "IQ2_KT": 1364, "IQ3_KT": 2004,
     "IQ4_KT": 2564, "IQ1_BN": 1042, "IQ2_BN": 1284, "IQ1_S_R4": 962,
-    "IQ1_M_R4": 1122, "Q8_K_R8": 5160,
+    "IQ1_M_R4": 1122, "Q8_K_R8": 5160, "IQ4_NT": 2608, "IQ3_NT": 1968,
+    "MXFP4": 2720, "NVFP4_KS": 2884, "F8_E4M3_KS": 5136, "F8_E4M3_B128": 5280,
 }  # fmt: skip
 
 
@@ -191,6 +192,8 @@ class TestGgmlQuantReferenceBitExact(_LibMixin, unittest.TestCase):
             with self.subTest(t.name):
                 k = 2304
                 x = heavy_tailed(rng, 8, k)
+                if not self.lib.can_quantize(t.type_id):
+                    continue  # written only by a converter
                 rows = self.lib.quantize(t.type_id, x, np.ones(k, np.float32))
                 self._check(t.type_id, rows, k, "quantiser rows")
 

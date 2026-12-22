@@ -26,7 +26,7 @@ from __future__ import annotations
 import functools
 from typing import Dict, Optional, Tuple
 
-IK_SOURCE = "ik_llama.cpp 77183881"
+IK_SOURCE = "ik_llama.cpp 789e8921"
 
 QK_K = 256
 
@@ -108,6 +108,8 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (168, "NVFP4_KS", 64, 36, 4),
     (169, "F8_E4M3_KS", 1, 1, 16),
     (170, "F8_E4M3_B128", 128, 132, 0),
+    (171, "IQ4_NT", 128, 65, 4),
+    (172, "IQ3_NT", 128, 49, 4),
     (202, "Q4_0_R8", 32, 18, 0),
     (206, "Q5_0_R4", 32, 22, 0),
     (208, "Q8_0_R8", 32, 34, 0),
@@ -139,6 +141,7 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
     (352, "IQ5_KS_R4", 256, 168, 4),
     (353, "MXFP4_R8", 32, 17, 0),
     (354, "Q2_0_R8", 64, 18, 0),
+    (395, "Q8_K128_R16", 128, 132, 0),
     (396, "Q8_0_R16", 32, 36, 0),
     (397, "Q8_K_R16", 256, 260, 0),
     (398, "Q8_KV_R8", 32, 32, 4),
@@ -158,6 +161,7 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
 # no file holds. All of these are refused like any type without a kernel.
 REPACKS: Dict[str, Tuple[str, int]] = {
     "Q4_0_R8": ("Q4_0", 8),
+    "MXFP4_R8": ("MXFP4", 8),
     "Q5_0_R4": ("Q5_0", 4),
     "Q6_0_R4": ("Q6_0", 4),
     "Q8_0_R8": ("Q8_0", 8),
@@ -240,7 +244,7 @@ HOTCOLD_COLD_IDS = frozenset(
 # keeps the two equal). SGLANG_GGUF_DEQUANT_TYPES names the ones in use.
 GGUF_DEQUANT_IDS = frozenset(
     {133, 134, 135, 137, 138, 139, 140, 141, 144, 145, 146, 151, 152}
-    | {153, 154, 155, 156, 157, 158, 219, 229, 399}
+    | {153, 154, 155, 156, 157, 158, 171, 172, 219, 229, 399}
 )
 DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 
@@ -276,6 +280,26 @@ GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
+
+# The nibble trellis types. A row is a float scale, one byte of block scale for
+# every block of 128 values, two bytes and the padding to 4 bytes, then the codes
+# (ggml_row_size); a block's scale byte is counted in its type_size but stored in
+# the row header, so a row is not the header plus whole blocks.
+NT_TYPES = {"IQ4_NT": 64, "IQ3_NT": 48}  # name -> code bytes a block
+# Bytes the loader appends to every row of these types (``nt.with_exact_columns``):
+# the exact columns llama-quantize keeps beside an NT tensor quantised with an
+# imatrix (``<name>.nt_cols`` / ``.nt_vals``), four uint16 columns then four bf16
+# corrections, so that a row carries them through merges, expert stacking and
+# row splits. The dequantiser adds the corrections to their columns.
+NT_EXACT_BYTES = 16
+NT_EXACT_COLUMNS = 4
+
+# The FP4 and FP8 types (gguf_ik/fp.py). MXFP4, NVFP4_KS, F8_E4M3_KS and
+# F8_E4M3_B128 are served by dequantising; NVFP4 and F8_E4M3 are converted at load
+# into NVFP4_KS and F8_E4M3_KS rows with their ``.scale`` companions, as ik_llama.cpp
+# converts them; MXFP4_R8 is restored to MXFP4 (REPACKS).
+GGUF_DEQUANT_IDS |= frozenset({39, 168, 169, 170})
+FP_LOAD_AS = {"NVFP4": "NVFP4_KS", "F8_E4M3": "F8_E4M3_KS"}
 
 
 class GGMLType(int):
@@ -385,6 +409,9 @@ def row_size(t, ne0: int) -> int:
         return nb256 * t.type_size + (0 if ntail == 0 else 4 + 32 * ntail)
     if t.name == "IQ3_KS_R16":
         return _pad(64 + (ne0 // 32) * 204, 16) // 16
+    if t.name in NT_TYPES:
+        nb = ne0 // t.blck_size
+        return _pad(t.row_meta + nb + 2, 4) + nb * NT_TYPES[t.name]
     if t.name in _KT_TAIL:
         nt = (ne0 % QK_K) // 32
         if t.name == "IQ1_KT":
@@ -397,6 +424,14 @@ def row_size(t, ne0: int) -> int:
             tail = 16 * nt
         return _pad(t.row_meta + t.type_size * (ne0 // QK_K) + tail, 4)
     return t.row_meta + t.type_size * ne0 // t.blck_size
+
+
+def served_row_size(t, ne0: int) -> int:
+    """Bytes of one row as the GGUF loader hands it to the layers: ``row_size``,
+    plus the exact-column bytes the loader appends to a row of an NT type."""
+    if not isinstance(t, GGMLType):
+        t = by_id(int(t))
+    return row_size(t, ne0) + (NT_EXACT_BYTES if t.name in NT_TYPES else 0)
 
 
 def dequant_served_ids() -> frozenset:

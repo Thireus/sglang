@@ -138,7 +138,7 @@ class TestTypeTable(CustomTestCase):
         self.assertEqual(len(T.BY_ID), len(T._ROWS))
         self.assertEqual(len(T.BY_NAME), len(T._ROWS))
         # every member of ik's enum ggml_type at IK_SOURCE, none retired
-        self.assertEqual(len(T._ROWS), 111)
+        self.assertEqual(len(T._ROWS), 114)
         self.assertFalse(set(T.RETIRED_IDS) & set(T.BY_ID))
 
     def test_repacks_share_the_base_layout(self):
@@ -186,6 +186,13 @@ class TestTypeTable(CustomTestCase):
         self.assertEqual(T.row_size(T.BY_NAME["IQ1_S_R4"], 5120), 2 + 160 * 6)
         self.assertEqual(T.row_size(T.BY_NAME["IQ2_KT"], 5120), 4 + 20 * 68)
         self.assertEqual(T.row_size(22, 512), 164)
+        # the NT types keep a scale byte a block of 128 in the row header (pad4(4 + nb + 2))
+        self.assertEqual(T.row_size(T.BY_NAME["IQ4_NT"], 5120), 48 + 2560)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ3_NT"], 5120), 48 + 1920)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ4_NT"], 128), 8 + 64)
+        self.assertEqual(T.row_size(T.BY_NAME["IQ3_NT"], 2304), 24 + 864)
+        self.assertEqual(T.served_row_size(T.BY_NAME["IQ3_NT"], 2304), 24 + 864 + 16)
+        self.assertEqual(T.served_row_size(T.BY_NAME["IQ4_KS"], 5120), 4 + 20 * 136)
         with self.assertRaisesRegex(T.GGMLTypeError, "not a multiple"):
             T.row_size(T.BY_NAME["IQ4_KS"], 100)
 
@@ -197,19 +204,21 @@ class TestTypeTable(CustomTestCase):
         # retired ids are refused by name
         with self.assertRaisesRegex(T.GGMLTypeError, "id 31 is Q4_0_4_4.*retired"):
             T.by_id(31)
-        # the fp4 / fp8 types of ik 77183881 are read and refused by name
+        # the fp4 / fp8 types: NVFP4 and F8_E4M3 are converted at load (gguf_ik/fp.py),
+        # the others are served by dequantising
+        for tid, name in ((40, "NVFP4"), (43, "F8_E4M3")):
+            self.assertEqual(T.by_id(tid).name, name)
+            self.assertFalse(T.served_today(T.by_id(tid)), name)
+            self.assertIn(name, T.FP_LOAD_AS)
         for tid, name in (
-            (40, "NVFP4"),
-            (43, "F8_E4M3"),
+            (39, "MXFP4"),
             (168, "NVFP4_KS"),
             (169, "F8_E4M3_KS"),
             (170, "F8_E4M3_B128"),
         ):
             self.assertEqual(T.by_id(tid).name, name)
-            self.assertFalse(T.served_today(T.by_id(tid)), name)
-            msg = T.why_not_served(tid)
-            self.assertIn(name, msg)
-            self.assertIn("no dequantise or matmul kernel", msg)
+            self.assertTrue(T.served_today(T.by_id(tid)), name)
+            self.assertIn("dequantising on the GPU", T.why_not_served(tid))
         self.assertEqual(T.row_size(T.BY_NAME["NVFP4_KS"], 5120), 4 + 80 * 36)
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_KS"], 5120), 16 + 5120)
         self.assertEqual(T.row_size(T.BY_NAME["F8_E4M3_B128"], 5120), 40 * 132)
@@ -219,8 +228,9 @@ class TestTypeTable(CustomTestCase):
         msg = T.why_not_served(T.BY_NAME["IQ3_KS_R16"])
         self.assertIn("no dequantise or matmul kernel", msg)
         self.assertIn("no dequantise or matmul kernel", T.why_not_served(136))
+        self.assertIn("no dequantise or matmul kernel", T.why_not_served(395))
         # a type served by dequantising is refused only when the switch leaves it out
-        for name in ("IQ1_S_R4", "IQ4_KS", "IQ3_KS", "Q8_K_R8"):
+        for name in ("IQ1_S_R4", "IQ4_KS", "IQ3_KS", "Q8_K_R8", "IQ4_NT", "IQ3_NT"):
             self.assertTrue(T.served_today(T.BY_NAME[name]), name)
             self.assertIn("dequantising on the GPU", T.why_not_served(T.BY_NAME[name]))
         msg = T.why_not_served(T.BY_NAME["IQ2_K_R4"])
