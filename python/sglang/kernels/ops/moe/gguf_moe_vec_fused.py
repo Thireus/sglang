@@ -57,7 +57,9 @@ def _load_gguf_moe_vec_fused_module(
 ) -> Module:
     # The flags of the one-tensor builds whose rows the module repeats: the
     # one-route kernel's and the multi-route template's take fast math on SM 9.0,
-    # IQ2_S's multi-route kernel does not.
+    # IQ2_S's multi-route kernel does not. A list that mixes IQ2_S with another
+    # type takes the flag there, so IQ2_S's rows in it are not guaranteed to be
+    # its own module's bits on SM 9.0 (see SGLANG_HOTCOLD_GROUP_FUSED).
     sm90 = current_arch().is_sm(9, 0)
     if routes == 0:
         args = make_cpp_args(dtype, rows_per_block, *types)
