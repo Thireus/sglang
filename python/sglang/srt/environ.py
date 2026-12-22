@@ -842,6 +842,25 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
+    # Decode turns between prefill batches. The scheduler runs prefill first, so
+    # running requests wait while a long prompt is prefilled chunk by chunk.
+    # With N >= 1 a running batch that holds decoding requests takes one
+    # scheduling round to decode once N prefill tokens were launched since its
+    # last decode round; the chunks keep their sizes and their order. 0 or
+    # unset: prefill first. Anything but a whole number stops the launch
+    # (read_decode_turn_tokens). Not with data-parallel attention,
+    # --enable-mixed-chunk, a disaggregated launch or
+    # --prefill-decode-interval, where it is ignored.
+    # On a pipeline the micro-batches take their turns one loop pass apart, so
+    # a low budget stops shortening the wait: with three decoding micro-batches
+    # each of them already decodes every 9 chunks (18,432 tokens with
+    # --chunked-prefill-size 2048) at any budget up to that.
+    # Tested on the scheduling rounds of one running batch and of a pipeline,
+    # and on the pipeline loop of three stages with relayed DSpark. Not
+    # exercised: the overlap loop of a launch without a pipeline, HiSparse,
+    # priority preemption, dynamic chunking, the unified cache's external
+    # linker.
+    SGLANG_PREFILL_DECODE_TURN_TOKENS = EnvInt(0)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
