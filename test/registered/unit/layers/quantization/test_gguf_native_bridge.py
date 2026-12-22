@@ -7,10 +7,12 @@ bit with ik_llama.cpp's CPU one) as values: the native E2M1 code 8 is -0 where i
 table holds +0, and NVFP4_KS is one fp32 ulp apart at most (ik rounds the scale
 product before the code, the native factors once). The block scales of an NVFP4_KS row
 are moved by a power of two into the range Marlin's bf16 decode reads; rows that do
-not fit, and rows the other native formats cannot hold, keep off the bridge.
+not fit, and rows the other native formats cannot hold, keep off the bridge. FP8
+experts ask the Marlin MoE kernel for its fp32 reduce.
 """
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -222,6 +224,45 @@ class TestBridgeRepacks(unittest.TestCase):
                 os.environ.pop(B.SWITCH, None)
             else:
                 os.environ[B.SWITCH] = old
+
+
+class TestExpertReduce(unittest.TestCase):
+    def test_fp8_experts_keep_the_fp32_reduce(self):
+        # left out, use_atomic_add lets fused_marlin_moe pick the atomic-add reduce
+        # for FP8 experts, which adds the K-split partial sums in bf16
+        from sglang.srt.layers.moe.fused_moe_triton import fused_marlin_moe as marlin
+
+        rng = np.random.default_rng(29)
+        experts, hidden, inter = 2, 256, 256
+
+        def packed(qtype, rows, k):
+            r = ref.random_rows(qtype, experts * rows, k, rng)
+            return torch.from_numpy(np.ascontiguousarray(r)).view(experts, rows, -1)
+
+        def tiles(weight):
+            # stands in for the CUDA repack: [E, n, k] -> [E, k / 16, 4 n]
+            e, n, k = weight.shape
+            return torch.zeros((e, k // 16, 4 * n), dtype=torch.int32)
+
+        x = torch.zeros((3, hidden), dtype=torch.bfloat16)
+        ids = torch.zeros((3, 1), dtype=torch.int32)
+        for qtype in (169, 170):
+            with (
+                self.subTest(qtype=qtype),
+                mock.patch(
+                    "sglang.srt.layers.quantization.marlin_utils_fp8."
+                    "_repack_moe_fp8_weight_for_marlin",
+                    side_effect=tiles,
+                ),
+                mock.patch.object(
+                    marlin, "fused_marlin_moe", autospec=True, return_value=x
+                ) as kernel,
+            ):
+                w13, w2 = packed(qtype, 2 * inter, hidden), packed(qtype, hidden, inter)
+                layer = B.NativeMoE(qtype, w13, w2, torch.bfloat16)
+                layer.apply(x, torch.ones((3, 1)), ids)
+                kernel.assert_called_once()
+                self.assertIs(kernel.call_args.kwargs.get("use_atomic_add"), False)
 
 
 if __name__ == "__main__":
