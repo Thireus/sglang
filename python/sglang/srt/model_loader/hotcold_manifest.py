@@ -24,6 +24,17 @@ with room): each layer's count is the length of its lists. ``num_hot`` /
 give a layer's counts; a manifest with one (H, C) reads as before. Optional
 top-level ``"H"`` / ``"C"`` are checked against the lists: an integer for every
 layer, or ``"per-layer"`` with ``"H_by_layer"`` / ``"C_by_layer"``.
+
+Format ``dsv41-hotcold/2`` gives the cold experts several ggml types: a top-level
+``"cold_groups"`` list, each ``{"name", "ggml_type": {w1, w3, w2}, "row_bytes":
+{...}}`` (``cold_quant`` is not used), and per layer a ``"cold_group"`` list as
+long as ``"cold"`` naming each cold expert's group. A layer's cold slots are
+group-major (the rank of (group index, expert id)), so each group is one slot range
+[lo, hi) of the layer; a group may hold no expert in a layer. A group's tensors are
+``layers.L.ffn.experts_cold.<group>.{w1,w3,w2}.qweight`` ``[C_g, rows,
+row_bytes_g]``, each tagged with its group's type; a layer has none for a group it
+does not use. A format 1 manifest reads as one group ``g0`` with the slots, names and
+behaviour it always had.
 """
 
 from __future__ import annotations
@@ -41,6 +52,11 @@ import torch
 logger = logging.getLogger(__name__)
 
 MANIFEST_FORMAT = "dsv41-hotcold/1"
+# Cold experts in groups of their own ggml types (module docstring).
+MANIFEST_FORMAT_V2 = "dsv41-hotcold/2"
+MANIFEST_FORMATS = (MANIFEST_FORMAT, MANIFEST_FORMAT_V2)
+# The group a format 1 manifest's cold tier reads as.
+V1_GROUP = "g0"
 
 # ggml type id -> (row header bytes, bytes per 256-value block).
 COLD_GGML_TYPES: Dict[int, Tuple[int, int]] = {
@@ -74,6 +90,22 @@ _COLD_RAW_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts_cold\.(w[123])\.qweight
 _COLD_HF_RE = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.experts_cold\.(gate_proj|up_proj|down_proj)\.qweight$"
 )
+# Format 2: a group name between experts_cold and the projection.
+_GROUP_NAME = r"[a-z][a-z0-9_]{0,31}"
+_GROUP_NAME_RE = re.compile(rf"^{_GROUP_NAME}$")
+_COLD_RAW_GROUP_RE = re.compile(
+    rf"^layers\.(\d+)\.ffn\.experts_cold\.({_GROUP_NAME})\.(w[123])\.qweight$"
+)
+_COLD_HF_GROUP_RE = re.compile(
+    rf"^model\.layers\.(\d+)\.mlp\.experts_cold\.({_GROUP_NAME})\."
+    r"(gate_proj|up_proj|down_proj)\.qweight$"
+)
+# Words of tensor names (or of the model's renames) a group name may not be.
+_RESERVED_GROUP_NAMES = frozenset(
+    {"w1", "w2", "w3", "qweight", "weight", "scale", "experts", "experts_cold"}
+    | {"gate_proj", "up_proj", "down_proj", "mlp", "ffn", "attn", "self_attn"}
+    | {"attn_norm", "ffn_norm", "gate", "bias", "tid2eid", "hot", "cold"}
+)
 _HOT_HF_RE = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
 )
@@ -97,30 +129,22 @@ def cold_row_bytes(ggml_type: int, k: int) -> int:
     return meta + k // 256 * block
 
 
-def cold_tensor_name(layer_id: int, projection: str) -> str:
-    return f"layers.{layer_id}.ffn.experts_cold.{projection}.qweight"
+def cold_tensor_name(
+    layer_id: int, projection: str, group: Optional[str] = None
+) -> str:
+    """A cold tensor's checkpoint name; ``group`` for a format 2 checkpoint."""
+    if group is None:
+        return f"layers.{layer_id}.ffn.experts_cold.{projection}.qweight"
+    return f"layers.{layer_id}.ffn.experts_cold.{group}.{projection}.qweight"
 
 
 @dataclasses.dataclass(frozen=True)
-class HotColdLayer:
-    hot: Tuple[int, ...]
-    cold: Tuple[int, ...]
-    forced_hot: Tuple[int, ...]
-    hot_slot: Dict[int, int]
-    cold_slot: Dict[int, int]
+class ColdGroup:
+    """One ggml type set of the cold tier (format 2's ``cold_groups`` entry)."""
 
-
-@dataclasses.dataclass(frozen=True)
-class HotColdManifest:
-    path: str
-    n_routed_experts: int
-    # The one (H, C) of a uniform manifest; None when the counts differ between layers.
-    num_hot: Optional[int]
-    num_cold: Optional[int]
+    name: str
     ggml_type: Dict[str, int]
     row_bytes: Dict[str, int]
-    layers: Dict[int, HotColdLayer]
-    raw: dict = dataclasses.field(repr=False, compare=False)
 
     @property
     def w13_type(self) -> int:
@@ -130,8 +154,110 @@ class HotColdManifest:
     def w2_type(self) -> int:
         return self.ggml_type["w2"]
 
+
+@dataclasses.dataclass(frozen=True)
+class ColdGroupSlots:
+    """A group's place in one layer: its types and its slot range [lo, hi)."""
+
+    name: str
+    w13_type: int
+    w2_type: int
+    lo: int
+    hi: int
+
+    @property
+    def count(self) -> int:
+        return self.hi - self.lo
+
+
+@dataclasses.dataclass(frozen=True)
+class HotColdLayer:
+    hot: Tuple[int, ...]
+    cold: Tuple[int, ...]
+    forced_hot: Tuple[int, ...]
+    hot_slot: Dict[int, int]
+    cold_slot: Dict[int, int]
+    # Format 2: each cold expert's group index (in ``cold``'s order) and each group's
+    # slot range; a format 1 layer is all group 0, one range [0, C).
+    cold_group: Tuple[int, ...] = ()
+    group_ranges: Tuple[Tuple[int, int], ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class HotColdManifest:
+    path: str
+    n_routed_experts: int
+    # The one (H, C) of a uniform manifest; None when the counts differ between layers.
+    num_hot: Optional[int]
+    num_cold: Optional[int]
+    # The cold types of a one-group manifest (every format 1 manifest); empty when the
+    # cold tier has several groups (groups_of gives each layer's).
+    ggml_type: Dict[str, int]
+    row_bytes: Dict[str, int]
+    layers: Dict[int, HotColdLayer]
+    raw: dict = dataclasses.field(repr=False, compare=False)
+    version: int = 1
+    groups: Tuple[ColdGroup, ...] = ()
+
+    @property
+    def format(self) -> str:
+        return MANIFEST_FORMAT if self.version == 1 else MANIFEST_FORMAT_V2
+
+    @property
+    def w13_type(self) -> int:
+        if "w1" not in self.ggml_type:
+            raise HotColdManifestError(
+                f"{self.path}: the cold tier has {len(self.groups)} groups of their own "
+                "types; read a layer's with groups_of"
+            )
+        return self.ggml_type["w1"]
+
+    @property
+    def w2_type(self) -> int:
+        if "w2" not in self.ggml_type:
+            raise HotColdManifestError(
+                f"{self.path}: the cold tier has {len(self.groups)} groups of their own "
+                "types; read a layer's with groups_of"
+            )
+        return self.ggml_type["w2"]
+
     def layer(self, layer_id: int) -> Optional[HotColdLayer]:
         return self.layers.get(int(layer_id))
+
+    def groups_of(self, layer_id: int) -> List[ColdGroupSlots]:
+        """The groups that hold cold experts in this layer, in group order, with
+        their slot ranges (contiguous from 0 to the layer's cold count)."""
+        entry = self.layers[int(layer_id)]
+        out = []
+        for g, (lo, hi) in zip(self.groups, entry.group_ranges):
+            if hi > lo:
+                out.append(ColdGroupSlots(g.name, g.w13_type, g.w2_type, lo, hi))
+        return out
+
+    def cold_param_suffix(self, layer_id: int, group: str) -> str:
+        """The cold tier's parameter names of a group in this layer: w13_qweight /
+        w2_qweight when the layer has one group (any format), else
+        w13_qweight_<group> / w2_qweight_<group>."""
+        return "" if len(self.groups_of(layer_id)) == 1 else f"_{group}"
+
+    def cold_tensors(self, layer_id: int) -> List[Tuple[str, str, str]]:
+        """(group, projection, checkpoint name) of every cold tensor of a layer:
+        the format 1 names for a format 1 manifest, else one set a group in use."""
+        if self.version == 1:
+            return [
+                (V1_GROUP, p, cold_tensor_name(layer_id, p)) for p in COLD_PROJECTIONS
+            ]
+        return [
+            (g.name, p, cold_tensor_name(layer_id, p, g.name))
+            for g in self.groups_of(layer_id)
+            for p in COLD_PROJECTIONS
+        ]
+
+    def slot_experts(self, layer_id: int) -> Tuple[int, ...]:
+        """The cold experts of a layer in slot order (the imatrix collector's rows)."""
+        entry = self.layers[int(layer_id)]
+        order = sorted(entry.cold_slot.items(), key=lambda kv: kv[1])
+        return tuple(e for e, _ in order)
 
     def num_hot_of(self, layer_id: int) -> int:
         """The hot slots of one layer (the hot FusedMoE's expert count there)."""
@@ -196,39 +322,35 @@ def parse_manifest(
     errors: List[str] = []
     if not isinstance(raw, dict):
         raise HotColdManifestError(f"{path}: the manifest must be a JSON object")
-    if raw.get("format") != MANIFEST_FORMAT:
+    version = 2 if raw.get("format") == MANIFEST_FORMAT_V2 else 1
+    if raw.get("format") not in MANIFEST_FORMATS:
         errors.append(f"format must be {MANIFEST_FORMAT!r}, got {raw.get('format')!r}")
     if raw.get("n_routed_experts") != n_routed_experts:
         errors.append(
             f"n_routed_experts {raw.get('n_routed_experts')!r} differs from the "
             f"config's {n_routed_experts}"
         )
-    quant = raw.get("cold_quant") or {}
-    types = quant.get("ggml_type") or {}
-    rows = quant.get("row_bytes") or {}
-    ggml_type: Dict[str, int] = {}
-    row_bytes: Dict[str, int] = {}
     k_of = {"w1": hidden_size, "w3": hidden_size, "w2": moe_intermediate_size}
-    for proj in COLD_PROJECTIONS:
-        t = types.get(proj)
-        if not isinstance(t, int) or t not in COLD_GGML_TYPES:
-            errors.append(
-                f"cold_quant.ggml_type.{proj} must be one of {sorted(COLD_GGML_TYPES)}, got {t!r}"
-            )
-            continue
-        ggml_type[proj] = t
-        expected = cold_row_bytes(t, k_of[proj])
-        if rows.get(proj) != expected:
-            errors.append(
-                f"cold_quant.row_bytes.{proj} {rows.get(proj)!r} differs from "
-                f"ggml_row_size({t}, {k_of[proj]}) = {expected}"
-            )
-        row_bytes[proj] = expected
-    if "w1" in ggml_type and "w3" in ggml_type and ggml_type["w1"] != ggml_type["w3"]:
-        errors.append(
-            "cold w1 and w3 must share one ggml type (they are one fused w13 tensor), "
-            f"got {ggml_type['w1']} and {ggml_type['w3']}"
+    groups: List[ColdGroup] = []
+    if version == 1:
+        if "cold_groups" in raw:
+            errors.append(f"cold_groups needs format {MANIFEST_FORMAT_V2!r}")
+        quant = raw.get("cold_quant") or {}
+        ggml_type, row_bytes = _parse_cold_types(
+            "cold_quant",
+            quant.get("ggml_type") or {},
+            quant.get("row_bytes") or {},
+            k_of,
+            errors,
         )
+        groups.append(ColdGroup(V1_GROUP, ggml_type, row_bytes))
+    else:
+        groups = _parse_cold_groups(raw, k_of, errors)
+        if len(groups) == 1:
+            ggml_type, row_bytes = dict(groups[0].ggml_type), dict(groups[0].row_bytes)
+        else:
+            ggml_type, row_bytes = {}, {}
+    group_index = {g.name: i for i, g in enumerate(groups)}
 
     layers_raw = raw.get("layers")
     layers: Dict[int, HotColdLayer] = {}
@@ -283,12 +405,30 @@ def parse_manifest(
         if not hot or not cold:
             errors.append(f"{where}: both tiers need at least one expert")
         sizes.add((len(hot), len(cold)))
+        if version == 1:
+            if "cold_group" in entry:
+                errors.append(
+                    f"{where}: cold_group needs format {MANIFEST_FORMAT_V2!r}"
+                )
+            member = (0,) * len(cold)
+        else:
+            member = _parse_cold_group(where, entry, cold, group_index, errors)
+        # group-major slots: each group one contiguous range (format 1: cold's order)
+        order = sorted(range(len(cold)), key=lambda i: (member[i], cold[i]))
+        cold_slot = {cold[i]: s for s, i in enumerate(order)}
+        ranges, lo = [], 0
+        for g in range(len(groups)):
+            hi = lo + sum(1 for m in member if m == g)
+            ranges.append((lo, hi))
+            lo = hi
         layers[layer_id] = HotColdLayer(
             hot=tuple(hot),
             cold=tuple(cold),
             forced_hot=tuple(forced),
             hot_slot={e: s for s, e in enumerate(hot)},
-            cold_slot={e: s for s, e in enumerate(cold)},
+            cold_slot=cold_slot,
+            cold_group=tuple(member),
+            group_ranges=tuple(ranges),
         )
     _check_declared_counts(raw, layers, errors)
     if errors:
@@ -304,7 +444,122 @@ def parse_manifest(
         row_bytes=row_bytes,
         layers=layers,
         raw=raw,
+        version=version,
+        groups=tuple(groups),
     )
+
+
+def _parse_cold_types(
+    where: str, types: dict, rows: dict, k_of: Dict[str, int], errors: List[str]
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """A ggml type and row bytes for w1, w3 and w2 (format 1's cold_quant, a format 2
+    group); w1 and w3 share one type."""
+    ggml_type: Dict[str, int] = {}
+    row_bytes: Dict[str, int] = {}
+    if not isinstance(types, dict) or not isinstance(rows, dict):
+        errors.append(f"{where}: ggml_type and row_bytes must be objects")
+        return ggml_type, row_bytes
+    for proj in COLD_PROJECTIONS:
+        t = types.get(proj)
+        if not isinstance(t, int) or t not in COLD_GGML_TYPES:
+            errors.append(
+                f"{where}.ggml_type.{proj} must be one of {sorted(COLD_GGML_TYPES)}, got {t!r}"
+            )
+            continue
+        ggml_type[proj] = t
+        expected = cold_row_bytes(t, k_of[proj])
+        if rows.get(proj) != expected:
+            errors.append(
+                f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
+                f"ggml_row_size({t}, {k_of[proj]}) = {expected}"
+            )
+        row_bytes[proj] = expected
+    if "w1" in ggml_type and "w3" in ggml_type and ggml_type["w1"] != ggml_type["w3"]:
+        errors.append(
+            "cold w1 and w3 must share one ggml type (they are one fused w13 tensor), "
+            f"got {ggml_type['w1']} and {ggml_type['w3']}"
+            + ("" if where == "cold_quant" else f" in {where}")
+        )
+    return ggml_type, row_bytes
+
+
+def _group_name_problem(name) -> Optional[str]:
+    """Why a group name cannot name tensors, or None. It sits in the checkpoint's
+    names and must come through the model's renames unchanged."""
+    if not isinstance(name, str) or not _GROUP_NAME_RE.match(name):
+        return f"must match {_GROUP_NAME_RE.pattern}, got {name!r}"
+    if name in _RESERVED_GROUP_NAMES:
+        return f"{name!r} is a word of the tensor names"
+    from sglang.srt.model_loader.deepseek_v4_names import (
+        remap_weight_name_to_dpsk_hf_format,
+    )
+
+    for raw_proj, hf_proj in (
+        ("w1", "gate_proj"),
+        ("w3", "up_proj"),
+        ("w2", "down_proj"),
+    ):
+        renamed = remap_weight_name_to_dpsk_hf_format(
+            cold_tensor_name(0, raw_proj, name)
+        )
+        if renamed != f"model.layers.0.mlp.experts_cold.{name}.{hf_proj}.qweight":
+            return f"{name!r} does not come through the model's renames ({renamed})"
+    return None
+
+
+def _parse_cold_groups(raw: dict, k_of: Dict[str, int], errors: List[str]):
+    """Format 2's cold_groups: a non-empty list of named type sets."""
+    if "cold_quant" in raw:
+        errors.append(
+            f"a {MANIFEST_FORMAT_V2!r} manifest gives its cold types in cold_groups, "
+            "not cold_quant"
+        )
+    entries = raw.get("cold_groups")
+    if not isinstance(entries, list) or not entries:
+        errors.append("cold_groups must be a non-empty list of groups")
+        return []
+    groups: List[ColdGroup] = []
+    seen = set()
+    for i, g in enumerate(entries):
+        where = f"cold_groups[{i}]"
+        if not isinstance(g, dict):
+            errors.append(f"{where}: must be an object")
+            continue
+        name = g.get("name")
+        problem = _group_name_problem(name)
+        if problem is not None:
+            errors.append(f"{where}.name {problem}")
+            continue
+        if name in seen:
+            errors.append(f"{where}: group {name!r} named twice")
+            continue
+        seen.add(name)
+        ggml_type, row_bytes = _parse_cold_types(
+            where, g.get("ggml_type") or {}, g.get("row_bytes") or {}, k_of, errors
+        )
+        groups.append(ColdGroup(name, ggml_type, row_bytes))
+    return groups
+
+
+def _parse_cold_group(
+    where: str, entry: dict, cold: Sequence[int], group_index: Dict[str, int], errors
+) -> Tuple[int, ...]:
+    """A format 2 layer's cold_group: each cold expert's group index."""
+    names = entry.get("cold_group")
+    if not isinstance(names, list) or len(names) != len(cold):
+        got = len(names) if isinstance(names, list) else names
+        errors.append(
+            f"{where}: cold_group must list one group a cold expert "
+            f"({len(cold)}), got {got!r}"
+        )
+        return (0,) * len(cold)
+    unknown = sorted({n for n in names if n not in group_index}, key=str)
+    if unknown:
+        errors.append(
+            f"{where}: cold_group names groups not in cold_groups: {unknown[:8]}"
+        )
+        return (0,) * len(cold)
+    return tuple(group_index[n] for n in names)
 
 
 def _check_declared_counts(
@@ -367,10 +622,24 @@ def check_checkpoint_index(model_dir: str, manifest: HotColdManifest) -> None:
             errors.append(f"{name}: a native tensor of cold expert {m.group(2)}")
             if len(errors) > 16:
                 break
+    if manifest.version != 1:
+        # every cold tensor of the index is one the manifest names (a group's, in a
+        # layer where the group holds experts); none has the format 1 name
+        expected = {n for i in manifest.layers for _, _, n in manifest.cold_tensors(i)}
+        for name in weight_map:
+            if (
+                _COLD_RAW_RE.match(name) or _COLD_RAW_GROUP_RE.match(name)
+            ) and name not in expected:
+                errors.append(f"{name}: a cold tensor the manifest does not name")
+                if len(errors) > 16:
+                    break
+    groups = {g.name: g for g in manifest.groups}
     headers: Dict[str, dict] = {}
     for layer_id in sorted(manifest.layers):
-        for proj in COLD_PROJECTIONS:
-            name = cold_tensor_name(layer_id, proj)
+        counts = {g.name: g.count for g in manifest.groups_of(layer_id)}
+        for group, proj, name in manifest.cold_tensors(layer_id):
+            want_type = groups[group].ggml_type[proj]
+            want_rows = groups[group].row_bytes[proj]
             shard = weight_map.get(name)
             if shard is None:
                 errors.append(f"{name}: missing from the index")
@@ -384,10 +653,10 @@ def check_checkpoint_index(model_dir: str, manifest: HotColdManifest) -> None:
             tag = (header.get("__metadata__") or {}).get(
                 SHARD_TYPE_KEY.format(name=name)
             )
-            if tag is None or str(tag) != str(manifest.ggml_type[proj]):
+            if tag is None or str(tag) != str(want_type):
                 errors.append(
                     f"{name}: shard type tag {tag!r} differs from the manifest's "
-                    f"{manifest.ggml_type[proj]}"
+                    f"{want_type}"
                 )
             if meta.get("dtype") != "U8":
                 errors.append(f"{name}: dtype {meta.get('dtype')!r}, expected U8")
@@ -395,15 +664,14 @@ def check_checkpoint_index(model_dir: str, manifest: HotColdManifest) -> None:
             shape = meta.get("shape")
             if isinstance(shape, list) and len(shape) == 3:
                 rows = shape[2]
-            num_cold = manifest.num_cold_of(layer_id)
-            if (
-                shape is None
-                or shape[0] != num_cold
-                or rows != manifest.row_bytes[proj]
-            ):
+            num_cold = (
+                manifest.num_cold_of(layer_id)
+                if manifest.version == 1
+                else counts[group]
+            )
+            if shape is None or shape[0] != num_cold or rows != want_rows:
                 errors.append(
-                    f"{name}: shape {shape} needs [{num_cold}, *, "
-                    f"{manifest.row_bytes[proj]}]"
+                    f"{name}: shape {shape} needs [{num_cold}, *, {want_rows}]"
                 )
     if errors:
         details = "\n".join(f"- {e}" for e in errors[:32])
@@ -478,6 +746,30 @@ def manifest_of_config(
     )
 
 
+def groups_text(
+    manifest: HotColdManifest, layer_ids: Optional[Iterable[int]] = None
+) -> str:
+    """ "g0 (22/22, 1640/738 B) 7061 experts in 40 layers; ..." over the layers given."""
+    ids = sorted(
+        manifest.layers
+        if layer_ids is None
+        else (int(x) for x in layer_ids if int(x) in manifest.layers)
+    )
+    parts = []
+    for index, g in enumerate(manifest.groups):
+        counts = [
+            manifest.layers[i].group_ranges[index][1]
+            - manifest.layers[i].group_ranges[index][0]
+            for i in ids
+        ]
+        parts.append(
+            f"{g.name} ({g.w13_type}/{g.w2_type}, {g.row_bytes['w1']}/"
+            f"{g.row_bytes['w2']} B) {sum(counts)} experts in "
+            f"{sum(1 for c in counts if c)} layers"
+        )
+    return "; ".join(parts)
+
+
 def attach_hotcold_manifest(
     configs: Iterable, model_path: str
 ) -> Optional[HotColdManifest]:
@@ -505,6 +797,19 @@ def attach_hotcold_manifest(
         check_checkpoint_index(model_path, manifest)
     for c in configs:
         c.hotcold_manifest_path = path
+    if manifest.version != 1:
+        logger.info(
+            "hot/cold manifest %s: format %s, %d layers, %s of %d routed "
+            "experts a layer, cold groups %s, index %s",
+            path,
+            manifest.format,
+            len(manifest.layers),
+            manifest.counts_text(),
+            manifest.n_routed_experts,
+            groups_text(manifest),
+            "checked" if indexed else "not checked",
+        )
+        return manifest
     logger.info(
         "hot/cold manifest %s: format %s, %d layers, %s of %d routed "
         "experts a layer, cold ggml types w1 %d w3 %d w2 %d, row bytes %d / %d / %d, "
@@ -537,6 +842,10 @@ class HotColdWeightMap:
     ``mlp.experts.cold.{w13,w2}_qweight``. Anything else is not taken.
     ``check_complete`` proves the count: 6·H distinct hot tensors (H of that
     layer) and 3 cold ones per layer of this stage.
+
+    Format 2: ``model.layers.L.mlp.experts_cold.<group>.{gate,up,down}_proj.qweight``
+    load into ``mlp.experts.cold.{w13,w2}_qweight`` when the layer has one group,
+    else into ``{w13,w2}_qweight_<group>``; 3 cold tensors a group in use.
     """
 
     _COLD_SHARD = {
@@ -611,6 +920,11 @@ class HotColdWeightMap:
                 raise HotColdManifestError(
                     f"{name}: layer {layer_id} is not in the manifest"
                 )
+            if self.manifest.version != 1:
+                raise HotColdManifestError(
+                    f"{name}: a format 1 cold tensor in a {self.manifest.format} "
+                    "checkpoint (its cold tensors name their group)"
+                )
             if not self._on_stage(layer_id):
                 return None
             param_leaf, shard_id = self._COLD_SHARD[proj]
@@ -622,6 +936,37 @@ class HotColdWeightMap:
             param.weight_loader(param, tensor, shard_id)
             seen.add(proj)
             return param_name
+        m = _COLD_HF_GROUP_RE.match(name)
+        if m is not None:
+            layer_id, group, proj = int(m.group(1)), m.group(2), m.group(3)
+            if self.manifest.layer(layer_id) is None:
+                raise HotColdManifestError(
+                    f"{name}: layer {layer_id} is not in the manifest"
+                )
+            if self.manifest.version == 1:
+                raise HotColdManifestError(
+                    f"{name}: a cold group's tensor in a {self.manifest.format} "
+                    "checkpoint"
+                )
+            in_use = {g.name for g in self.manifest.groups_of(layer_id)}
+            if group not in in_use:
+                raise HotColdManifestError(
+                    f"{name}: group {group!r} holds no cold expert of layer {layer_id}"
+                )
+            if not self._on_stage(layer_id):
+                return None
+            param_leaf, shard_id = self._COLD_SHARD[proj]
+            suffix = self.manifest.cold_param_suffix(layer_id, group)
+            param_name = (
+                f"model.layers.{layer_id}.mlp.experts.cold.{param_leaf}{suffix}"
+            )
+            param = self._param(params_dict, param_name, name, layer_id)
+            seen = self.cold_loaded.setdefault(layer_id, set())
+            if (group, proj) in seen:
+                raise HotColdManifestError(f"{name}: seen twice")
+            param.weight_loader(param, tensor, shard_id)
+            seen.add((group, proj))
+            return param_name
         return None
 
     def check_complete(self) -> None:
@@ -631,19 +976,33 @@ class HotColdWeightMap:
             if not self._on_stage(layer_id):
                 continue
             expect_hot = 6 * self.manifest.num_hot_of(layer_id)
+            expect_cold = len(self.manifest.cold_tensors(layer_id))
             hot = len(self.hot_seen.get(layer_id, ()))
             cold = len(self.cold_loaded.get(layer_id, ()))
             stage.append(layer_id)
             hot_total += hot
             cold_total += cold
-            if hot != expect_hot or cold != 3:
+            if hot != expect_hot or cold != expect_cold:
                 errors.append(
                     f"layer {layer_id}: {hot} hot tensors (expected {expect_hot}), "
-                    f"{cold} cold tensors (expected 3)"
+                    f"{cold} cold tensors (expected {expect_cold})"
                 )
         if errors:
             details = "\n".join(f"- {e}" for e in errors)
             raise HotColdManifestError(f"Hot/cold load incomplete:\n{details}")
+        if self.manifest.version != 1:
+            logger.info(
+                "hot/cold load: layers %s..%s (%d), %d hot tensors, %d cold tensors "
+                "(3 a group in use); %s; cold groups %s",
+                stage[0] if stage else "none",
+                stage[-1] if stage else "none",
+                len(stage),
+                hot_total,
+                cold_total,
+                self.manifest.counts_text(stage),
+                groups_text(self.manifest, stage),
+            )
+            return
         if not stage or len({self.manifest.num_hot_of(i) for i in stage}) == 1:
             # one size on this stage: the line the boot proof reads, unchanged
             h = self.manifest.num_hot_of(stage[0]) if stage else 0
@@ -700,10 +1059,22 @@ class HotColdWeightMap:
             half = rows.shape[0] // 2
             return rows[:half] if proj == "w3" else rows[half:]
         m = _COLD_RAW_RE.match(name)
-        if m is not None:
-            layer_id, proj = int(m.group(1)), m.group(2)
+        g = None if m is not None else _COLD_RAW_GROUP_RE.match(name)
+        if m is not None or g is not None:
+            if m is not None:
+                layer_id, proj, suffix = int(m.group(1)), m.group(2), ""
+            else:
+                layer_id, proj = int(g.group(1)), g.group(3)
+                entry = self.manifest.layer(layer_id)
+                if entry is None or g.group(2) not in {
+                    s.name for s in self.manifest.groups_of(layer_id)
+                }:
+                    return None
+                suffix = self.manifest.cold_param_suffix(layer_id, g.group(2))
             leaf = "w2_qweight" if proj == "w2" else "w13_qweight"
-            param = params_dict.get(f"model.layers.{layer_id}.mlp.experts.cold.{leaf}")
+            param = params_dict.get(
+                f"model.layers.{layer_id}.mlp.experts.cold.{leaf}{suffix}"
+            )
             if param is None:
                 return None
             if proj == "w2":
@@ -728,7 +1099,11 @@ class HotColdWeightMap:
             weight_map = json.load(f).get("weight_map") or {}
         by_layer: Dict[int, List[Tuple[str, str]]] = {}
         for name, shard in weight_map.items():
-            m = _NATIVE_EXPERT_RE.match(name) or _COLD_RAW_RE.match(name)
+            m = (
+                _NATIVE_EXPERT_RE.match(name)
+                or _COLD_RAW_RE.match(name)
+                or _COLD_RAW_GROUP_RE.match(name)
+            )
             if m is None:
                 continue
             layer_id = int(m.group(1))
@@ -741,7 +1116,11 @@ class HotColdWeightMap:
             counts = {"hot": [0, 0], "cold": [0, 0]}
             mismatch: List[str] = []
             for shard, name in sorted(by_layer[layer_id]):
-                tier = "cold" if _COLD_RAW_RE.match(name) else "hot"
+                tier = (
+                    "cold"
+                    if _COLD_RAW_RE.match(name) or _COLD_RAW_GROUP_RE.match(name)
+                    else "hot"
+                )
                 counts[tier][1] += 1
                 if shard not in handles:
                     handles[shard] = safe_open(

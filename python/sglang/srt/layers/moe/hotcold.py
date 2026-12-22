@@ -193,14 +193,18 @@ class HotColdFusedMoE(nn.Module):
                 f"the manifest {self.num_hot} hot slots"
             )
         self.hot = hot
+        # A format 2 layer may hold its cold experts in several groups of their own
+        # ggml types (group-major slot ranges); one group is the one-type layer.
+        groups = manifest.groups_of(layer_id)
         self.cold = ColdGGUFExperts(
             num_cold=self.num_cold,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
-            w13_type=manifest.w13_type,
-            w2_type=manifest.w2_type,
+            w13_type=groups[0].w13_type,
+            w2_type=groups[0].w2_type,
             swiglu_limit=swiglu_limit,
             layer_id=layer_id,
+            groups=tuple(groups) if len(groups) > 1 else None,
         )
         remap_hot, remap_cold = manifest.remap_tables(layer_id)
         self.register_buffer("remap_hot", remap_hot, persistent=False)
@@ -261,7 +265,7 @@ class HotColdFusedMoE(nn.Module):
         return torch.stack(
             [
                 _digest([self.hot.w13_weight, self.hot.w2_weight]),
-                _digest([self.cold.w13_qweight, self.cold.w2_qweight]),
+                _digest(self.cold.qweights()),
             ]
         )
 
@@ -395,8 +399,16 @@ class HotColdFusedMoE(nn.Module):
         all_cold = float((~hot_route).all(dim=1).float().mean())
         xf = x.float()
         rms = lambda t: float(t.float().pow(2).mean().sqrt())
-        kernel = select_cold_kernel(tokens, self.cold.w13_type, self.cold.w2_type)
-        other = "vec" if kernel == "mmq" else "mmq"
+        if self.cold.groups is not None:
+            # several cold groups: each group's kernel, no recompute on another kernel
+            kernel = ", ".join(
+                f"{g.name} {select_cold_kernel(tokens, g.w13_type, g.w2_type)}"
+                for g in self.cold.groups
+            )
+            other = None
+        else:
+            kernel = select_cold_kernel(tokens, self.cold.w13_type, self.cold.w2_type)
+            other = "vec" if kernel == "mmq" else "mmq"
         if (
             other == "mmq"
             and not {self.cold.w13_type, self.cold.w2_type} <= _mmq_types()
