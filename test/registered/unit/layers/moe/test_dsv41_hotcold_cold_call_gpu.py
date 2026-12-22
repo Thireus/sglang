@@ -1036,6 +1036,72 @@ class TestColdCallOneLaunchMoreGPU(TestColdCallOneLaunchGPU):
         ):
             self._one_launch_case(spec, tokens, self._default_block, fused=2)
 
+    @torch.inference_mode()
+    def test_groups_out_of_order_or_apart_keep_a_launch_a_group(self):
+        """cold_moe_groups given groups whose slot ranges do not follow each other
+        from the first one up (the ranges reversed; a gap between them): the one
+        launch, which finds a route's tensor from the first group's first expert and
+        the tensors' shapes, is not taken, and the launches a group (each with its
+        own range) give the one-type layers' rows, compact rows on and off."""
+        layer = self._layer(IQ3KS_THEN_IQ2S)
+        a, b = layer.groups
+        pa, pb = layer.group_weights()
+        moved = ColdGroupSlots(b.name, b.w13_type, b.w2_type, b.lo + 3, b.hi + 3)
+        cases = (
+            ("reversed", ((b, pb), (a, pa)), None),
+            ("gap", ((a, pa), (moved, pb)), (a.hi, moved.lo)),
+        )
+        for name, pairs, skip in cases:
+            groups = tuple(g for g, _ in pairs)
+            weights = tuple(pair for _, pair in pairs)
+            singles = [one_type(g, *pair) for g, pair in pairs]
+            num_cold = max(g.hi for g in groups)
+            for tokens in (1, 6, 150, 2048):
+                x, topk, w, base, *remaps = self._inputs(tokens, num_cold, skip)
+                _, ids = moe_hc._split_kernel(topk, *remaps)
+                plans = hc.select_cold_group_paths(tokens, groups, top_k=TOP_K)
+                # without the ranges' check these would be one launch
+                self.assertIsNotNone(
+                    hc.select_group_fused(plans, [g.w13_type for g in groups])
+                )
+                merged = None
+                for g, single in zip(groups, singles):
+                    local = torch.where(
+                        (ids >= g.lo) & (ids < g.hi), ids - g.lo, -1
+                    ).to(torch.int32)
+                    rows = hc.cold_moe(
+                        x,
+                        single.w13_qweight,
+                        single.w2_qweight,
+                        w,
+                        local,
+                        g.w13_type,
+                        g.w2_type,
+                        LIMIT,
+                        rows_only=True,
+                    )
+                    mask = (local >= 0).view(-1, 1)
+                    merged = rows if merged is None else torch.where(mask, rows, merged)
+                want = hc._weight_and_sum(merged, w, ids, tokens, TOP_K)
+                for compact in (True, False):
+                    launches = []
+                    with (
+                        envs.SGLANG_HOTCOLD_PREFILL_COMPACT.override(compact),
+                        recorded_launches(launches),
+                    ):
+                        got = hc.cold_moe_groups(
+                            x, groups, weights, None, w, ids, LIMIT
+                        )
+                    label = f"{name} T={tokens} {plans} {compact}"
+                    self.assertTrue(torch.equal(got, want), f"{label}: output")
+                    self.assertEqual(launches, [], label)
+                print(f"groups {name} T={tokens}: {plans}: a launch a group, equal")
+            for proj in (0, 1):
+                self.assertFalse(
+                    hc._groups_in_one_range(groups, [p[proj] for p in weights])
+                )
+        self.assertTrue(hc._groups_in_one_range(layer.groups, [p[0] for p in (pa, pb)]))
+
 
 if __name__ == "__main__":
     unittest.main()
