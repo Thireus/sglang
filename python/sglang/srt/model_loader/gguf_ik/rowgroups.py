@@ -38,10 +38,12 @@ from typing import Dict, Tuple
 import numpy as np
 
 from sglang.srt.model_loader.gguf_ik.types import (
+    QK_K,
     ROW_GROUPS,
     GGMLType,
     GGMLTypeError,
     by_id,
+    row_size,
 )
 
 _CHUNK_BYTES = 8 << 20
@@ -165,6 +167,22 @@ def _scatter_blocks(name: str, rows: np.ndarray, src: np.ndarray) -> np.ndarray:
     body = np.empty_like(bits)
     body[:, :, src.reshape(-1)] = bits
     return np.packbits(body, axis=-1, bitorder="little")
+
+
+def check_row_groups(t: GGMLType, name: str, shape) -> None:
+    """Refuse, by its name, a tensor of a row-group type that ``split_row_groups`` cannot
+    regroup. ``shape`` is the tensor's in GGUF order (values a row, rows, matrices)."""
+    hdr, blk, _ = _layout(t.name)
+    group = ROW_GROUPS[t.name]
+    k, rows = int(shape[0]), int(shape[1]) if len(shape) > 1 else 1
+    if (row_size(t, k) - hdr) % blk or rows % group:
+        values = QK_K if blk > 32 else 32  # a row's block of these types
+        raise GGMLTypeError(
+            f"GGUF tensor {name}: type {t.name} (ggml id {int(t)}) stores its rows in "
+            f"groups of {group}, which are rewritten as single rows at load: {rows} rows "
+            f"of {k} values are not whole groups of rows of whole blocks of {values} "
+            f"values"
+        )
 
 
 def _plan(tensor_type, data: np.ndarray):
