@@ -56,13 +56,15 @@ def _load_gguf_moe_vec_multi_module(
             cuda_files=["moe/gguf_moe_vec_multi.cuh"],
             cuda_wrappers=[("project", f"gguf_moe_vec_multi<{args}>")],
         )
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_vec_sources
+
     # The flags of the single-route kernel's build (gguf_moe_vec.py), whose
     # activation quantisation and dot products this module repeats.
     flags = ["--use_fast_math"] if current_arch().is_sm(9, 0) else []
     return load_jit(
         "gguf_moe_vec_multi_gen",
         *args,
-        cuda_files=["moe/gguf_moe_vec_multi_gen.cuh"],
+        cuda_files=gguf_vec_sources(quant_type, "moe/gguf_moe_vec_multi_gen.cuh"),
         cuda_wrappers=[("project", f"gguf_moe_vec_multi_gen<{args}>")],
         extra_cuda_cflags=flags,
     )

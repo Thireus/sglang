@@ -61,11 +61,13 @@ def gguf_moe_mmq_staged_blocks(quant_type: int) -> Tuple[int, ...]:
 def _load_gguf_moe_mmq_staged_module(
     dtype: torch.dtype, quant_type: int, wide: int, template: bool
 ) -> Module:
+    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
+
     args = make_cpp_args(dtype, quant_type, wide, template)
     return load_jit(
         "gguf_moe_mmq_staged",
         *args,
-        cuda_files=["moe/gguf_moe_mmq_staged.cuh"],
+        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq_staged.cuh"),
         cuda_wrappers=[
             ("project", f"gguf_moe_mmq_staged<{args}>"),
             ("project_rows", f"gguf_moe_mmq_staged_rows<{args}>"),
