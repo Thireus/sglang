@@ -123,6 +123,8 @@ class DSparkPPLastStage:
     _held_finished: Optional[List[str]] = None
     # SGLANG_PP_ROUND_TRACE: the stage's trace of its loop; None when off.
     trace = None
+    # SGLANG_PP_DSPARK_FORCED_TEXT: known texts replayed for a KLD; None when off.
+    forced = None
 
     def __init__(
         self,
@@ -145,6 +147,12 @@ class DSparkPPLastStage:
         self.embedding = embedding
         # SGLANG_PP_DSPARK_VERIFY_STATS; None when off.
         self.verify_stats = VerifyStats.from_env(self.width)
+        if envs.SGLANG_PP_DSPARK_FORCED_TEXT.get():
+            from sglang.srt.speculative.dspark_components.dspark_pp_forced import (
+                ForcedText,
+            )
+
+            self.forced = ForcedText.from_env(width=self.width)
 
     @classmethod
     def build(cls, worker: DSparkWorkerV2, folder: str) -> DSparkPPLastStage:
@@ -440,6 +448,15 @@ class DSparkPPLastStage:
                 worker, sampling_info
             ),
         )
+        if self.forced is not None:
+            accept = self.forced.accept(
+                rids,
+                prefix_lens,
+                relay.has_chain,
+                verify_ids_2d,
+                logits_output.next_token_logits,
+                accept,
+            )
         if trace is not None:
             trace.mark("accept_launch")
         if verify is not None:
@@ -524,6 +541,14 @@ class DSparkPPLastStage:
         next_token_ids = worker._tp_sync.sync(
             SpecTpSyncSite.DSPARK_TARGET, output.next_token_ids
         )
+        if self.forced is not None:
+            next_token_ids = self.forced.plain_tokens(
+                [req.rid for req in batch.reqs],
+                prefix_lens,
+                relay.tokens[:, 0],
+                logits_output.next_token_logits,
+                next_token_ids,
+            )
         commit_lens = torch.ones_like(prefix_lens, dtype=torch.int32)
         if self.warm_when_off:
             self._commit_plain_row(batch, plan, logits_output, prefix_lens, commit_lens)
@@ -617,6 +642,8 @@ class DSparkPPLastStage:
             [draft_input.bonus_tokens.view(bs, 1), block.draft_tokens.to(torch.int64)],
             dim=1,
         )
+        if self.forced is not None:
+            rows = self.forced.chain(rids, new_seq_lens_cpu.tolist(), rows)
         return pack_chain(rows, proposal.verify_lens)
 
     # ---- housekeeping ------------------------------------------------------------
@@ -628,12 +655,16 @@ class DSparkPPLastStage:
             return
         self.stash.drop(rid)
         self.switch.forget(rid)
+        if self.forced is not None:
+            self.forced.finish(rid)
         if self.verify_stats is not None:
             self.verify_stats.flush()
 
     def clear(self) -> None:
         self.stash.clear()
         self.switch.clear()
+        if self.forced is not None:
+            self.forced.clear()
 
 
 class _CutoffLayout(NamedTuple):

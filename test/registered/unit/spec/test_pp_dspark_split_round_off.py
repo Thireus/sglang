@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from pp_dspark_accept_first_fold import fold_accept_first_off
+from pp_dspark_forced_fold import fold_forced_text_off
 from pp_round_trace_fold import fold_trace_off
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -164,9 +165,12 @@ class _SplitOff(ast.NodeTransformer):
 
 
 def _folded(source, path):
-    # SGLANG_PP_ROUND_TRACE and SGLANG_PP_DSPARK_ACCEPT_FIRST came after the split:
-    # off first (pp_round_trace_fold.py, pp_dspark_accept_first_fold.py).
-    tree = fold_trace_off(fold_accept_first_off(ast.parse(source)))
+    # SGLANG_PP_ROUND_TRACE, SGLANG_PP_DSPARK_ACCEPT_FIRST and
+    # SGLANG_PP_DSPARK_FORCED_TEXT came after the split: off first
+    # (pp_round_trace_fold.py, pp_dspark_accept_first_fold.py,
+    # pp_dspark_forced_fold.py).
+    tree = fold_forced_text_off(ast.parse(source))
+    tree = fold_trace_off(fold_accept_first_off(tree))
     return _SplitOff(path).visit(tree)
 
 

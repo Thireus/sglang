@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pp_dspark_toy_ring as toy_ring
 import torch
 from pp_dspark_accept_first_fold import fold_accept_first_off
+from pp_dspark_forced_fold import fold_forced_text_off
 from pp_dspark_toy_ring import PP, ToyRing
 from test_pp_dspark_split_round import (
     TestSplitRoundChangesNoOutput,
@@ -428,6 +429,8 @@ class TestOffIsTheBaseProgram(CustomTestCase):
             with self.subTest(file=rel):
                 base = ast.parse((base_root / rel).read_text())
                 patched = ast.parse((here / rel).read_text())
+                # SGLANG_PP_DSPARK_FORCED_TEXT came after this switch: off first.
+                patched = fold_forced_text_off(patched)
                 self.assertNotEqual(ast.dump(base), ast.dump(patched))
                 self.assertEqual(
                     ast.dump(base), ast.dump(fold_accept_first_off(patched))
