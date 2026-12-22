@@ -62,6 +62,12 @@ if _is_cuda:
         gguf_moe_cold_sum,
         gguf_moe_cold_sum_serves,
     )
+    from sglang.kernels.ops.moe.gguf_moe_decode import (
+        gguf_moe_decode_prepare,
+        gguf_moe_decode_serves,
+        gguf_moe_swiglu_q8,
+        gguf_moe_vec_down_sum,
+    )
     from sglang.kernels.ops.moe.gguf_moe_mmq import (
         GGUF_MOE_MMQ_CLASSIC_TYPES,
         GGUF_MOE_MMQ_TYPES,
@@ -1189,6 +1195,35 @@ def fused_moe_gguf(
                     )
                 )
             out = torch.cat(parts)
+        elif (
+            _is_cuda
+            and mode != "legacy"
+            and is_gated
+            and activation == "silu"
+            and gguf_moe_decode_serves(x.dtype, qweight_type2, top_k, N, w2.shape[1])
+        ):
+            # A decode batch in four launches: no zero fill in front of the projection
+            # (it writes the row of every route), SiLU with the quantisation of its
+            # result, the down projection with the route weights and the sum.
+            out = ggml_moe_a8_vec(
+                x,
+                w1,
+                safe_ids,
+                top_k,
+                qweight_type,
+                N,
+                num_tokens,
+                out=x.new_empty((num_tokens * top_k, N)),
+            )
+            return gguf_moe_vec_down_sum(
+                gguf_moe_swiglu_q8(out, safe_ids),
+                w2,
+                safe_ids,
+                topk_weights,
+                qweight_type2,
+                N // 2,
+                x.dtype,
+            )
         else:
             out = ggml_moe_a8_vec(x, w1, safe_ids, top_k, qweight_type, N, num_tokens)
             out = act(out, routed=True)
@@ -1704,6 +1739,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     _jit_gguf_moe_mmq_module(dtype, qweight_type, block)
         if gguf_moe_cold_sum_serves(dtype, top_k):
             _jit_gguf_moe_cold_sum_module(dtype, top_k, True, False)
+        if ("vec", 0) in in_use and gguf_moe_decode_serves(
+            dtype, w2_type, top_k, qweight.shape[1], w2.shape[1]
+        ):
+            gguf_moe_decode_prepare(dtype, w2_type, top_k)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
