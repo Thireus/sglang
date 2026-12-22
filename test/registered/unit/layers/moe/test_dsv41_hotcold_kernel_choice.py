@@ -111,7 +111,9 @@ class TestColdKernelChoice(CustomTestCase):
         from sglang.kernels.ops.moe.gguf_moe_vec_multi import GGUF_MOE_VEC_MULTI_TYPES
 
         served = hc.COLD_PATH_TYPES["vecm"]
-        self.assertEqual(served, frozenset({2, 22, 138, 153, 156, 158}))
+        # Q4_0, IQ2_S and every ik type of the cold tier but IQ2_KS (145)
+        ik = {133, *range(137, 142), 144, 146, *range(151, 159)}
+        self.assertEqual(served, ik | {2, 22})
         self.assertLessEqual(served, frozenset(GGUF_MOE_VEC_MULTI_TYPES))
         built = BUILT | served
         for qtype in sorted(served):
@@ -126,11 +128,11 @@ class TestColdKernelChoice(CustomTestCase):
             with _env(), patch.object(hc, "_mmq_types", lambda: built):
                 self.assertEqual(hc.select_cold_kernel(6, qtype, 22), "vecm")
                 self.assertEqual(hc.select_cold_kernel(6, 22, qtype), "vecm")
-                self.assertEqual(hc.select_cold_kernel(6, qtype, 144), "vec")
+                self.assertEqual(hc.select_cold_kernel(6, qtype, 145), "vec")
                 with patch.object(hc, "_split_align_serves", lambda n, b: True):
                     self.assertEqual(hc.select_decode_align(6, qtype, qtype, 162), 4)
                     self.assertEqual(hc.select_decode_align(2, qtype, qtype, 162), 0)
-                    self.assertEqual(hc.select_decode_align(6, qtype, 144, 162), 0)
+                    self.assertEqual(hc.select_decode_align(6, qtype, 145, 162), 0)
 
     def test_default_rule_for_iq2_s(self):
         self.assertEqual([self._sel(n) for n in (1, 2)], ["vec", "vec"])
@@ -175,11 +177,13 @@ class TestColdKernelChoice(CustomTestCase):
             self.assertIsNone(hc._vec_rows_per_block())  # the op's own default
 
     def test_other_types_stay_on_the_vector_kernel(self):
-        for qtype in (144, 145):
-            self.assertEqual({self._sel(n, qtype) for n in (1, 6, 54, 64)}, {"vec"})
-            self.assertEqual(self._sel(65, qtype), "mmq")
+        for qtype, built in ((145, BUILT), (12, BUILT | {12})):  # IQ2_KS, Q4_K
+            self.assertEqual(
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+            )
+            self.assertEqual(self._sel(65, qtype, built), "mmq")
             with self.assertRaises(RuntimeError):
-                self._sel(6, qtype, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
         self.assertEqual(
             self._sel(4096, 22, built=frozenset()), "vec"
         )  # no MMQ build: the chunked vector kernel
@@ -210,7 +214,7 @@ class TestColdKernelChoice(CustomTestCase):
             self.assertEqual(hc.cold_dequant_types(138, 22), frozenset())
 
     def test_the_scalar_types(self):
-        """Q6_0 and Q8_KV choose as the other ik types with kernels do: the vector kernel
+        """Q6_0 and Q8_KV choose as the other ik types with kernels do: the vector kernels
         up to the MMQ threshold, MMQ above, the dequantise path when the switch leaves
         one out."""
         scalar = (133, 151)
@@ -218,16 +222,15 @@ class TestColdKernelChoice(CustomTestCase):
         none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
         for qtype in scalar:
             self.assertEqual(
-                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, _decode(qtype)
             )
             self.assertEqual(self._sel(65, qtype, built), "mmq")
             self.assertEqual(self._sel(65, qtype), "vec")  # no MMQ build for it
-            with self.assertRaises(RuntimeError):
-                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            self._vecm_mode(self._sel, qtype, built)
             for n in (1, 64, 65, 4096):
                 self.assertEqual(self._sel(n, qtype, built, **none), "dequant")
         keep = dict(SGLANG_GGUF_NATIVE_TYPES="Q6_0")
-        self.assertEqual(self._sel(6, 133, built, **keep), "vec")
+        self.assertEqual(self._sel(6, 133, built, **keep), "vecm")
         self.assertEqual(self._sel(65, 133, built, **keep), "mmq")
         self.assertEqual(self._sel(6, 151, built, **keep), "dequant")
         with _env(**keep), patch.object(hc, "_mmq_types", lambda: built):
@@ -347,7 +350,9 @@ class TestColdKernelChoice(CustomTestCase):
         IQ5_KS and IQ4_KT likewise."""
         none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
         for qtype in (144, 145):
-            self.assertEqual({self._sel(n, qtype) for n in (1, 6, 54, 64)}, {"vec"})
+            self.assertEqual(
+                {self._sel(n, qtype) for n in (1, 6, 54, 64)}, _decode(qtype)
+            )
             self.assertEqual(self._sel(65, qtype), "mmq")
             for n in (1, 64, 65, 4096):
                 self.assertEqual(self._sel(n, qtype, **none), "dequant")
@@ -368,16 +373,15 @@ class TestColdKernelChoice(CustomTestCase):
         built = BUILT | {146, 152, 155}
         for qtype in (146, 152, 155):
             self.assertEqual(
-                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, {"vec"}
+                {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, _decode(qtype)
             )
             self.assertEqual(self._sel(65, qtype, built), "mmq")
             self.assertEqual(self._sel(65, qtype), "vec")  # no MMQ build for it
-            with self.assertRaises(RuntimeError):
-                self._sel(6, qtype, built, SGLANG_HOTCOLD_COLD_KERNEL="vecm")
+            self._vecm_mode(self._sel, qtype, built)
             for n in (1, 64, 65, 4096):
                 self.assertEqual(self._sel(n, qtype, built, **none), "dequant")
         keep = dict(SGLANG_GGUF_NATIVE_TYPES="IQ4_KT")
-        self.assertEqual(self._sel(6, 155, built, **keep), "vec")
+        self.assertEqual(self._sel(6, 155, built, **keep), "vecm")
         self.assertEqual(self._sel(6, 152, built, **keep), "dequant")
 
     def test_unknown_mode_is_refused(self):
@@ -390,8 +394,10 @@ class TestColdKernelChoice(CustomTestCase):
             self.assertEqual(
                 hc.select_mmq_wide(65, 22, 22), 64
             )  # one answer whatever the size
+            self.assertEqual(hc.select_mmq_wide(2048, 133, 151), 64)
+            # IQ4_KS is off the wide-block kernel, alone and in a pair
             self.assertEqual(hc.select_mmq_wide(2048, 144, 144), 0)
-            self.assertEqual(hc.select_mmq_wide(2048, 22, 145), 0)
+            self.assertEqual(hc.select_mmq_wide(2048, 22, 144), 0)
         with _env(SGLANG_HOTCOLD_MMQ_WIDE=0):
             self.assertEqual(hc.select_mmq_wide(2048, 22, 22), 0)
         with _env(SGLANG_HOTCOLD_MMQ_WIDE=32):
@@ -406,8 +412,10 @@ class TestColdKernelChoice(CustomTestCase):
             self.assertEqual(
                 hc.select_mmq_staged(65, 22, 22), 64
             )  # one answer whatever the size
-            self.assertEqual(hc.select_mmq_staged(2048, 144, 144), 0)
-            self.assertEqual(hc.select_mmq_staged(2048, 22, 145), 0)
+            self.assertEqual(hc.select_mmq_staged(2048, 144, 145), 64)
+            # Q6_0 and Q8_KV are off the staged kernel, alone and in a pair
+            self.assertEqual(hc.select_mmq_staged(2048, 133, 133), 0)
+            self.assertEqual(hc.select_mmq_staged(2048, 22, 151), 0)
         with _env(SGLANG_HOTCOLD_MMQ_STAGED=0):
             self.assertEqual(hc.select_mmq_staged(2048, 22, 22), 0)
         with _env(SGLANG_HOTCOLD_MMQ_STAGED=32):
@@ -518,7 +526,7 @@ class TestColdKernelChoice(CustomTestCase):
                     hc.select_decode_align(65, 22, 22, 189), 0
                 )  # a prefill
                 self.assertEqual(
-                    hc.select_decode_align(6, 144, 144, 189), 0
+                    hc.select_decode_align(6, 145, 145, 189), 0
                 )  # the vector kernel
                 self.assertEqual(hc.select_decode_align(6, 22, 22, 2000), 0)
             with _env(SGLANG_HOTCOLD_VECM_ROUTES=8):

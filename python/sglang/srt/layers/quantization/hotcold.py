@@ -108,13 +108,28 @@ _MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 # The same for the staged MMQ kernel (gguf_moe_mmq_staged.py).
 _MMQ_STAGED_BLOCKS = (32, 64)
 # The cold types each specialised path serves; a group takes a path when both of its
-# types are in the set (cold_moe asks it per group).
+# types are in the set (cold_moe asks it per group). A type is in a set when its path is
+# bit-equal to the type's default path and faster on one DeepSeek-V4.1 cold layer (RTX
+# 5090, 189 cold experts, 14 % of the routes): the multi-route kernel with the decode pack
+# not slower than the single-route kernel at 3, 6, 18 and 54 rows (IQ2_KS is, by 2 % at
+# 3 rows); the wide-block kernel not slower than the 16-route kernel at 150 rows and a
+# 2048-token prefill (IQ4_KS is, by 2 % at 150); the staged kernel with compact rows at
+# most 0.80 of the 16-route time at the prefill (Q6_0 0.81, Q8_KV 0.92 are not).
 COLD_PATH_TYPES: Dict[str, frozenset] = {
+    # multi-route vector kernel and its decode pack
     "vecm": frozenset(
-        {2, 22, 138, 153, 156, 158}
-    ),  # multi-route vector kernel and its decode pack
-    "wide": frozenset({22, 138, 153, 156, 158}),  # wide-block MoE MMQ
-    "staged": frozenset({22, 138, 153, 156, 158}),  # staged MMQ, compact rows
+        {2, 22, 133, 137, 138, 139, 140, 141, 144, 146, 151, 152, 153, 154, 155, 156}
+        | {157, 158}
+    ),
+    # wide-block MoE MMQ
+    "wide": frozenset(
+        {22, 133, 137, 138, 139, 140, 141, 145, 146, 151, 152, 153, 154, 155, 156, 157}
+        | {158}
+    ),
+    # staged MMQ, compact rows
+    "staged": frozenset(
+        {22, 137, 138, 139, 140, 141, 144, 145, 146, 152, 153, 154, 155, 156, 157, 158}
+    ),
     "f16_staged": frozenset({22}),  # half-float staged products (IQ2_S only)
 }
 

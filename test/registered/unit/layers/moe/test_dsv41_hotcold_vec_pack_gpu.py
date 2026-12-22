@@ -7,7 +7,7 @@ multi-route path has: neither projection's output is zero-filled first, the SwiG
 launch also writes the Q8_1 rows of the cold routes, and the down projection reads
 them instead of quantising its input. At DeepSeek-V4.1-Flash's widths (hidden 5120,
 moe_intermediate 2304), top-k 6, for IQ2_S (the vector kernel of ggml's own types)
-and IQ4_KS (the one of the ik types, which takes every decode batch):
+and IQ2_KS (the one of the ik types, which takes every decode batch):
 
 * the output, plain and folded into a hot output, and every element of the down
   projection's rows are those of the launches before
@@ -40,11 +40,11 @@ register_cuda_ci(est_time=60, stage="nightly", runner_config="1-gpu-large")
 HIDDEN, INTER, TOP_K = 5120, 2304, 6
 LIMIT = 10.0
 NUM_COLD = 20
-IQ2_S, IQ4_KS = 22, 144
+IQ2_S, IQ2_KS = 22, 145
 # ggml type -> (row header bytes, bytes a block of 256 values, offsets of a block's half scales)
-LAYOUT = {IQ2_S: (0, 82, (0,)), IQ4_KS: (4, 136, ())}
+LAYOUT = {IQ2_S: (0, 82, (0,)), IQ2_KS: (2, 70, ())}
 # the token counts at which a one-type layer of the type runs the vector kernel
-VEC_TOKENS = {IQ2_S: (1, 2), IQ4_KS: (1, 2, 6, 54)}
+VEC_TOKENS = {IQ2_S: (1, 2), IQ2_KS: (1, 2, 6, 54)}
 # 0xFF bytes: NaN in every float type, -1 in every integer type
 POISON = 0xFF
 SEAMS = (
@@ -60,7 +60,7 @@ SEAMS = (
 
 def packed_rows(qtype, shape, k, gen):
     """Random valid rows, every expert its own bytes: random bytes with a finite scale
-    in each scale field (the row's float header, or each block's half)."""
+    in each scale field (the row's half header, or each block's half)."""
     meta, block, halves = LAYOUT[qtype]
     blocks = k // 256
     rb = meta + blocks * block
@@ -74,8 +74,8 @@ def packed_rows(qtype, shape, k, gen):
         u = torch.rand(count, generator=gen, device="cuda")
         return torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
 
-    if meta == 4:
-        flat[:, 0:4] = scales(n, 1e-5, 1e-4).float().view(torch.uint8).view(n, 4)
+    if meta == 2:
+        flat[:, 0:2] = scales(n, 1e-4, 1e-3).half().view(torch.uint8).view(n, 2)
     body = flat[:, meta:].view(n, blocks, block)
     for at in halves:
         half = scales(n * blocks, 1e-4, 1e-3).half().view(torch.uint8)
@@ -298,8 +298,8 @@ class TestVecPackGPU(CustomTestCase):
     def test_graph_replay_at_the_decode_buckets(self):
         """Graph capture and replay at the decode batch sizes a server captures, folded
         into the hot output: the vector kernel's packed call at 1 and 2 tokens (IQ2_S)
-        and at every size (IQ4_KS), the multi-route kernel from 3 (IQ2_S)."""
-        for qtype in (IQ2_S, IQ4_KS):
+        and at every size (IQ2_KS), the multi-route kernel from 3 (IQ2_S)."""
+        for qtype in (IQ2_S, IQ2_KS):
             layer = self._layer(qtype)
             for tokens in (1, 2, 4, 8, 9):
                 x, topk, w, base, remaps = self._inputs(tokens)
@@ -331,7 +331,7 @@ class TestVecPackGPU(CustomTestCase):
         does not serve: its first packed call compiles nothing."""
         from sglang.kernels.ops.moe import gguf_moe_cold_swiglu as swiglu_op
 
-        self.assertFalse(hc.cold_path_serves("vecm", IQ4_KS, IQ4_KS))
+        self.assertFalse(hc.cold_path_serves("vecm", IQ2_KS, IQ2_KS))
         built = []
         real = swiglu_op._jit_gguf_moe_cold_swiglu_q8_module
 
@@ -339,7 +339,7 @@ class TestVecPackGPU(CustomTestCase):
             built.append(dtype)
             return real(dtype)
 
-        layer = self._layer(IQ4_KS)
+        layer = self._layer(IQ2_KS)
         with patch.object(swiglu_op, "_jit_gguf_moe_cold_swiglu_q8_module", record):
             layer.check_kernels()
             self.assertEqual(built, [torch.bfloat16])
