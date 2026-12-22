@@ -28,3 +28,6 @@ class ShapeKey:
     attention_variant: Optional[str] = None
     # Target-verify logits format (vocab shards or full logits); None is the only one.
     logits_variant: Optional[str] = None
+    # GLP steering graph set: None holds the steering plugin's edit (the only set
+    # unless a second one is recorded); "glp_unsteered" is recorded without it.
+    glp_variant: Optional[str] = None
