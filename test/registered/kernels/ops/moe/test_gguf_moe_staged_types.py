@@ -7,7 +7,7 @@
   against the same reference, on the dense layout, the compact output (``sorted_rows``)
   and the counted input (``row_count``).
 * Both for every type of ``GGUF_MOE_MMQ_WIDE_TYPES`` and ``GGUF_MOE_MMQ_STAGED_TYPES``
-  (the 41 of the MoE MMQ kernel) at a small expert shape, the types most used in
+  (those of the MoE MMQ kernel) at a small expert shape, the types most used in
   published recipes first; at DeepSeek-V4.1 expert shapes for the types of
   ``WIDE_FULL`` and ``STAGED_FULL``: one of each staged product (a scale a 32 values, a
   scale a 16 values, the two with a min) and of each staging form (two staged tiles a
@@ -515,7 +515,7 @@ class TestGgufMoeMmqStagedTypes(CustomTestCase):
 
     def test_the_layer_tables(self):
         # one block size a layer: every type is built for both block sizes
-        self.assertEqual(len(GGUF_MOE_MMQ_STAGED_TYPES), 41)
+        self.assertEqual(len(GGUF_MOE_MMQ_STAGED_TYPES), len(RECIPE_ORDER))
         self.assertEqual(set(GGUF_MOE_MMQ_STAGED_TYPES), set(GGUF_MOE_MMQ_WIDE_TYPES))
         self.assertEqual(set(GGUF_MOE_MMQ_STAGED_TYPES), set(RECIPE_ORDER))
         for qtype in GGUF_MOE_MMQ_STAGED_TYPES:
