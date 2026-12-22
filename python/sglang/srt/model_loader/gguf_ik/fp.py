@@ -22,16 +22,20 @@ Two more are converted at load, as ik_llama.cpp's loader converts them
   one an expert, or one a row) is the row scale, and the rows become F8_E4M3_KS rows.
 
 MXFP4_R8 (353) is MXFP4 regrouped by 8 rows and is restored to MXFP4 (repack.py).
-``<base>.input_scale`` (the activation scale of a W4A4 / W8A8 checkpoint) is read
-with its weight and left out of the model: the GGUF path keeps activations in 16
-bits, as ik_llama.cpp does by default. A ``.scale`` beside a type that carries its
-own scales is refused: ik_llama.cpp folds such scales into the rows only for its
-inkling2 and minimax-m3 models. E4M3 bytes 0x7f and 0xff are NaN in every reader
-and are refused.
+``<base>.input_scale`` is the activation scale of a W4A4 / W8A8 checkpoint.
+ik_llama.cpp uses it by default (precision ``auto``): it quantises the activations
+of such a weight to FP4 or FP8. The GGUF path here keeps every activation in 16
+bits, so these tensors are not used, and the log says how many a file has.
+A ``.scale`` beside a type that carries its own scales is refused: ik_llama.cpp
+folds such scales into the rows only for its inkling2 and minimax-m3 models. A
+``.scale`` or ``.input_scale`` that belongs to no FP weight of the model is refused
+or named in the log (``check_companions``). E4M3 bytes 0x7f and 0xff are NaN in
+every reader and are refused.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, Tuple
 
 import numpy as np
@@ -43,6 +47,8 @@ from sglang.srt.model_loader.gguf_ik.types import (
     GGMLTypeError,
     row_size,
 )
+
+logger = logging.getLogger(__name__)
 
 SCALE_SUFFIX = ".scale"
 INPUT_SCALE_SUFFIX = ".input_scale"
@@ -76,6 +82,74 @@ def companions_of(tensor, found: dict) -> Optional[Tuple]:
     return found.get(s), found.get(i)
 
 
+def _own_scales(name: str, t) -> GGMLTypeError:
+    return GGMLTypeError(
+        f"GGUF tensor {name}: type {t.name} carries its own scales and has a "
+        f"{SCALE_SUFFIX} companion as well; ik_llama.cpp folds such per-expert "
+        f"scales into the rows only for its inkling2 and minimax-m3 models, "
+        f"which this loader does not do"
+    )
+
+
+def check_companions(path: str, companions: dict, taken: dict) -> None:
+    """Say what becomes of every ``.scale`` / ``.input_scale`` tensor of a file.
+
+    ``companions`` maps such a name to its tensor, ``taken`` the name of every tensor
+    the model takes to its ggml type. A scale the rows of an NVFP4 / F8_E4M3 weight
+    are converted with passes; the activation scales of FP weights are counted in the
+    log; a scale of a weight that is served without it is refused; the scales of
+    weights this model does not take are named in the log.
+    """
+    activation, unused = [], []
+    for name in companions:
+        if name in taken or not is_companion(name):
+            continue
+        base, suffix = name[: name.rfind(".")], name[name.rfind(".") :]
+        t = taken.get(base + ".weight")
+        if t is None:
+            unused.append(name)
+        elif suffix == INPUT_SCALE_SUFFIX:
+            (activation if int(t) in FP_IDS else unused).append(name)
+        elif t.name not in FP_LOAD_AS:
+            if int(t) in FP_IDS:
+                raise _own_scales(base + ".weight", t)
+            raise GGMLTypeError(
+                f"GGUF tensor {name}: a scale of {base}.weight, whose type {t.name} "
+                f"SGLang serves without one; refusing to drop it"
+            )
+    if activation:
+        logger.info(
+            "%s: %d %s tensors (activation scales of FP4 / FP8 weights) are not "
+            "used: activations stay in 16 bits",
+            path,
+            len(activation),
+            INPUT_SCALE_SUFFIX,
+        )
+    if unused:
+        logger.warning(
+            "%s: %d scale tensors belong to no FP4 / FP8 weight of this model and are "
+            "not used: %s",
+            path,
+            len(unused),
+            ", ".join(sorted(unused)),
+        )
+
+
+def check_shape(t: GGMLType, tensor) -> None:
+    """Refuse, by the tensor's name, a shape of an FP type its rows cannot have."""
+    ne = [int(d) for d in tensor.shape]
+    if t.name == "MXFP4_R8" and (len(ne) < 2 or ne[1] % 8):
+        raise GGMLTypeError(
+            f"GGUF tensor {tensor.name}: MXFP4_R8 holds groups of 8 rows; "
+            f"its shape is {ne}"
+        )
+    if t.name in ("F8_E4M3", "F8_E4M3_KS") and ne[0] % 8:
+        raise GGMLTypeError(
+            f"GGUF tensor {tensor.name}: a {t.name} row of {ne[0]} values; the "
+            f"dequantiser reads units of 8"
+        )
+
+
 def _values(name: str, tensor) -> np.ndarray:
     """A scale companion as float32 values (F32, F16 or BF16, as ik's read_scale)."""
     tid = int(tensor.tensor_type)
@@ -102,7 +176,7 @@ def _row_scales(name: str, scale, shape, allow_rows: bool) -> np.ndarray:
     mats = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
     if scale is None:
         return np.ones(mats * rows, np.float32)
-    v = _values(name + SCALE_SUFFIX, scale)
+    v = _values(companion_names(name)[0], scale)
     dims = [int(d) for d in scale.shape]
     one_dim = int(np.prod(dims)) == dims[0]
     if one_dim and v.size == 1:
@@ -169,12 +243,7 @@ def served_rows(t: GGMLType, name: str, data: np.ndarray, pair=None) -> np.ndarr
         _refuse_nan(name, t, data)
         return f8_to_ks(name, data, scale)
     if scale is not None:
-        raise GGMLTypeError(
-            f"GGUF tensor {name}: type {t.name} carries its own scales and has a "
-            f"{SCALE_SUFFIX} companion as well; ik_llama.cpp folds such per-expert "
-            f"scales into the rows only for its inkling2 and minimax-m3 models, "
-            f"which this loader does not do"
-        )
+        raise _own_scales(name, t)
     if t.name == "F8_E4M3_KS":
         _refuse_nan(name, t, data[..., F8_KS_HEADER:])
     elif t.name == "F8_E4M3_B128":

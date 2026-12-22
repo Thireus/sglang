@@ -270,6 +270,82 @@ class TestFpTypes(_Tmp):
             with self.assertRaisesRegex(GGMLTypeError, f"{name}: type {msg}"):
                 served_tensor(by[name], FP.companions_of(by[name], found))
 
+    def test_refusals_of_a_shape_name_the_tensor(self):
+        r8 = rand_bytes(12 * T.row_size(T.BY_NAME["MXFP4"], 256), 13)
+        ks = np.zeros((4, 16 + 12), np.uint8)
+        ks[:, :4] = np.array([1.0], "<f4").view(np.uint8)
+        for i, (tid, ne, data, msg) in enumerate(
+            (
+                (353, (256, 12), r8, "MXFP4_R8 holds groups of 8 rows"),
+                (169, (12, 4), ks.tobytes(), "a F8_E4M3_KS row of 12 values"),
+                (43, (12, 4), bytes(48), "a F8_E4M3 row of 12 values"),
+                (39, (48, 2), bytes(64), "a row of 48 values"),
+                (40, (96, 2), bytes(128), "a row of 96 values"),
+            )
+        ):
+            path = self.p(f"s{i}.gguf")
+            write_gguf(path, [("w.weight", ne, tid, data)])
+            with self.assertRaisesRegex(GGMLTypeError, f"w.weight: .*{msg}"):
+                next(gguf_quant_weights_iterator(path, {"w.weight": "w.weight"}))
+
+    def test_every_scale_tensor_is_accounted_for(self):
+        k, n = 128, 2
+        nv = nvfp4_rows(n, k, 14).tobytes()
+        mx = ref.random_rows(39, n, k, np.random.default_rng(15)).tobytes()
+        f16 = np.zeros((n, k), "<f2").tobytes()
+        one = f32([0.5])
+        log = "sglang.srt.model_loader.gguf_ik.fp"
+
+        def load(tensors, names):
+            path = self.p("c.gguf")
+            write_gguf(path, tensors)
+            return dict(gguf_quant_weights_iterator(path, {x: x for x in names}))
+
+        # used, and the activation scales counted once a file
+        tensors = [
+            ("a.weight", (k, n), 40, nv),
+            ("a.scale", (1,), 0, one),
+            ("a.input_scale", (1,), 0, one),
+            ("b.weight", (k, n), 39, mx),
+            ("b.input_scale", (1,), 0, one),
+        ]
+        with self.assertLogs(log, "INFO") as got:
+            w = load(tensors, ["a.weight", "b.weight"])
+        self.assertEqual(len(got.output), 1)
+        self.assertIn("2 .input_scale tensors", got.output[0])
+        self.assertEqual(sorted(w), sorted(["a.qweight_type", "b.qweight_type", "a.qweight", "b.qweight"]))  # fmt: skip
+        # a scale of a weight the model does not take, of no weight, and an activation
+        # scale of a weight of another type: named
+        more = tensors + [
+            ("v.weight", (k, n), 40, nv),
+            ("v.scale", (1,), 0, one),
+            ("x.scale", (1,), 0, one),
+            ("c.weight", (k, n), 1, f16),
+            ("c.input_scale", (1,), 0, one),
+        ]
+        with self.assertLogs(log, "WARNING") as got:
+            load(more, ["a.weight", "b.weight", "c.weight"])
+        self.assertEqual(len(got.output), 1)
+        self.assertIn("3 scale tensors", got.output[0])
+        self.assertIn("c.input_scale, v.scale, x.scale", got.output[0])
+        # a scale the model takes as a tensor of its own is not a companion
+        with self.assertLogs(log, "INFO") as got:
+            load(more, ["a.weight", "c.weight", "x.scale", "v.weight"])
+        self.assertNotIn("x.scale", " ".join(got.output))
+        # a weight whose type is served without its scale: refused before any weight
+        for tid, data in ((1, f16), (39, mx)):
+            with self.assertRaisesRegex(GGMLTypeError, "c.scale|c.weight"):
+                load(
+                    [("c.weight", (k, n), tid, data), ("c.scale", (1,), 0, one)],
+                    ["c.weight"],
+                )
+        # a companion of a type that is no scale: named by its own name
+        with self.assertRaisesRegex(GGMLTypeError, "GGUF tensor a.scale: a scale of"):
+            load(
+                [("a.weight", (k, n), 40, nv), ("a.scale", (1,), 26, bytes(4))],
+                ["a.weight"],
+            )
+
     @unittest.skipUnless(LIB, f"set {ref.LIB_ENV} to ik_llama.cpp's libggml.so")
     def test_edge_bytes_against_libggml(self):
         lib = ref.LibGGML(LIB)

@@ -1805,6 +1805,7 @@ def gguf_quant_weights_iterator(
         served_tensor,
         served_type,
     )
+    from sglang.srt.model_loader.gguf_ik.fp import check_companions
 
     source = open_gguf(gguf_file)
     # the exact-column companions of IQ4_NT / IQ3_NT tensors (found in the first
@@ -1830,6 +1831,7 @@ def gguf_quant_weights_iterator(
     }
 
     # First pass: yield weight types
+    taken = {}  # name -> ggml type of every tensor the model takes
     for tensor in source.tensors():
         tensor_name = tensor.name
         if tensor_name.endswith((".nt_cols", ".nt_vals")):
@@ -1854,6 +1856,8 @@ def gguf_quant_weights_iterator(
                 weight_pattern = match.group(2)
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
                 weight_type = served_type(tensor) if hf_weight_name else None
+                if hf_weight_name:
+                    taken[tensor_name] = tensor.tensor_type
 
                 if hf_weight_name and weight_type.name != "F32":
                     # Yield weight type for each expert
@@ -1866,10 +1870,14 @@ def gguf_quant_weights_iterator(
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
             weight_type = served_type(tensor)
+            taken[tensor_name] = tensor.tensor_type
 
             if weight_type.name != "F32":
                 weight_type_name = name.replace("weight", "qweight_type")
                 yield weight_type_name, torch.tensor(weight_type)
+
+    # no scale of a weight is dropped without a word
+    check_companions(gguf_file, companions, taken)
 
     # Second pass: yield actual weights
     for tensor in source.tensors():

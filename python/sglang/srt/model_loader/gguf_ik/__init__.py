@@ -104,6 +104,10 @@ def served_type(tensor):
         from sglang.srt.model_loader.gguf_ik.types import BY_NAME, FP_LOAD_AS
 
         st = BY_NAME[FP_LOAD_AS[t.name]]
+    if int(st) in (39, 169):
+        from sglang.srt.model_loader.gguf_ik import fp
+
+        fp.check_shape(t, tensor)
     if not served_today(st):
         raise _refuse(tensor.name, t)
     ne0 = int(tensor.shape[0])
