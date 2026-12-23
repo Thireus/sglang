@@ -286,7 +286,8 @@ def check(packed: torch.Tensor, name: str) -> None:
         m = unpack(packed[e])
         if not (torch.isfinite(m.unit) and m.unit > 0):
             raise FitqError(f"{name}: expert {e}: the unit is not a positive number")
-        if not torch.isfinite(m.row_scale).all() or (m.row_scale == 0).any():
+        scale = m.row_scale.float() * m.unit  # what the kernels multiply with
+        if not torch.isfinite(scale).all() or (scale == 0).any():
             raise FitqError(
                 f"{name}: expert {e}: a row scale that is zero or no number"
             )
