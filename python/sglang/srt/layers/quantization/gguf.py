@@ -847,16 +847,15 @@ def _moe_block(env, blocks: tuple, name: str) -> int:
 
 def moe_vecm_min_load(w13_type: int, w2_type: int) -> float:
     """Routes per expert from which the multi-route vector kernel serves a layer of these
-    types. An IQ1 type on its own vector kernel (gguf_moe_vec_iq1) stays on that one up
-    to the type's MMQ load: at half a route per expert it takes 0.68 to 0.82 of the
-    multi-route kernel's time, at one 0.76 to 0.91, at one and a half 0.81 to 0.99, at
-    two about the same (RTX PRO 6000, 128 and 256 experts, top-8)."""
-    return max(
-        _MOE_MMQ_MIN_LOAD.get(int(t), _MOE_MMQ_DEFAULT_MIN_LOAD)
-        if gguf_moe_vec_iq1_takes(t)
-        else _MOE_VECM_MIN_LOAD
-        for t in (w13_type, w2_type)
-    )
+    types. A layer whose two projections are both of IQ1 types on their own vector kernel
+    (gguf_moe_vec_iq1) stays on that one up to the types' MMQ load: at half a route per
+    expert it takes 0.68 to 0.82 of the multi-route kernel's time, at one 0.76 to 0.91, at
+    one and a half 0.81 to 0.99, at two about the same (RTX PRO 6000, 128 and 256 experts,
+    top-8). A layer of an IQ1 type and another type takes the multi-route kernel as every
+    other layer does: the other projection is slower without it."""
+    if all(gguf_moe_vec_iq1_takes(t) for t in (w13_type, w2_type)):
+        return moe_mmq_min_load(w13_type, w2_type)
+    return _MOE_VECM_MIN_LOAD
 
 
 def _moe_staged_holds(qweight: torch.Tensor) -> bool:
