@@ -205,10 +205,14 @@ class TestNativeSwitch(CustomTestCase):
     def test_cold_table_matches(self):
         from sglang.srt.model_loader.hotcold_manifest import (
             COLD_GGML_TYPES,
+            COLD_NT_TYPES,
             cold_row_bytes,
         )
 
-        self.assertEqual(set(COLD_GGML_TYPES), set(T.HOTCOLD_COLD_IDS))
+        # the nibble trellis types: rows of another layout, with their exact columns
+        self.assertEqual(
+            set(COLD_GGML_TYPES) | set(COLD_NT_TYPES), set(T.HOTCOLD_COLD_IDS)
+        )
         for tid, (meta, block) in COLD_GGML_TYPES.items():
             t = T.BY_ID[tid]
             # the table's block is 256 values: one K block, or eight blocks of 32

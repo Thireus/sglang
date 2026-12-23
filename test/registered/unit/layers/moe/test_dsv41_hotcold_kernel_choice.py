@@ -108,11 +108,17 @@ class TestColdKernelChoice(CustomTestCase):
         SGLANG_HOTCOLD_VEC_MULTI_MIN_TOKENS tokens up to the MMQ threshold, with the
         route split grouping their cold routes; a pair with a type outside the set
         stays on the vector kernel."""
+        from sglang.kernels.ops.moe.gguf_moe_vec_fused import (
+            GGUF_MOE_VEC_FUSED_NT_TYPES,
+        )
         from sglang.kernels.ops.moe.gguf_moe_vec_multi import GGUF_MOE_VEC_MULTI_TYPES
 
         served = hc.COLD_PATH_TYPES["vecm"]
-        self.assertEqual(served, frozenset({2, 22, 138, 153, 156, 158}))
-        self.assertLessEqual(served, frozenset(GGUF_MOE_VEC_MULTI_TYPES))
+        self.assertEqual(served, frozenset({2, 22, 138, 153, 156, 158, 171, 172}))
+        # IQ4_NT and IQ3_NT run the kernel of a list of tensors, with a list of one
+        self.assertLessEqual(
+            served, frozenset(GGUF_MOE_VEC_MULTI_TYPES) | GGUF_MOE_VEC_FUSED_NT_TYPES
+        )
         built = BUILT | served
         for qtype in sorted(served):
             self.assertEqual(
@@ -242,6 +248,7 @@ class TestColdKernelChoice(CustomTestCase):
         the cold tier's legacy mode; no other type's choice moves."""
         from sglang.kernels.ops.moe.gguf_moe_mmq import (
             GGUF_MOE_MMQ_CLASSIC_TYPES,
+            GGUF_MOE_MMQ_NT_TYPES,
             GGUF_MOE_MMQ_TYPES,
         )
         from sglang.srt.layers.quantization import gguf as gguf_layer
@@ -300,17 +307,19 @@ class TestColdKernelChoice(CustomTestCase):
             )
         with _env(), patch.object(gguf_layer, "classic_mmq_types", lambda: mma):
             self.assertEqual(
-                hc._mmq_types(), frozenset(GGUF_MOE_MMQ_TYPES) | set(classic)
+                hc._mmq_types(),
+                frozenset(GGUF_MOE_MMQ_TYPES) | GGUF_MOE_MMQ_NT_TYPES | set(classic),
             )
 
     def test_the_ik_types_with_kernels_of_their_own(self):
-        """IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ2_KT, IQ3_KT, IQ1_KT: the
+        """IQ2_K, IQ3_KS, IQ2_KL and the trellis types IQ2_KT, IQ3_KT, IQ1_KT, IQ4_NT,
+        IQ3_NT: the
         vector kernel up to the MMQ threshold and MMQ above; a type
         SGLANG_GGUF_NATIVE_TYPES leaves out takes the dequantise path at every size and
         in every mode; the switch governs no other type."""
-        built = BUILT | {137, 153, 154, 156, 157, 158}
+        built = BUILT | {137, 153, 154, 156, 157, 158, 171, 172}
         none = dict(SGLANG_GGUF_NATIVE_TYPES="none")
-        for qtype in (137, 153, 154, 156, 157, 158):
+        for qtype in (137, 153, 154, 156, 157, 158, 171, 172):
             self.assertEqual(
                 {self._sel(n, qtype, built) for n in (1, 6, 54, 64)}, _decode(qtype)
             )
