@@ -18,9 +18,9 @@
 //     the 16 high-plane bytes of the block before; for a row's first block these 12 bytes are
 //     codes of the low planes, which the decode drops for the row's start state);
 //   - the two scale bytes, in the 16 bytes that hold them (a row starts on 4 bytes, so an even
-//     address is not the last byte of such a vector).
+//     address is not the last byte of such a vector), which hold those of 8 steps.
 // Every piece keeps its memory address modulo 16 (cp.async takes aligned vectors), in a slot of
-// whole vectors a row: 160 bytes for both types. The float of a row does not move along K: it is
+// whole vectors a row: 144 bytes for both types. The float of a row does not move along K: it is
 // read once. The decode (gguf/nt_decode.cuh) reads no table: the unpack makes no global load.
 #pragma once
 
@@ -52,16 +52,22 @@ struct MmqNtStage {
   static constexpr int kHighBefore = 12;              // and before its bytes of the high planes
   static constexpr int kCodeVecs = pad_to(kStep + kBefore + 12, kStVecBytes) / kStVecBytes;  // from any 4-byte address
   static constexpr int kHighVecs = kPlanes ? pad_to(kHighStep + kHighBefore + 12, kStVecBytes) / kStVecBytes : 0;
-  static constexpr int kRowVecs = kCodeVecs + kHighVecs + 1;  // the last one: the scale bytes
+  static constexpr int kRowVecs = kCodeVecs + kHighVecs;
   static constexpr int kRowBytes = kRowVecs * kStVecBytes;
   static constexpr int kStageWords = kMmqY * kRowBytes / 4;
 };
 
-// The shared memory of a CTA in words: ids_dst + ids_src, the rows' floats, two staged tiles, the
-// y tile of both halves, the x tile.
+// A row's scale bytes stage in two vectors of their own, the 16-byte vector number v of memory in
+// slot v % 2: one vector holds the bytes of 8 steps, so it is copied once, with the first tile that
+// needs it, into the slot the tiles on their way do not read.
+constexpr int kNtScaleSlotBytes = 2 * kStVecBytes;
+
+// The shared memory of a CTA in words: ids_dst + ids_src, the rows' floats, their scale slots, two
+// staged tiles, the y tile of both halves, the x tile.
 template <int kCodeBytes, int kWide>
 constexpr __host__ __device__ int mmq_nt_staged_words() {
-  return 2 * kWide + kMmqY + 2 * MmqNtStage<kCodeBytes>::kStageWords + 2 * kWide * kTileYK + kMmqY * kTileXK_Q8_0;
+  return 2 * kWide + kMmqY + kMmqY * kNtScaleSlotBytes / 4 + 2 * MmqNtStage<kCodeBytes>::kStageWords +
+         2 * kWide * kTileYK + kMmqY * kTileXK_Q8_0;
 }
 
 // Where the pieces of row `row` (its first byte) for the 256 values kb0 start, before the bytes
@@ -78,77 +84,132 @@ mmq_nt_high_addr(const uintptr_t row, const int header, const int blocks, const 
   return row + header + 32 * blocks + kb0 * Stage::kHighStep - Stage::kHighBefore;
 }
 
-// Issue the copies of tile kb0 into a staging buffer: piece `piece` of row i to the vector
-// kRowVecs * i + piece. The caller closes the group. A thread takes one vector of a row in each of
-// three turns, four threads a row in the first two and two in the last, so what a turn copies is
-// known when it is compiled: the vectors a region holds from any start are copied without a test,
-// IQ3_NT's last one of the high planes only where the region reaches it. Every vector holds a byte
-// of the row it is copied for, so with the tensor on a 16-byte boundary and its experts whole
-// vectors (the host entry checks both) none leaves the tensor.
+// Ask the second-level cache for the packed rows some tiles ahead of the copies, 128 bytes of a
+// row's region at a time. A tile's copies are 64 and 32 bytes a row at two places for IQ3_NT:
+// memory gives such pieces at a fraction of its rate, and with few routes an expert (a prefill of
+// 512 tokens) the kernel waits for them. region: the first byte of the region of the tile's first
+// row, kStepBytes bytes of it a step of 256 values. Called with every tile kb0 that is copied; the
+// first one asks for the chunks before kAhead too.
+template <int kStepBytes, int kAhead, bool need_check>
+static __device__ __forceinline__ void
+mmq_nt_stage_prefetch(const char* __restrict__ xt, const int region, const int kb0, const int i_max, const int stride) {
+  constexpr int kChunk = 128;
+  constexpr int kChunkSteps = kChunk / kStepBytes;
+  if (kb0 % kChunkSteps != 0) {
+    return;
+  }
+  const int tid = threadIdx.y * kWarpSize + threadIdx.x;
+  const int i = tid / 2;
+  if (i > (need_check ? min(i_max, kMmqY - 1) : kMmqY - 1)) {
+    return;
+  }
+  const char* row = xt + (int64_t)i * stride;
+#pragma unroll
+  for (int c = 1; c <= kAhead; ++c) {
+    const int at = region + (kb0 / kChunkSteps + c) * kChunk + kChunk / 2 * (tid % 2);
+    if ((kb0 == 0 || c == kAhead) && at < stride) {  // inside the row: inside the tensor
+      gguf::nt::prefetch_l2(row + at);
+    }
+  }
+}
+
+// Issue the copies of tile kb0: a row's code bytes to the first kCodeVecs vectors of its place in
+// the staging buffer, IQ3_NT's bytes of the high planes to the ones behind, the vector of the scale
+// bytes to its slot. The caller closes the group. A warp copies whole regions of a few rows (all the
+// vectors of a region in one instruction: the cache looks up each 128-byte line of an instruction
+// once, and these look-ups are what a tile's copies cost), in three turns whose shares are known
+// when the kernel is compiled. Every vector holds a byte of the row it is copied for, so with the
+// tensor on a 16-byte boundary and its experts whole vectors (the host entry checks both) none
+// leaves the tensor.
 template <int kCodeBytes, bool need_check>
 static __device__ __forceinline__ void mmq_nt_stage_copy_x(
     const char* __restrict__ xt,
     char* __restrict__ stage,
+    char* __restrict__ scale_slots,
     const int kb0,
     const int i_max,
     const int stride,
     const int header,
     const int blocks) {
   using Stage = MmqNtStage<kCodeBytes>;
-  static_assert(kMmqY == kStThreads / 4 && Stage::kRowVecs == 10, "ten vectors a row in three turns");
+  static_assert(kStWarps == 16 && kMmqY == 128, "the shares below are of 128 rows and 16 warps");
   static_assert(
       kStVecBytes * (Stage::kCodeVecs - 1) < Stage::kStep + Stage::kBefore &&
           (!Stage::kPlanes || kStVecBytes * (Stage::kHighVecs - 2) < Stage::kHighStep + Stage::kHighBefore),
       "the vectors copied without a test hold a byte of their region from any start");
   constexpr uintptr_t kLow = kStVecBytes - 1;
-  const int tid = threadIdx.y * kWarpSize + threadIdx.x;
+  const int warp = threadIdx.y;
+  const int x = threadIdx.x;
+  const int last = need_check ? min(i_max, kMmqY - 1) : kMmqY - 1;
+  const auto row_of = [&](const int i) { return (uintptr_t)xt + (uintptr_t)((int64_t)i * stride); };
 
-  // the first 16-byte vector of the code bytes and of the bytes of the high planes of row i
-  const auto codes_of = [&](const int i) {
-    return mmq_nt_codes_addr<kCodeBytes>((uintptr_t)xt + (uintptr_t)((int64_t)i * stride), header, kb0) & ~kLow;
+  // the code bytes of the rows from first_row on, kCodeRows rows a warp
+  constexpr int kCodeRows = kWarpSize / Stage::kCodeVecs;
+  const auto copy_codes = [&](const int first_row) {
+    const int i = first_row + x / Stage::kCodeVecs;
+    const int t = x % Stage::kCodeVecs;
+    if (x < kCodeRows * Stage::kCodeVecs && i <= last) {
+      const uintptr_t from = mmq_nt_codes_addr<kCodeBytes>(row_of(i), header, kb0) & ~kLow;
+      mmq_staged_cp_async_16(stage + i * Stage::kRowBytes + kStVecBytes * t, (const void*)(from + kStVecBytes * t));
+    }
   };
-  const auto high_of = [&](const int i) {
-    return mmq_nt_high_addr<kCodeBytes>((uintptr_t)xt + (uintptr_t)((int64_t)i * stride), header, blocks, kb0);
+  // the scale bytes of the 32 rows from first_row on, where a vector of them starts
+  const auto copy_scales = [&](const int first_row) {
+    const int i = first_row + x;
+    const uintptr_t at = row_of(i) + 4 + 2 * kb0;
+    if (i <= last && (kb0 == 0 || (at & kLow) < 2)) {
+      mmq_staged_cp_async_16(scale_slots + i * kNtScaleSlotBytes + (at & kStVecBytes), (const void*)(at & ~kLow));
+    }
   };
 
-  {
-    const int i = tid / 4;
-    if (!need_check || i <= i_max) {
-      char* slot = stage + i * Stage::kRowBytes;
-      const int t = tid % 4;
-      const uintptr_t codes = codes_of(i);
-      // turn 1: vectors 0 .. 3 of the code bytes
-      mmq_staged_cp_async_16(slot + kStVecBytes * t, (const void*)(codes + kStVecBytes * t));
-      // turn 2: vectors 4 .. 7 of the row's ten
-      uintptr_t from = codes + kStVecBytes * (4 + t);
-      if constexpr (Stage::kPlanes) {
-        static_assert(!Stage::kPlanes || Stage::kCodeVecs == 5, "one of code bytes, three of the high planes");
-        from = t == 0 ? from : (high_of(i) & ~kLow) + kStVecBytes * (t - 1);
+  if constexpr (Stage::kPlanes) {
+    // the bytes of the high planes: vectors 0 .. 2, and the last one where the region reaches it
+    constexpr int kSure = Stage::kHighVecs - 1;
+    constexpr int kHighRows = kWarpSize / kSure;
+    const auto copy_high = [&](const int first_row) {
+      const int i = first_row + x / kSure;
+      const int t = x % kSure;
+      if (x < kHighRows * kSure && i <= last) {
+        const uintptr_t from = mmq_nt_high_addr<kCodeBytes>(row_of(i), header, blocks, kb0) & ~kLow;
+        mmq_staged_cp_async_16(
+            stage + i * Stage::kRowBytes + kStVecBytes * (Stage::kCodeVecs + t), (const void*)(from + kStVecBytes * t));
       }
-      mmq_staged_cp_async_16(slot + kStVecBytes * (4 + t), (const void*)from);
-    }
-  }
-  if (tid < 2 * kMmqY) {
-    const int i = tid / 2;
-    if (!need_check || i <= i_max) {
-      char* slot = stage + i * Stage::kRowBytes;
-      if (tid % 2 == 0) {
-        // turn 3: vector 8, the last of the code bytes or of the bytes of the high planes
-        if constexpr (Stage::kPlanes) {
-          const uintptr_t high = high_of(i);
-          if (kStVecBytes * (Stage::kHighVecs - 1) < (int)(high & kLow) + Stage::kHighStep + Stage::kHighBefore) {
-            mmq_staged_cp_async_16(
-                slot + kStVecBytes * 8, (const void*)((high & ~kLow) + kStVecBytes * (Stage::kHighVecs - 1)));
-          }
-        } else {
-          mmq_staged_cp_async_16(slot + kStVecBytes * 8, (const void*)(codes_of(i) + kStVecBytes * 8));
-        }
-      } else {
-        // and vector 9, the one that holds the two scale bytes
-        const uintptr_t scales = (uintptr_t)xt + (uintptr_t)((int64_t)i * stride) + 4 + 2 * kb0;
-        mmq_staged_cp_async_16(slot + kStVecBytes * 9, (const void*)(scales & ~kLow));
+    };
+    const auto copy_high_last = [&](const int first_row) {
+      const int i = first_row + x;
+      const uintptr_t from = mmq_nt_high_addr<kCodeBytes>(row_of(i), header, blocks, kb0);
+      if (i <= last && kStVecBytes * kSure < (int)(from & kLow) + Stage::kHighStep + Stage::kHighBefore) {
+        mmq_staged_cp_async_16(
+            stage + i * Stage::kRowBytes + kStVecBytes * (Stage::kCodeVecs + kSure),
+            (const void*)((from & ~kLow) + kStVecBytes * kSure));
       }
+    };
+    static_assert(22 * kCodeRows >= kMmqY && 13 * kHighRows >= kMmqY, "22 warps of code bytes, 13 of high planes");
+    copy_codes(kCodeRows * warp);
+    if (warp < 6) {
+      copy_codes(kCodeRows * (16 + warp));
+    } else {
+      copy_high(kHighRows * (warp - 6));
     }
+    if (warp < 3) {
+      copy_high(kHighRows * (10 + warp));
+    } else if (warp < 7) {
+      copy_high_last(kWarpSize * (warp - 3));
+    } else if (warp < 11) {
+      copy_scales(kWarpSize * (warp - 7));
+    }
+    mmq_nt_stage_prefetch<Stage::kStep, 2, need_check>(xt, header, kb0, i_max, stride);
+    mmq_nt_stage_prefetch<Stage::kHighStep, 1, need_check>(xt, header + 32 * blocks, kb0, i_max, stride);
+  } else {
+    static_assert(43 * kCodeRows >= kMmqY, "43 warps of code bytes");
+    copy_codes(kCodeRows * warp);
+    copy_codes(kCodeRows * (16 + warp));
+    if (warp < 11) {
+      copy_codes(kCodeRows * (32 + warp));
+    } else if (warp < 15) {
+      copy_scales(kWarpSize * (warp - 11));
+    }
+    mmq_nt_stage_prefetch<Stage::kStep, 4, need_check>(xt, header, kb0, i_max, stride);
   }
 }
 
@@ -158,6 +219,7 @@ static __device__ __forceinline__ void mmq_nt_stage_unpack(
     const gguf::nt::Tables<kCodeBytes>& tables,
     const char* __restrict__ xt,
     const char* __restrict__ stage,
+    const char* __restrict__ scale_slots,
     const float* __restrict__ row_scale,
     int* __restrict__ x_tile,
     const int kb0,
@@ -191,19 +253,18 @@ static __device__ __forceinline__ void mmq_nt_stage_unpack(
     // a block's code words (IQ3_NT: of its low plane), four quarters of a thread each
     constexpr int kBlockWords = Stage::kStep / 8;
     StVec16 even, odd;
-    nt::decode_quarter<kCodeBytes>(
-        tables,
+    const auto bytes = nt::load_quarter<kCodeBytes>(
         (const uint32_t*)codes + kBlockWords * half + kBlockWords / 4 * quarter,
         (const uint8_t*)high + 16 * half,
         quarter,
-        first,
-        even.w,
-        odd.w);
+        first);
+    nt::decode_quarter<kCodeBytes>(tables, bytes, even.w, odd.w);
     int* qs = x_tile + i * kTileXK_Q8_0 + 32 * half + 4 * quarter;
     *(StVec16*)qs = even;
     *(StVec16*)(qs + 16) = odd;
 
-    const uint8_t* scales = (const uint8_t*)(slot + kStVecBytes * (Stage::kRowVecs - 1) + ((row + 4 + 2 * kb0) & kLow));
+    const uint8_t* scales =
+        (const uint8_t*)(scale_slots + i * kNtScaleSlotBytes + ((row + 4 + 2 * kb0) & (kNtScaleSlotBytes - 1)));
     x_df[i * kTileXK_Q8_0 + kqsx] = __fmul_rn(row_scale[i], nt::q255_of(scales[half]));
   }
 }
@@ -248,7 +309,9 @@ static __device__ __forceinline__ void mmq_nt_stage_begin(
   }
   static_assert(4 * kColumns <= kStThreads, "an activation a thread");
   if (tid < 4 * kColumns) {
-    acts[tid] = mmq_nt_activation(y, nrows_y, ids_src[tid / 4], first.column(tid % 4));
+    // (first.column(tid % 4), without an index into its words)
+    const uint32_t pair = tid % 4 < 2 ? first.w[0] : first.w[1];
+    acts[tid] = mmq_nt_activation(y, nrows_y, ids_src[tid / 4], (pair >> (16 * (tid % 2))) & 0xffffu);
   }
   __syncthreads();
 
@@ -295,6 +358,7 @@ static __device__ __forceinline__ void mmq_nt_stage_block(
     const int* __restrict__ ids_src,
     const float* __restrict__ row_scale,
     char* __restrict__ stage,
+    char* __restrict__ scale_slots,
     int* __restrict__ tile_y,
     int* __restrict__ tile_x,
     scalar_t* __restrict__ out,
@@ -318,7 +382,7 @@ static __device__ __forceinline__ void mmq_nt_stage_block(
   if constexpr (kGroups <= kWide / (2 * kWideGroup)) {
     // At most half the columns in use: the activations travel one tile ahead with the packed rows.
     constexpr int kHalfWords = (kWide / 2) * kTileYK;
-    mmq_nt_stage_copy_x<kCodeBytes, need_check>(xt, stage, 0, tile_x_max_i, stride_row_x, header, blocks);
+    mmq_nt_stage_copy_x<kCodeBytes, need_check>(xt, stage, scale_slots, 0, tile_x_max_i, stride_row_x, header, blocks);
     mmq_staged_copy_y<kGroups>(y, ids_src, tile_y, 0, nrows_y, kHalfWords);
     mmq_staged_cp_async_commit();
     mmq_nt_stage_begin<kCodeBytes, kGroups, need_check>(
@@ -334,13 +398,13 @@ static __device__ __forceinline__ void mmq_nt_stage_block(
         // the next tile, into the buffers the previous one left
         const int other = (kb0 + 1) & 1;
         mmq_nt_stage_copy_x<kCodeBytes, need_check>(
-            xt, stage + other * kStageBytes, kb0 + 1, tile_x_max_i, stride_row_x, header, blocks);
+            xt, stage + other * kStageBytes, scale_slots, kb0 + 1, tile_x_max_i, stride_row_x, header, blocks);
         mmq_staged_copy_y<kGroups>(y, ids_src, tile_y + other * 2 * kHalfWords, kb0 + 1, nrows_y, kHalfWords);
         mmq_staged_cp_async_commit();
       }
 
       mmq_nt_stage_unpack<kCodeBytes, need_check>(
-          tables, xt, cur, row_scale, tile_x, kb0, tile_x_max_i, stride_row_x, header, blocks);
+          tables, xt, cur, scale_slots, row_scale, tile_x, kb0, tile_x_max_i, stride_row_x, header, blocks);
 
       __syncthreads();
 
@@ -356,7 +420,7 @@ static __device__ __forceinline__ void mmq_nt_stage_block(
   } else {
     StVec16 regs_y[mmq_staged_y_regs<kGroups>()];
 
-    mmq_nt_stage_copy_x<kCodeBytes, need_check>(xt, stage, 0, tile_x_max_i, stride_row_x, header, blocks);
+    mmq_nt_stage_copy_x<kCodeBytes, need_check>(xt, stage, scale_slots, 0, tile_x_max_i, stride_row_x, header, blocks);
     mmq_staged_cp_async_commit();
     mmq_staged_fetch_y<kGroups>(y, ids_src, regs_y, 0, nrows_y);
     mmq_nt_stage_begin<kCodeBytes, kGroups, need_check>(
@@ -371,13 +435,20 @@ static __device__ __forceinline__ void mmq_nt_stage_block(
       if (kb0 + 1 < steps) {
         // the next tile's packed rows, and its activations into registers (stored after the products)
         mmq_nt_stage_copy_x<kCodeBytes, need_check>(
-            xt, stage + ((kb0 + 1) & 1) * kStageBytes, kb0 + 1, tile_x_max_i, stride_row_x, header, blocks);
+            xt,
+            stage + ((kb0 + 1) & 1) * kStageBytes,
+            scale_slots,
+            kb0 + 1,
+            tile_x_max_i,
+            stride_row_x,
+            header,
+            blocks);
         mmq_staged_cp_async_commit();
         mmq_staged_fetch_y<kGroups>(y, ids_src, regs_y, kb0 + 1, nrows_y);
       }
 
       mmq_nt_stage_unpack<kCodeBytes, need_check>(
-          tables, xt, cur, row_scale, tile_x, kb0, tile_x_max_i, stride_row_x, header, blocks);
+          tables, xt, cur, scale_slots, row_scale, tile_x, kb0, tile_x_max_i, stride_row_x, header, blocks);
 
       __syncthreads();
 
@@ -440,7 +511,8 @@ static __device__ __forceinline__ void mmq_nt_stage_cta(
   int* ids_dst = shared;
   int* ids_src = ids_dst + kWide;
   float* row_scale = (float*)(ids_src + kWide);
-  char* stage = (char*)(row_scale + kMmqY);
+  char* scale_slots = (char*)(row_scale + kMmqY);
+  char* stage = scale_slots + kMmqY * kNtScaleSlotBytes;
   int* tile_y = (int*)(stage + 2 * 4 * MmqNtStage<kCodeBytes>::kStageWords);
   int* tile_x = tile_y + 2 * kWide * kTileYK;
 
@@ -488,6 +560,7 @@ static __device__ __forceinline__ void mmq_nt_stage_cta(
           ids_src,                                                    \
           row_scale,                                                  \
           stage,                                                      \
+          scale_slots,                                                \
           tile_y,                                                     \
           tile_x,                                                     \
           out,                                                        \

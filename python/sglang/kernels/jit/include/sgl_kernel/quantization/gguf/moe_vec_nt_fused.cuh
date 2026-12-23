@@ -14,8 +14,9 @@
 // blocks: the row's trailer, then the activations the trailer names, two reads one after the other
 // behind a loop that is itself 3 (2,304 values) to 5 (5,120 values) reads deep. Here the trailer is
 // asked for with the first blocks and the activations with the second ones, so both have come when
-// the sum needs them. The decode is nt_decode.cuh's: the same values in fewer instructions, once
-// for the routes of a CTA.
+// the sum needs them, and a turn of the loop asks for the row's bytes of the next one before its own
+// work. The decode is nt_decode.cuh's: the same values in fewer instructions, once for the routes of
+// a CTA.
 // JIT-only: the AOT build does not include this file.
 #pragma once
 
@@ -65,26 +66,39 @@ struct MoeVecNtCursor {
   }
 };
 
-// The thread's values at the cursor for kN routes: vec_dot_nt_q8_1 (moe_vec_nt.cuh) with the codes
-// decoded once. d: the row's float; y[r]: the route's Q8_1 block of the thread's first values
-// (columns 16 * quarter .. + 15 of the block; its other values are 64 columns further).
+// What the thread reads of the row at the cursor.
+template <int kCodeBytes>
+struct MoeVecNtBytes {
+  nt::Quarter<kCodeBytes> codes;
+  uint32_t scale;
+};
+
+template <int kCodeBytes>
+static __device__ __forceinline__ MoeVecNtBytes<kCodeBytes>
+moe_vec_nt_load(const MoeVecNtCursor<kCodeBytes>& at, const bool first) {
+  return {nt::load_quarter<kCodeBytes>(at.low, at.high, at.quarter, first), *at.scale};
+}
+
+// The thread's values for kN routes: vec_dot_nt_q8_1 (moe_vec_nt.cuh) with the codes decoded once.
+// d: the row's float; y[r]: the route's Q8_1 block of the thread's first values (columns
+// 16 * quarter .. + 15 of the block; its other values are 64 columns further).
 template <int kCodeBytes, int kN>
 static __device__ __forceinline__ void moe_vec_nt_add(
     const nt::Tables<kCodeBytes>& tables,
-    const MoeVecNtCursor<kCodeBytes>& at,
-    const bool first,
+    const MoeVecNtBytes<kCodeBytes>& bytes,
+    const int quarter,
     const float d,
     const block_q8_1* const* y,
     float* tmp) {
   uint32_t even[4], odd[4];
-  nt::decode_quarter<kCodeBytes>(tables, at.low, at.high, at.quarter, first, even, odd);
-  const float s = __fmul_rn(d, nt::q255_of(*at.scale));
+  nt::decode_quarter<kCodeBytes>(tables, bytes.codes, even, odd);
+  const float s = __fmul_rn(d, nt::q255_of(bytes.scale));
 #pragma unroll
   for (int r = 0; r < kN; ++r) {
     const block_q8_1* ya = y[r];
     const block_q8_1* yb = ya + 2;
-    const int32_t* qa = (const int*)ya->qs + 4 * (at.quarter % 2);
-    const int32_t* qb = (const int*)yb->qs + 4 * (at.quarter % 2);
+    const int32_t* qa = (const int*)ya->qs + 4 * (quarter % 2);
+    const int32_t* qb = (const int*)yb->qs + 4 * (quarter % 2);
     int sa = 0, sb = 0;
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
@@ -131,8 +145,20 @@ static __device__ __forceinline__ void moe_vec_nt_routes(
     y[r] = y0[r] + 4 * (threadIdx.x / 4) + at.quarter / 2;
     tmp[r] = 0.0f;
   }
+  // The row's bytes are asked for one turn of the loop ahead: they come from memory, and a warp that
+  // waits for them has the decode of the ones before to do.
+  const int quarter = at.quarter;
+  int left = at.left;
+  MoeVecNtBytes<kCodeBytes> now{}, coming{};
+  if (left > 0) {
+    now = moe_vec_nt_load(at, threadIdx.x / 4 == 0);
+  }
+  at.next();
   if (at.left > 0) {
-    moe_vec_nt_add<kCodeBytes, kN>(tables, at, threadIdx.x / 4 == 0, d, y, tmp);
+    coming = moe_vec_nt_load(at, false);
+  }
+  if (left > 0) {
+    moe_vec_nt_add<kCodeBytes, kN>(tables, now, quarter, d, y, tmp);
   }
 
   float activation[kN];
@@ -142,12 +168,17 @@ static __device__ __forceinline__ void moe_vec_nt_routes(
     activation[r] = __fmul_rn(__low2float(b->ds), (float)b->qs[column & 31]);
   }
 
-  for (at.next(); at.left > 0; at.next()) {
+  while (at.left > 0) {
+    now = coming;
+    at.next();
+    if (at.left > 0) {
+      coming = moe_vec_nt_load(at, false);
+    }
 #pragma unroll
     for (int r = 0; r < kN; ++r) {
       y[r] += Cursor::kStride * (QK_K / QK8_1);
     }
-    moe_vec_nt_add<kCodeBytes, kN>(tables, at, false, d, y, tmp);
+    moe_vec_nt_add<kCodeBytes, kN>(tables, now, quarter, d, y, tmp);
   }
 
   const bool exact = threadIdx.x < nt::kExactColumns && (bits & 0x7fffu) != 0;

@@ -6,12 +6,14 @@
 // tier (moe_vec_nt_fused.cuh, gguf_mma/mmq_nt_staged.cuh): the values of nt_codes.cuh's functions
 // in fewer instructions. A thread of the vector kernels spends most of its time in them.
 //   - The scale byte's q / 255 is computed, not looked up: no load depends on another load.
+//   - A quarter's bytes are read apart from their decode (load_quarter, decode_quarter): the vector
+//     kernels ask for the next ones before they work on these.
 //   - The words of a type's tables stay in registers (Tables): as constants the compiler moves one
 //     into a register before every table permute.
 //   - IQ3_NT: the third bits of a word's symbols are spread to their nibbles together with the
 //     shift to their place, of the word before only the two last symbols are made, and a table
 //     index is not masked again.
-// The loop of IQ3_NT's one-route kernel is 240 instructions in place of 292.
+// The loop of IQ3_NT's one-route kernel is 252 instructions in place of 292.
 // JIT-only: the AOT build does not include this file.
 #pragma once
 
@@ -29,6 +31,11 @@ static __device__ __forceinline__ float q255_of(const uint32_t q) {
   const float f = static_cast<float>(q);
   const float r = __fmul_rn(f, inverse);
   return __fmaf_rn(__fmaf_rn(-r, 255.0f, f), inverse, r);
+}
+
+// Ask the second-level cache for the 64 bytes of memory at p. No value depends on it.
+static __device__ __forceinline__ void prefetch_l2(const void* p) {
+  asm volatile("prefetch.global.L2 [%0];" : : "l"(p));
 }
 
 // The tables of the type of kCodeBytes code bytes a block (nt_codes.cuh SGLANG_NT4_TABLES and
@@ -128,48 +135,77 @@ static __device__ __forceinline__ uint32_t symbols3_last(const uint32_t w, const
   return (w & 0x33000000u) | ((h << 20) & 0x04000000u) | ((h << 23) & 0x40000000u);
 }
 
-// labels3_quarter / labels4_quarter (nt_codes.cuh), the thread's place given by addresses: the 32
-// values of quarter `quarter` of a block. low: its first code word of the quarter (the word before
-// it is the one before in the row's stream); high: IQ3_NT's 16 high-plane bytes of the block (the
-// 9 bytes before them are read too). first: the block is the row's first one, whose stream starts
-// from the state in the word before `low`.
+// The packed bytes of the 32 values a thread takes of a block, read but not decoded: a loop can ask
+// for the next ones before it works on these.
 template <int kCodeBytes>
-static __device__ __forceinline__ void decode_quarter(
-    const Tables<kCodeBytes>& tables,
-    const uint32_t* __restrict__ low,
-    const uint8_t* __restrict__ high,
-    const int quarter,
-    const bool first,
-    uint32_t* even,
-    uint32_t* odd) {
+struct Quarter;
+
+// IQ4_NT: the word before and the quarter's four code words.
+template <>
+struct Quarter<64> {
+  uint32_t w[5];
+};
+
+// IQ3_NT: the word of the low plane before and the quarter's two, the high-plane bytes of the
+// symbols before the quarter and of its own, by parity.
+template <>
+struct Quarter<48> {
+  uint32_t w[3];
+  uint32_t before[2];
+  uint32_t high[2];
+};
+
+// Read quarter `quarter` of a block. low: its first code word of the quarter (the word before it is
+// the one before in the row's stream); high: IQ3_NT's 16 high-plane bytes of the block (the 9 bytes
+// before them are read too). first: the block is the row's first one, whose stream starts from the
+// state in the word before `low`.
+template <int kCodeBytes>
+static __device__ __forceinline__ Quarter<kCodeBytes>
+load_quarter(const uint32_t* __restrict__ low, const uint8_t* __restrict__ high, const int quarter, const bool first) {
+  Quarter<kCodeBytes> q;
   if constexpr (kCodeBytes == 64) {
-    uint32_t prev = low[-1];
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      const uint32_t cur = low[m];
-      decode4(tables, prev, cur, even[m], odd[m]);
-      prev = cur;
+    for (int m = 0; m < 5; ++m) {
+      q.w[m] = low[m - 1];
     }
   } else {
     static_assert(kCodeBytes == 48, "IQ4_NT has 64 code bytes a block, IQ3_NT 48");
-    const int w0 = 2 * quarter;
-    // the high-plane bytes of the symbols before the quarter: the block's own, or the last ones of
-    // the block before (of each parity's 8 bytes)
-    const uint32_t before = low[-1];
-    uint32_t b0 = high[w0 ? w0 - 1 : -9];
-    uint32_t b1 = high[w0 ? w0 + 7 : -1];
-    if (first && w0 == 0) {
-      const uint32_t state = before >> 16;  // the start state (nt_codes.cuh), zeros for a whole row
-      b0 = (state & 3u) << 6;
-      b1 = (state & 0xcu) << 4;
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+      q.w[m] = low[m - 1];
     }
-    uint32_t p0 = symbols3_last(before, b0);
-    uint32_t p1 = symbols3_last(before >> 2, b1);
-    const uint32_t h0 = *(const uint16_t*)(high + w0);
-    const uint32_t h1 = *(const uint16_t*)(high + 8 + w0);
-    const uint32_t wa = low[0], wb = low[1];
+    // the block's own bytes, or for its first quarter the last ones of the block before (each parity
+    // has 8 bytes of a block)
+    const int w0 = 2 * quarter;
+    q.before[0] = high[w0 ? w0 - 1 : -9];
+    q.before[1] = high[w0 ? w0 + 7 : -1];
+    if (first && w0 == 0) {
+      const uint32_t state = q.w[0] >> 16;  // the start state (nt_codes.cuh), zeros for a whole row
+      q.before[0] = (state & 3u) << 6;
+      q.before[1] = (state & 0xcu) << 4;
+    }
+    q.high[0] = *(const uint16_t*)(high + w0);
+    q.high[1] = *(const uint16_t*)(high + 8 + w0);
+  }
+  return q;
+}
+
+// labels3_quarter / labels4_quarter (nt_codes.cuh): the int8 values of a quarter. even[m]: columns
+// 16 * quarter + 4 * m .. + 3 of the block, odd[m]: the columns 64 further.
+template <int kCodeBytes>
+static __device__ __forceinline__ void
+decode_quarter(const Tables<kCodeBytes>& tables, const Quarter<kCodeBytes>& q, uint32_t* even, uint32_t* odd) {
+  if constexpr (kCodeBytes == 64) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      decode4(tables, q.w[m], q.w[m + 1], even[m], odd[m]);
+    }
+  } else {
+    uint32_t p0 = symbols3_last(q.w[0], q.before[0]);
+    uint32_t p1 = symbols3_last(q.w[0] >> 2, q.before[1]);
     const uint32_t s[2][2] = {
-        {symbols3<0>(wa, h0), symbols3<0>(wa >> 2, h1)}, {symbols3<1>(wb, h0), symbols3<1>(wb >> 2, h1)}};
+        {symbols3<0>(q.w[1], q.high[0]), symbols3<0>(q.w[1] >> 2, q.high[1])},
+        {symbols3<1>(q.w[2], q.high[0]), symbols3<1>(q.w[2] >> 2, q.high[1])}};
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
       const uint32_t s0 = s[m][0], s1 = s[m][1];
