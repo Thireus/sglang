@@ -140,6 +140,8 @@ class TestFitqFormat(CustomTestCase):
             refused("expert 1: the unit", put(1, at.header + 4, value, torch.float32))
         for value in (0.0, nan, inf):
             refused("expert 0: a row scale", put(0, at.scales + 6, value, torch.half))
+        # a number, but the product the kernels multiply with is zero
+        refused("expert 1: a row scale", put(1, at.header + 4, 1e-44, torch.float32))
         refused("expert 1: a row sum", put(1, at.sums + 4 * 200, 5, torch.int32))
 
         def flip(flat):
