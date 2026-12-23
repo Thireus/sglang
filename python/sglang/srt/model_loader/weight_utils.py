@@ -1773,13 +1773,14 @@ def multi_thread_pt_weights_iterator(
 
 
 def get_gguf_extra_tensor_names(
-    gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
+    gguf_file: str, gguf_to_hf_name_map: Dict[str, str], tensor_infos=None
 ) -> List[str]:
     from sglang.srt.model_loader.gguf_ik import open_gguf
 
-    source = open_gguf(gguf_file)
+    if tensor_infos is None:
+        tensor_infos = open_gguf(gguf_file).tensor_infos()
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = set([tensor.name for tensor in source.tensor_infos()])
+    exact_gguf_keys = set([tensor.name for tensor in tensor_infos])
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 
@@ -1799,9 +1800,23 @@ def gguf_quant_weights_iterator(
 
     import gguf
 
-    from sglang.srt.model_loader.gguf_ik import open_gguf, served_tensor, served_type
+    from sglang.srt.model_loader.gguf_ik import (
+        companion_names,
+        open_gguf,
+        served_tensor,
+        served_type,
+    )
 
     source = open_gguf(gguf_file)
+    # the exact-column companions of IQ4_NT / IQ3_NT tensors (found in the first
+    # pass), appended to their rows in the second
+    companions = {}
+
+    def exact(tensor):
+        cols, vals = companion_names(tensor.name)
+        if cols in companions or vals in companions:
+            return companions.get(cols), companions.get(vals)
+        return None
 
     # MoE expert weight name patterns
     MOE_WEIGHT_PATTERNS = {
@@ -1813,6 +1828,8 @@ def gguf_quant_weights_iterator(
     # First pass: yield weight types
     for tensor in source.tensors():
         tensor_name = tensor.name
+        if tensor_name.endswith((".nt_cols", ".nt_vals")):
+            companions[tensor_name] = tensor
 
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
@@ -1867,7 +1884,7 @@ def gguf_quant_weights_iterator(
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
 
                 if hf_weight_name:
-                    weight_type, weight = served_tensor(tensor)
+                    weight_type, weight = served_tensor(tensor, exact(tensor))
                     # Packed format: [num_experts, ...]
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
@@ -1882,7 +1899,7 @@ def gguf_quant_weights_iterator(
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
-            weight_type, weight = served_tensor(tensor)
+            weight_type, weight = served_tensor(tensor, exact(tensor))
 
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")

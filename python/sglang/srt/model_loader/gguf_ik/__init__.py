@@ -7,20 +7,23 @@
 * ``repack`` - ``undo_repack``: ``_R4`` / ``_R8`` / ``_R16`` rows back to the base type.
 * ``rowgroups`` - ``split_row_groups``: the three types stored as interleaved
   row groups that are not repacks, regrouped into self-contained rows.
+* ``nt`` - ``with_exact_columns``: the rows of IQ4_NT / IQ3_NT with their
+  exact-column companions appended.
 
 ``served_type`` / ``served_tensor`` are what the GGUF model loader calls: a
 classic tensor passes through untouched, a repack is restored to its base
-type, IQ1_S_R4 / IQ1_M_R4 / Q8_K_R8 rows are regrouped, and a type the GGUF
-model path cannot serve is refused with a message naming the tensor, the type
-and the reason.
+type, IQ1_S_R4 / IQ1_M_R4 / Q8_K_R8 rows are regrouped, IQ4_NT / IQ3_NT rows get
+their exact columns appended, and a type the GGUF model path cannot serve is
+refused with a message naming the tensor, the type and the reason.
 """
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 
+from sglang.srt.model_loader.gguf_ik.nt import companion_names, with_exact_columns
 from sglang.srt.model_loader.gguf_ik.reader import (
     IkGGUFReader,
     TensorInfo,
@@ -37,6 +40,7 @@ from sglang.srt.model_loader.gguf_ik.split import (
 )
 from sglang.srt.model_loader.gguf_ik.types import (
     IK_SOURCE,
+    NT_TYPES,
     QK_K,
     REPACKS,
     ROW_GROUPS,
@@ -54,6 +58,7 @@ __all__ = [
     "GGUFSplitError",
     "IkGGUFReader",
     "TensorInfo",
+    "companion_names",
     "open_gguf",
     "served_tensor",
     "served_type",
@@ -96,12 +101,20 @@ def served_type(tensor):
     return st
 
 
-def served_tensor(tensor) -> Tuple[object, np.ndarray]:
-    """(type, data) of a ReaderTensor as the GGUF model path loads it."""
+def served_tensor(tensor, exact: Optional[Tuple] = None) -> Tuple[object, np.ndarray]:
+    """(type, data) of a ReaderTensor as the GGUF model path loads it.
+
+    ``exact`` is the (cols, vals) pair of companion ReaderTensors of an IQ4_NT /
+    IQ3_NT tensor (``companion_names``), or None when the file has none.
+    """
     t = tensor.tensor_type
     if not is_ik_type(t):
         return t, tensor.data
     st = served_type(tensor)
+    if t.name in NT_TYPES:
+        return st, with_exact_columns(
+            t, tensor.name, tensor.data, *(exact or (None, None))
+        )
     if t.name in REPACKS:
         _base, data = undo_repack(t, tensor.data)
         return st, data
