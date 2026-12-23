@@ -297,12 +297,13 @@ def fitq_moe_swiglu_rows(
 
 def _vec_shape(k: int) -> Tuple[int, int]:
     """(warps a pair of tile rows, warps a block) of the vector launches for ``k``
-    columns: K / 256 steps shared by the warps of a pair."""
+    columns: K / 256 steps shared by the warps of a pair. The pairs of a block divide the
+    four pairs of a row block, so a block of one warp a pair has four warps."""
     steps = k // 256
     if steps % 3 == 0:
         return 3, 6
     split = 4 if steps % 4 == 0 else 2 if steps % 2 == 0 else 1
-    return split, 8
+    return split, 8 if split > 1 else 4
 
 
 def _other_args(others: Optional[OtherExperts], rows, routes, device, out):

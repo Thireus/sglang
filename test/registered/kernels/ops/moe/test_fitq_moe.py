@@ -192,6 +192,25 @@ class TestFitqMoe(CustomTestCase):
                 self.assertTrue(bool((out[~mine] == SENTINEL).all()))
 
     @torch.inference_mode()
+    def test_vector_projections_of_other_widths(self):
+        """An odd number of 256-column steps: one warp a pair of tile rows."""
+        for k, n in ((256, 512), (1280, 768), (1792, 256)):
+            signs = torch.rand(k, generator=self.gen, device="cuda") < 0.5
+            weight = ref.random_matrices(EXPERTS, n, k, self.gen, signs)
+            x = self._x(9, k)
+            want = ref.activations(x, signs)
+            act, _ = op.fitq_moe_input_rows(x, weight, matrices=1)
+            self._same_rows(act, want)
+            ids = self._ids(9)
+            mine = self._mine(ids)
+            expected, _ = self._expected(want, ids, weight, 1, TOP_K)
+            got, _ = op.fitq_moe_vec(act, weight, ids.view(-1), TOP_K, 1, LO)
+            self.assertTrue(torch.equal(got[mine], expected[mine]), k)
+            aligned = moe_align_block_size(ids, 4, SLOTS, pad_expert_ids=True)
+            got, _ = op.fitq_moe_vec_multi(act, weight, *aligned, TOP_K, 1, LO)
+            self.assertTrue(torch.equal(got[mine], expected[mine]), k)
+
+    @torch.inference_mode()
     def test_tensor_core_projection(self):
         for weight, matrices, k in ((self.w13, 2, HIDDEN), (self.w2, 1, INTER)):
             top_k = TOP_K if matrices == 2 else 1
