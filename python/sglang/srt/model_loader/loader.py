@@ -3430,6 +3430,7 @@ class GGUFModelLoader(BaseModelLoader):
         gguf_to_hf_name_map: Dict[str, str],
         model_config: Optional[ModelConfig] = None,
         transform=None,
+        matrices=None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         from sglang.srt.model_loader.gguf_name_maps import (
             apply_gguf_weight_transform,
@@ -3437,6 +3438,8 @@ class GGUFModelLoader(BaseModelLoader):
         )
 
         weights = gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map)
+        if matrices is not None:
+            weights = matrices.hand_over(weights)
         # Some architectures need the *values* converted, not just renamed:
         # llama.cpp may store a tensor in a different head order or a different
         # value domain from the HF checkpoint it was converted from.
@@ -3460,6 +3463,9 @@ class GGUFModelLoader(BaseModelLoader):
             is_plain_dflash_gguf,
             plain_dflash_gguf_weights,
         )
+        from sglang.srt.layers.quantization.gguf import GGUFConfig
+        from sglang.srt.layers.quantization.gguf_dense import GGUFFileMatrices
+        from sglang.srt.model_loader.gguf_ik import open_gguf
 
         local_model_path = self._prepare_weights(model_config.model_path)
         plain_dflash = model_config.hf_config.architectures == [
@@ -3467,12 +3473,22 @@ class GGUFModelLoader(BaseModelLoader):
         ] and is_plain_dflash_gguf(local_model_path)
         if not plain_dflash:
             gguf_weights_map = self._get_gguf_weights_map(model_config)
+            tensor_infos = open_gguf(local_model_path).tensor_infos()
             # we can only know if tie word embeddings after mapping weights
             if "lm_head.weight" in get_gguf_extra_tensor_names(
-                local_model_path, gguf_weights_map
+                local_model_path, gguf_weights_map, tensor_infos
             ):
                 model_config.hf_config.update({"tie_word_embeddings": True})
             quant_config = self.model_quant_config(model_config)
+            # the layers of the file's unquantised matrices are built dense
+            matrices = None
+            if isinstance(quant_config, GGUFConfig):
+                model_class, _ = get_model_architecture(model_config)
+                matrices = quant_config.file_matrices = GGUFFileMatrices(
+                    tensor_infos,
+                    gguf_weights_map,
+                    getattr(model_class, "packed_modules_mapping", None),
+                )
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
@@ -3495,7 +3511,11 @@ class GGUFModelLoader(BaseModelLoader):
                 _load_validated_weights(
                     model,
                     self._get_weights_iterator(
-                        local_model_path, gguf_weights_map, model_config, transform
+                        local_model_path,
+                        gguf_weights_map,
+                        model_config,
+                        transform,
+                        matrices,
                     ),
                 )
             # A transform may leave work for the loaded layers (e.g. an input
