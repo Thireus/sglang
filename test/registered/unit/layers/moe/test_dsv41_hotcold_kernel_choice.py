@@ -37,6 +37,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.quantization import hotcold as hc
+from sglang.srt.model_loader.fitq import FITQ_TYPES
 from sglang.test import hotcold_fixture as fx
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kernels import gguf_moe_grouped_reference as gr
@@ -114,10 +115,12 @@ class TestColdKernelChoice(CustomTestCase):
         from sglang.kernels.ops.moe.gguf_moe_vec_multi import GGUF_MOE_VEC_MULTI_TYPES
 
         served = hc.COLD_PATH_TYPES["vecm"]
-        self.assertEqual(served, frozenset({2, 22, 138, 153, 156, 158, 171, 172}))
-        # IQ4_NT and IQ3_NT run the kernel of a list of tensors, with a list of one
+        self.assertEqual(served, frozenset({2, 22, 138, 153, 156, 158, 171, 172, 1020}))
+        # IQ4_NT and IQ3_NT run the kernel of a list of tensors, with a list of one, and
+        # FITQ's 2-bit code kernels of its own (kernels/ops/moe/fitq_moe.py)
         self.assertLessEqual(
-            served, frozenset(GGUF_MOE_VEC_MULTI_TYPES) | GGUF_MOE_VEC_FUSED_NT_TYPES
+            served - frozenset(FITQ_TYPES),
+            frozenset(GGUF_MOE_VEC_MULTI_TYPES) | GGUF_MOE_VEC_FUSED_NT_TYPES,
         )
         built = BUILT | served
         for qtype in sorted(served):
@@ -308,7 +311,10 @@ class TestColdKernelChoice(CustomTestCase):
         with _env(), patch.object(gguf_layer, "classic_mmq_types", lambda: mma):
             self.assertEqual(
                 hc._mmq_types(),
-                frozenset(GGUF_MOE_MMQ_TYPES) | GGUF_MOE_MMQ_NT_TYPES | set(classic),
+                frozenset(GGUF_MOE_MMQ_TYPES)
+                | GGUF_MOE_MMQ_NT_TYPES
+                | set(classic)
+                | set(FITQ_TYPES),
             )
 
     def test_the_ik_types_with_kernels_of_their_own(self):

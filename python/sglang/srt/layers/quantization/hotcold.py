@@ -37,9 +37,12 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
+from sglang.srt.model_loader import fitq
+from sglang.srt.model_loader.fitq import FITQ_TYPES
 from sglang.srt.model_loader.gguf_ik.types import GGUF_NATIVE_IDS, native_served_ids
 from sglang.srt.model_loader.hotcold_manifest import (
     COLD_NT_TYPES,
+    check_cold_fitq,
     check_cold_nt_rows,
     cold_row_bytes,
 )
@@ -93,6 +96,7 @@ def _mmq_types():
         frozenset(GGUF_MOE_MMQ_TYPES)
         | GGUF_MOE_MMQ_NT_TYPES
         | _classic_cold_mmq_types()
+        | frozenset(FITQ_TYPES)
     )
 
 
@@ -132,6 +136,10 @@ COLD_PATH_TYPES: Dict[str, frozenset] = {
 # for a list of tensors that has one: gguf_moe_vec_fused.py, gguf_moe_mmq_staged.py).
 COLD_PATH_TYPES["vecm"] |= frozenset(COLD_NT_TYPES)
 COLD_PATH_TYPES["staged"] |= frozenset(COLD_NT_TYPES)
+# FITQ's 2-bit code (model_loader/fitq.py): the same paths on kernels of its own
+# (kernels/ops/moe/fitq_moe.py). A layer that has it makes its call in hotcold_fitq.py.
+COLD_PATH_TYPES["vecm"] |= frozenset(FITQ_TYPES)
+COLD_PATH_TYPES["staged"] |= frozenset(FITQ_TYPES)
 
 
 def cold_path_serves(path: str, w13_type: int, w2_type: int) -> bool:
@@ -415,8 +423,16 @@ def _clamped_swiglu_reference(h: torch.Tensor, limit: Optional[float]) -> torch.
     return (gate * torch.sigmoid(gate) * up.float()).to(h.dtype)
 
 
-def dequantize_cold_rows(packed: torch.Tensor, ggml_type: int) -> torch.Tensor:
-    """float32 [..., K] from packed rows [..., row_bytes]; CPU, gguf-py types only."""
+def dequantize_cold_rows(
+    packed: torch.Tensor, ggml_type: int, matrices: int = 1
+) -> torch.Tensor:
+    """float32 [..., K] from packed rows [..., row_bytes]; CPU, gguf-py types and FITQ's
+    2-bit code, whose tensor holds ``matrices`` whole matrices an expert one after the
+    other (2: gate, up)."""
+    if int(ggml_type) in FITQ_TYPES:
+        experts, rows, size = packed.shape
+        whole = packed.detach().to("cpu").view(-1, rows // matrices, size)
+        return torch.stack([fitq.dequantize(m) for m in whole]).view(experts, rows, -1)
     import gguf
     import numpy as np
 
@@ -689,6 +705,8 @@ def _dequant_project(x, weight, ids, top_k, qtype, rows, tokens):
 
 
 def _mmq_block(qtype):
+    if int(qtype) in FITQ_TYPES:
+        return 16
     from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq_block_size
 
     return gguf_moe_mmq_block_size(qtype)
@@ -1138,6 +1156,25 @@ def cold_moe(
             return y
         out = _reference_weight_and_sum(y, topk_weights, cold_ids, tokens, top_k)
         return out if fold_into is None else fold_into.add_(out)
+    if w13_type in FITQ_TYPES:
+        from sglang.srt.layers.quantization.hotcold_fitq import fitq_cold_moe
+        from sglang.srt.model_loader.hotcold_manifest import ColdGroupSlots
+
+        only = ColdGroupSlots("fitq", w13_type, w2_type, 0, w13_qweight.shape[0])
+        return fitq_cold_moe(
+            x,
+            (only,),
+            ((w13_qweight, w2_qweight),),
+            topk_weights,
+            cold_ids,
+            swiglu_limit,
+            layer_id=layer_id,
+            collector=collector,
+            kernel=kernel,
+            fold_into=fold_into,
+            aligned=aligned,
+            rows_only=rows_only,
+        )
 
     ids = (
         cold_ids
@@ -1892,6 +1929,22 @@ def cold_moe_groups(
         use_kernels = x.is_cuda
     if use_kernels and tokens > 0:
         plans = select_cold_group_paths(tokens, groups, kernel, cold_ids.shape[1])
+        if plans is not None and any(g.w13_type in FITQ_TYPES for g in groups):
+            from sglang.srt.layers.quantization.hotcold_fitq import fitq_cold_moe
+
+            return fitq_cold_moe(
+                x,
+                groups,
+                weights,
+                topk_weights,
+                cold_ids,
+                swiglu_limit,
+                plans=plans,
+                layer_id=layer_id,
+                collector=collector,
+                fold_into=fold_into,
+                aligned=aligned,
+            )
         if plans is not None:
             ids = (
                 cold_ids
@@ -2090,6 +2143,10 @@ class ColdGGUFExperts(nn.Module):
                     f"non-empty slot ranges from 0, got {[(g.name, g.lo, g.hi) for g in groups]}"
                 )
             lo = g.hi
+        if sum(g.w13_type in FITQ_TYPES for g in groups) > 1:
+            raise ValueError(
+                f"hot/cold layer {self.layer_id}: one cold group at most in FITQ's 2-bit code"
+            )
         if lo != self.num_cold:
             raise ValueError(
                 f"hot/cold layer {self.layer_id}: the cold groups cover {lo} slots of "
@@ -2188,14 +2245,20 @@ class ColdGGUFExperts(nn.Module):
                 + ("" if group is None else f", cold group {group}")
             )
         ggml_type = w13_type if role == "w13" else w2_type
+        name = f"cold tensor {role} of layer {self.layer_id}" + (
+            "" if group is None else f", cold group {group}"
+        )
         if ggml_type in COLD_NT_TYPES:
             check_cold_nt_rows(
-                loaded,
-                self.hidden_size if role == "w13" else inter,
-                f"cold tensor {role} of layer {self.layer_id}"
-                + ("" if group is None else f", cold group {group}"),
+                loaded, self.hidden_size if role == "w13" else inter, name
             )
         target.copy_(loaded)
+        if ggml_type in FITQ_TYPES:
+            # on the parameter's device: every packed value is decoded once
+            other = None
+            if role == "w13" and loaded_of["w13"] == {0, 1}:
+                other = param.data[:, (1 - shard_id) * inter : (2 - shard_id) * inter]
+            check_cold_fitq(target, name, shared_signs=role == "w13", other=other)
         self._reference = None
 
     def check_kernels(self) -> None:
@@ -2203,6 +2266,9 @@ class ColdGGUFExperts(nn.Module):
         here instead of at the first request) and refuse a type they lack. A layer
         of several cold groups builds every group's."""
         if self.groups is not None:
+            if any(g.w13_type in FITQ_TYPES for g in self.groups):
+                self._check_fitq_kernels()
+                return
             for g, pair in zip(self.groups, self.group_weights()):
                 if not pair[0].is_cuda:
                     return
@@ -2213,12 +2279,35 @@ class ColdGGUFExperts(nn.Module):
             return
         if not self.w13_qweight.is_cuda:
             return
+        if self.w13_type in FITQ_TYPES:
+            self._check_fitq_kernels()
+            return
         self._check_kernels_of(
             self.w13_type,
             self.w2_type,
             self.num_cold,
             (self.w13_qweight, self.w2_qweight),
         )
+
+    def _check_fitq_kernels(self) -> None:
+        """check_kernels of a layer with experts in FITQ's 2-bit code: the kernels of
+        its own call, and those of each other group alone (the group loop's, and the
+        activation and sum launches they share)."""
+        from sglang.srt.layers.quantization.hotcold_fitq import build_kernels
+        from sglang.srt.model_loader.hotcold_manifest import ColdGroupSlots
+
+        if not self.group_weights()[0][0].is_cuda:
+            return
+        groups = self.groups or (
+            ColdGroupSlots("fitq", self.w13_type, self.w2_type, 0, self.num_cold),
+        )
+        for g, pair in zip(groups, self.group_weights()):
+            if g.w13_type not in FITQ_TYPES:
+                self._check_kernels_of(
+                    g.w13_type, g.w2_type, g.count, pair, group=g.name
+                )
+        shapes = (2 * self.intermediate_size, self.hidden_size)
+        build_kernels(groups, shapes, self.swiglu_limit)
 
     def _check_group_call_kernels(self) -> None:
         """The builds of the groups' one call (cold_moe_groups) beyond each group's
@@ -2571,14 +2660,14 @@ class ColdGGUFExperts(nn.Module):
             if self.groups is not None:
                 self._reference = tuple(
                     (
-                        dequantize_cold_rows(w13.data, g.w13_type).to(w13.device),
+                        dequantize_cold_rows(w13.data, g.w13_type, 2).to(w13.device),
                         dequantize_cold_rows(w2.data, g.w2_type).to(w2.device),
                     )
                     for g, (w13, w2) in zip(self.groups, self.group_weights())
                 )
                 return self._reference
             self._reference = (
-                dequantize_cold_rows(self.w13_qweight.data, self.w13_type).to(
+                dequantize_cold_rows(self.w13_qweight.data, self.w13_type, 2).to(
                     self.w13_qweight.device
                 ),
                 dequantize_cold_rows(self.w2_qweight.data, self.w2_type).to(

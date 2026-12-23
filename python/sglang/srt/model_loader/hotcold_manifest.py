@@ -20,6 +20,12 @@ A hot/cold checkpoint keeps every routed expert of a layer, split in two tiers:
   columns, the same for every row of an expert's matrix, and the row's four bf16
   values; ``gguf_ik/nt.py`` with_exact_columns builds it). ``row_bytes`` counts them,
   so a checkpoint without them is refused.
+  FITQ's 2-bit code (id 1020, not a ggml type) stores a whole matrix, not rows: the
+  bytes ``model_loader/fitq.py`` packs, ``[experts, N, K / 4 + 8]``, with its row
+  scales, row sums and signs behind the codes; ``row_bytes`` is ``K / 4 + 8``. A group
+  stores w1, w3 and w2 in it, at most one group of a checkpoint does, and every w1 and
+  w3 of a layer has the same input signs. Put that group last in ``cold_groups``: the
+  other groups then stay one range of slots, which one launch of their kernels takes.
 
 ``config.json`` names the manifest (``"hotcold": {"manifest": "hotcold.json"}``)
 and keeps ``n_routed_experts`` at the full count, so the router is unchanged.
@@ -55,6 +61,9 @@ import struct
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
+
+from sglang.srt.model_loader import fitq
+from sglang.srt.model_loader.fitq import FITQ_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -152,16 +161,21 @@ class HotColdManifestError(ValueError):
 
 
 def _is_cold_type(ggml_type: int) -> bool:
-    return ggml_type in COLD_GGML_TYPES or ggml_type in COLD_NT_TYPES
+    return (
+        ggml_type in COLD_GGML_TYPES
+        or ggml_type in COLD_NT_TYPES
+        or ggml_type in FITQ_TYPES
+    )
 
 
 def _cold_types_text() -> str:
-    return str(sorted((*COLD_GGML_TYPES, *COLD_NT_TYPES)))
+    return str(sorted((*COLD_GGML_TYPES, *COLD_NT_TYPES, *FITQ_TYPES)))
 
 
 def cold_row_bytes(ggml_type: int, k: int) -> int:
     """``ggml_row_size(type, k)`` for the cold types, row header included; for the
-    nibble trellis types that and the 16 bytes of the row's exact columns."""
+    nibble trellis types that and the 16 bytes of the row's exact columns, for FITQ's
+    2-bit code a row's share of the packed matrix."""
     if not _is_cold_type(int(ggml_type)):
         raise HotColdManifestError(
             f"unsupported cold ggml type {ggml_type}; supported: {_cold_types_text()}"
@@ -172,6 +186,8 @@ def cold_row_bytes(ggml_type: int, k: int) -> int:
         blocks = k // 128
         codes = blocks * COLD_NT_TYPES[int(ggml_type)]
         return _nt_header_bytes(k) + codes + COLD_NT_EXACT_BYTES
+    if int(ggml_type) in FITQ_TYPES:
+        return fitq.row_bytes(k)
     meta, block = COLD_GGML_TYPES[int(ggml_type)]
     return meta + k // 256 * block
 
@@ -204,6 +220,36 @@ def check_cold_nt_rows(rows: torch.Tensor, k: int, name: str) -> None:
             f"{name}: the last {COLD_NT_EXACT_BYTES} bytes of its rows are not the "
             f"exact columns of a nibble trellis row (four columns below {k}, the same "
             "in every row of an expert, then the row's four bf16 values)"
+        )
+
+
+def check_cold_fitq(
+    packed: torch.Tensor,
+    name: str,
+    shared_signs: bool = False,
+    other: Optional[torch.Tensor] = None,
+) -> None:
+    """Refuse matrices of FITQ's 2-bit code (uint8 [experts, N, K / 4 + 8]) the kernels
+    would read wrong (``fitq.check``). ``shared_signs``: gate or up matrices, which read
+    one rotated copy of the layer's input, so all of them need the same input signs, and
+    so do the ones of ``other`` (the layer's other half, when it is loaded)."""
+    if packed.shape[0] == 0:
+        return
+    try:
+        fitq.check(packed, name)
+    except fitq.FitqError as e:
+        raise HotColdManifestError(str(e)) from e
+    if not shared_signs:
+        return
+    signs = fitq.in_signs(packed)
+    first = signs[:1]
+    same = bool((signs == first).all())
+    if same and other is not None:
+        same = bool((fitq.in_signs(other) == first).all())
+    if not same:
+        raise HotColdManifestError(
+            f"{name}: gate and up matrices with input signs of their own; every gate and "
+            "up matrix of a layer needs the same ones"
         )
 
 
@@ -545,10 +591,21 @@ def _parse_cold_types(
             )
             continue
         ggml_type[proj] = t
+        if t in FITQ_TYPES:
+            try:
+                n = k_of["w1"] if proj == "w2" else k_of["w2"]
+                fitq.check_shape(n, k_of[proj], f"{where}.ggml_type.{proj}")
+            except fitq.FitqError as e:
+                errors.append(str(e))
+                continue
         expected = cold_row_bytes(t, k_of[proj])
         if rows.get(proj) != expected:
             errors.append(
                 f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
+                f"{expected}: the codes of {k_of[proj]} columns and a row's share of "
+                f"the matrix's side data"
+                if t in FITQ_TYPES
+                else f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
                 f"ggml_row_size({t}, {k_of[proj]}) = {expected}"
                 if t not in COLD_NT_TYPES
                 else f"{where}.row_bytes.{proj} {rows.get(proj)!r} differs from "
@@ -561,6 +618,12 @@ def _parse_cold_types(
             "cold w1 and w3 must share one ggml type (they are one fused w13 tensor), "
             f"got {ggml_type['w1']} and {ggml_type['w3']}"
             + ("" if where == "cold_quant" else f" in {where}")
+        )
+    coded = [p for p in COLD_PROJECTIONS if ggml_type.get(p) in FITQ_TYPES]
+    if coded and len(ggml_type) == 3 and len(coded) != 3:
+        errors.append(
+            f"{where}: FITQ's 2-bit code holds w1, w3 and w2 of an expert or none, got "
+            f"it for {', '.join(coded)} only"
         )
     return ggml_type, row_bytes
 
@@ -620,6 +683,11 @@ def _parse_cold_groups(raw: dict, k_of: Dict[str, int], errors: List[str]):
             where, g.get("ggml_type") or {}, g.get("row_bytes") or {}, k_of, errors
         )
         groups.append(ColdGroup(name, ggml_type, row_bytes))
+    coded = [g.name for g in groups if g.ggml_type.get("w1") in FITQ_TYPES]
+    if len(coded) > 1:
+        errors.append(
+            f"cold_groups: one group at most in FITQ's 2-bit code, got {', '.join(coded)}"
+        )
     return groups
 
 
