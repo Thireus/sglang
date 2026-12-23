@@ -268,9 +268,16 @@ class TestGgufMoeVecIq1(CustomTestCase):
             self.assertEqual({k for k, _ in in_use}, {"vec", "staged"})
             with envs.SGLANG_GGUF_MOE_VEC_IQ1.override(False):
                 self.assertEqual({kernel(t, one) for t in (8, 16, 31)}, {"vecm"})
-        # a layer of two types: the larger of the two loads
-        self.assertEqual(kernel(31, (IQ1_M_R4, 8)), "vec")
-        self.assertEqual(kernel(32, (IQ1_M_R4, 8)), "vecm")
+        # two IQ1 types: as one of them
+        self.assertEqual({kernel(t, (IQ1_S, IQ1_M_R4)) for t in (1, 8, 31)}, {"vec"})
+        # an IQ1 type and another type, either way round: the multi-route kernel from half
+        # a route per expert on, as with the switch off
+        for types in ((IQ1_M_R4, 8), (8, IQ1_M_R4), (IQ1_S, 144), (144, IQ1_S)):
+            self.assertEqual(kernel(7, types), "vec")
+            self.assertEqual({kernel(t, types) for t in (8, 31)}, {"vecm"})
+            now = [kernel(t, types) for t in range(1, 80)]
+            with envs.SGLANG_GGUF_MOE_VEC_IQ1.override(False):
+                self.assertEqual([kernel(t, types) for t in range(1, 80)], now)
         self.assertEqual(kernel(8, (138, 138)), "vecm")
 
     @torch.inference_mode()
