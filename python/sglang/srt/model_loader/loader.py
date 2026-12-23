@@ -3403,6 +3403,10 @@ class GGUFModelLoader(BaseModelLoader):
                 arch = key
                 break
         if arch is None:
+            from sglang.srt.model_loader.gguf_ik import open_gguf
+
+            # refuses a file of a known, unserved architecture with the reason
+            open_gguf(model_config.model_path)
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)

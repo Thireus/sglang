@@ -24,6 +24,7 @@
 #include <sgl_kernel/quantization/gguf/dequant/kt.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/nt.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/scalar.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/tq.cuh>
 
 #include <cstdint>
 #include <limits>

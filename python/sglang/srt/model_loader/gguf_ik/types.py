@@ -221,9 +221,13 @@ RETIRED_IDS: Dict[int, str] = {
     33: "Q4_0_8_8",
 }
 
-# A GGUF metadata key whose presence means ids 144-149 are the trellis TQ*
-# types, renumbered by ik at load (ggml.c gguf_init); SGLang refuses the file.
+# A GGUF metadata key whose presence means ids 144-149 are the Gyro trellis types:
+# ik renumbers them at load (ggml.c gguf_init_from_file) and refuses states of any
+# other width than TRELLIS_STATE_BITS; the reader does the same (tq.py).
 TRELLIS_REMAP_KEY = "agention.trellis.state_bits"
+TRELLIS_STATE_BITS = 15
+# id in such a file -> TQ2_T, TQK6, TQK7, TQP5, TQP6, TQP7
+TRELLIS_REMAP = {144: 164, 145: 162, 146: 163, 147: 165, 148: 166, 149: 167}
 
 # Types the GGUF model path serves today (layers/quantization/gguf.py:
 # UNQUANTIZED_TYPES | STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES).
@@ -254,6 +258,8 @@ DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 # ones in use.
 GGUF_NATIVE_IDS = frozenset({137, 144, 145, 146, 152, 153, 154, 155, 156, 157, 158})
 NATIVE_SWITCH = "SGLANG_GGUF_NATIVE_TYPES"
+# The Gyro trellis types TQK6, TQK7, TQ2_T, TQP5, TQP6 and TQP7 (dequant/tq.cuh).
+GGUF_DEQUANT_IDS |= frozenset({162, 163, 164, 165, 166, 167})
 # The wider members of the K family (IQ3_K, IQ4_K, IQ5_K, IQ6_K) have the kernels
 # of IQ2_K and are cold types as it is.
 _K_FAMILY_NATIVE_IDS = frozenset({138, 139, 140, 141})

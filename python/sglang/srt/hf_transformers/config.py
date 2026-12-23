@@ -59,7 +59,11 @@ from .common import (
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_config, has_native_gguf_support
+from .gguf_native import (
+    build_gguf_config,
+    check_gguf_is_readable,
+    has_native_gguf_support,
+)
 from .mistral_utils import is_mistral_model, load_mistral_config
 
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
@@ -444,6 +448,7 @@ def get_config(
                 config.update(model_override_args)
             return config
         if not gguf_has_sidecar_config:
+            check_gguf_is_readable(model)
             kwargs["gguf_file"] = model
         model = Path(model).parent
         # Skip auto-resolution for GGUF: the name-based Mistral heuristic
