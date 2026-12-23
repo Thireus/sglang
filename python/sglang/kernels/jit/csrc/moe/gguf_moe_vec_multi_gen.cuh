@@ -3,7 +3,7 @@
 // Host entry of the GGUF MoE vector projection that serves several routes of one expert per CTA,
 // for every type of the vector kernel (gguf_moe_vec.cuh). The arguments and the launch are those
 // of gguf_moe_vec_multi (gguf_moe_vec_multi.cuh, IQ2_S with a kernel of its own); the row layout
-// of the type comes from that file's table. Device code:
+// of the type comes from the vector kernels' table (moe_vec_types.cuh). Device code:
 // sgl_kernel/quantization/gguf/moe_vec_multi_gen.cuh.
 #pragma once
 
@@ -54,12 +54,9 @@ void gguf_moe_vec_multi_gen(
     int64_t expert_lo,
     int64_t expert_hi) {
   using namespace host;
+  // the type's row of the vector kernels' table: the single-route kernel is launched from it too
   using Format = gguf::MoeVecFormat<kQuantType>;
-  using Dot = gguf::MoeVecMultiDot<kQuantType>;
-  // one row layout for the single-route kernel and this one
-  static_assert(Dot::kBlockSize == Format::kBlockSize && Dot::kRowMeta == Format::kRowMeta);
-  static_assert(Dot::kBlockBytes == Format::kBlockBytes);
-  static_assert(Dot::kWords % Dot::kVdr == 0 && WARP_SIZE % (Dot::kWords / Dot::kVdr) == 0);
+  static_assert(Format::kWords % Format::kVdr == 0 && WARP_SIZE % (Format::kWords / Format::kVdr) == 0);
   static_assert(kRoutes >= 1 && kRoutes <= 16 && kRows >= 1 && kRows <= 32);
   constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
   CHECK_HOST(tokens >= 0 && tokens <= kMaxIndex && top_k > 0 && top_k <= kMaxIndex);
