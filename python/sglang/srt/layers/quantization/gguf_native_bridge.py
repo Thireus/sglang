@@ -12,8 +12,8 @@ expects, and multiplied there instead of dequantising at every call:
   ``2^(e - 128) * kvalues`` is ``2^(e - 127) * E2M1``). Two kinds of block keep the
   layer on the GGUF path: e = 255 (2^127 in ik, NaN in E8M0), and nonzero codes
   under an e below MXFP4_MIN_EXPONENT, which the bf16 kernel does not hold.
-  Dense: the MXFP4 W4A16 Marlin linear; MoE: the Marlin MoE kernel.
-* NVFP4_KS (dense only): the four UE4M3 scales of a 64-block are the block scales of
+  Dense: the MXFP4 W4A16 Marlin linear.
+* NVFP4_KS: the four UE4M3 scales of a 64-block are the block scales of
   16 values, the nibbles are reordered from (j, j + 8) a 16-group to (2i, 2i + 1),
   and the row scale is applied to the output columns in fp32. The kernel reads a
   nonzero block scale right from 2^-6 up only, and GGUF files hold smaller ones
@@ -21,24 +21,28 @@ expects, and multiplied there instead of dequantising at every call:
   scale into 2^8 .. 480, its row scale the other way. Both moves are exact. A row
   whose block scales span more than 15 powers of two does not fit and keeps the
   layer on the GGUF path, and so does a row scale that is not finite or too small to
-  move. Experts stay on the GGUF path: no native MoE kernel takes a scale a row.
+  move.
 * F8_E4M3_KS: the E4M3 bytes as they are, unit channel scales, and the row scale
   applied to the output columns in fp32. F8_E4M3_B128: the E4M3 bytes and one scale
   for 128 values of a row, Marlin's FP8 group scales of 128 (held in bf16).
 
+Experts run on the Marlin MoE kernel (gguf_native_moe.py), the row scales of NVFP4_KS and
+F8_E4M3_KS inside the SwiGLU and the sum over top-k.
+
 SGLANG_GGUF_FP_NATIVE says which layers go there:
 
 * ``auto`` (the default): the types whose weights the native kernel holds as ik's
-  dequantiser gives them: dense MXFP4, NVFP4_KS and F8_E4M3_KS, and MXFP4 experts.
-* ``all``: also dense F8_E4M3_B128, F8_E4M3_KS experts and F8_E4M3_B128 experts,
-  whose scales Marlin holds in bf16 (a relative 2^-9 at most from the file's).
+  dequantiser gives them: MXFP4 and NVFP4_KS, dense layers and experts, and dense
+  layers of F8_E4M3_KS.
+* ``all``: also F8_E4M3_B128, whose scales Marlin holds in bf16 (a relative 2^-9 at
+  most from the file's), and the experts of both FP8 types.
 * ``none``: every layer on the GGUF path.
 
 The rounding of these paths (what the tests hold them to): bf16 activations, as on
 the GGUF path; every weight decoded exactly into bf16 but for the scales above; fp32
 accumulation and Marlin's fp32 reduce, dense and MoE; the output rounded once to
-bf16, and once more after a row scale. A row scale applied to the output instead of
-the weights can end one bf16 step from ik's product.
+bf16, and of a dense layer once more after a row scale. A row scale applied to the
+output instead of the weights can end one bf16 step from ik's product.
 """
 
 from __future__ import annotations
@@ -58,8 +62,8 @@ FP_TYPES = (39, 168, 169, 170)
 # The layers on the native kernels by the value of SGLANG_GGUF_FP_NATIVE (docstring).
 _SERVED = {
     "none": {"dense": frozenset(), "moe": frozenset()},
-    "auto": {"dense": frozenset({39, 168, 169}), "moe": frozenset({39})},
-    "all": {"dense": frozenset(FP_TYPES), "moe": frozenset({39, 169, 170})},
+    "auto": {"dense": frozenset({39, 168, 169}), "moe": frozenset({39, 168})},
+    "all": {"dense": frozenset(FP_TYPES), "moe": frozenset(FP_TYPES)},
 }
 
 # The smallest E8M0 exponent whose blocks the bf16 kernel multiplies as ik does.
@@ -257,6 +261,7 @@ class NativeDense:
         # it, but always with the fp32 global reduce: the atomic-add reduce they pick
         # for narrow layers adds the K-split partial sums in bf16
         from sglang.kernels.ops.gemm.gptq_marlin import gptq_marlin_gemm
+        from sglang.kernels.ops.moe.gguf_row_scale import gguf_row_scale
         from sglang.srt.layers.quantization.utils import get_scalar_types
 
         st = get_scalar_types()[1]
@@ -275,10 +280,10 @@ class NativeDense:
             size_m=x2.size(0), size_n=size_n, size_k=size_k, is_k_full=True,
             use_atomic_add=False, use_fp32_reduce=True,
         )  # fmt: skip
-        if size_n != self.n:
-            out = out[:, : self.n]
         if self.row_scale is not None:
-            out = (out.float() * self.row_scale).to(out.dtype)
+            out = gguf_row_scale(out, self.row_scale)  # its first n columns
+        elif size_n != self.n:
+            out = out[:, : self.n]
         out = out.reshape(x.shape[:-1] + (self.n,))
         if bias is not None:
             out = out + bias
@@ -320,6 +325,8 @@ def attach_dense(layer, dtype: torch.dtype) -> bool:
             why = f"the native path takes bf16 activations only, not {dtype}"
         if why is None:
             native = NativeDense(qtype, qweight.data, k, dtype)
+            # one row through it: the first batch then compiles nothing
+            native.apply(torch.zeros((1, k), dtype=dtype, device=qweight.device))
     except Exception as e:  # a shape or GPU the native helpers refuse
         why = f"{type(e).__name__}: {e}"
     if why is not None:
@@ -332,64 +339,6 @@ def attach_dense(layer, dtype: torch.dtype) -> bool:
 
 
 # ------------------------------------------------------------------ MoE
-class NativeMoE:
-    """A GGUF MoE layer whose experts are all MXFP4, F8_E4M3_KS or F8_E4M3_B128, on
-    the Marlin MoE kernel: ``apply(x, topk_weights, topk_ids)``."""
-
-    def __init__(
-        self, qtype: int, w13: torch.Tensor, w2: torch.Tensor, dtype: torch.dtype
-    ):
-        from sglang.kernels.ops.quantization.gguf_dequantize import (
-            gguf_dequantize_columns,
-        )
-        from sglang.srt.layers.quantization import marlin_utils_fp4 as M4
-        from sglang.srt.layers.quantization import marlin_utils_fp8 as M8
-
-        hidden = gguf_dequantize_columns(qtype, w13.shape[-1])
-        inter = gguf_dequantize_columns(qtype, w2.shape[-1])
-        h = _Holder()
-        h.orig_dtype = h.params_dtype = dtype
-        self.qtype, self.hidden = qtype, hidden
-        if qtype == 39:
-            (a, ea), (b, eb) = mxfp4_to_native(w13, hidden), mxfp4_to_native(w2, inter)
-            h.w13_weight, h.w13_weight_scale = a, ea
-            h.w2_weight, h.w2_weight_scale = b, eb
-            M4.prepare_moe_mxfp4_layer_for_marlin(h)
-            self.num_bits, self.quant_type_id = 4, None
-        else:
-            conv = f8_ks_to_native if qtype == 169 else f8_b128_to_native
-            (a, sa), (b, sb) = conv(w13, hidden), conv(w2, inter)
-            h.w13_weight, h.w2_weight = (t.view(torch.float8_e4m3fn) for t in (a, b))
-            if qtype == 169:  # one scale a row: [E, rows, 1]
-                sa, sb = sa.unsqueeze(-1), sb.unsqueeze(-1)
-            h.w13_weight_scale_inv, h.w2_weight_scale_inv = sa, sb
-            M8.prepare_moe_fp8_layer_for_marlin(h, [1, 128], dtype)
-            from sglang.srt.layers.quantization.utils import get_scalar_types
-
-            self.num_bits = 8
-            self.quant_type_id = get_scalar_types()[1].float8_e4m3fn.id
-        self.h = h
-
-    def apply(self, x, topk_weights, topk_ids):
-        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
-            fused_marlin_moe,
-        )
-
-        h = self.h
-        width = h.w13_weight.shape[1] * 16
-        if x.shape[-1] != width:
-            x = torch.nn.functional.pad(x, (0, width - x.shape[-1]))
-        out = fused_marlin_moe(
-            hidden_states=x, w1=h.w13_weight, w2=h.w2_weight,
-            w1_scale=h.w13_weight_scale, w2_scale=h.w2_weight_scale,
-            gating_output=x.new_empty((x.shape[0], 0)),
-            topk_weights=topk_weights, topk_ids=topk_ids,
-            workspace=None, num_bits=self.num_bits, quant_type_id=self.quant_type_id,
-            use_atomic_add=False,  # the fp32 reduce, as the dense layers
-        )  # fmt: skip
-        return out[..., : self.hidden] if out.shape[-1] != self.hidden else out
-
-
 def attach_moe(layer, dtype: torch.dtype = torch.bfloat16) -> bool:
     """Move a GGUF MoE layer whose w13 and w2 are of one FP type onto the Marlin MoE
     kernel (``layer.gguf_native_moe``); False leaves it on the GGUF path."""
@@ -422,7 +371,11 @@ def attach_moe(layer, dtype: torch.dtype = torch.bfloat16) -> bool:
         if why is None and dtype != torch.bfloat16:
             why = "the Marlin MoE path here takes bf16 activations only"
         if why is None:
+            from sglang.srt.layers.quantization.gguf_native_moe import NativeMoE
+
             native = NativeMoE(t13, w13.data, w2.data, dtype)
+            if getattr(layer, "top_k", None):
+                native.build(int(layer.top_k))
     except Exception as e:
         why = f"{type(e).__name__}: {e}"
     if why is not None:

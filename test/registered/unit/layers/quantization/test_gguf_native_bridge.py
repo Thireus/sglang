@@ -199,8 +199,8 @@ class TestBridgeRepacks(unittest.TestCase):
 
         old = os.environ.get(B.SWITCH)
         layers = [("dense", t) for t in B.FP_TYPES] + [("moe", t) for t in B.FP_TYPES]
-        auto = {("dense", 39), ("dense", 168), ("dense", 169), ("moe", 39)}
         more = {("dense", 170), ("moe", 169), ("moe", 170)}
+        auto = set(layers) - more
         try:
             os.environ.pop(B.SWITCH, None)
             for value, want in (
@@ -228,9 +228,10 @@ class TestBridgeRepacks(unittest.TestCase):
 
 class TestExpertReduce(unittest.TestCase):
     def test_fp8_experts_keep_the_fp32_reduce(self):
-        # left out, use_atomic_add lets fused_marlin_moe pick the atomic-add reduce
-        # for FP8 experts, which adds the K-split partial sums in bf16
-        from sglang.srt.layers.moe.fused_moe_triton import fused_marlin_moe as marlin
+        # Marlin's atomic-add reduce adds the K-split partial sums in bf16
+        from sglang.kernels.ops.moe import gguf_row_scale, moe_wna16_marlin
+        from sglang.srt.layers.quantization import marlin_utils, marlin_utils_fp8
+        from sglang.srt.layers.quantization.gguf_native_moe import NativeMoE
 
         rng = np.random.default_rng(29)
         experts, hidden, inter = 2, 256, 256
@@ -244,25 +245,31 @@ class TestExpertReduce(unittest.TestCase):
             e, n, k = weight.shape
             return torch.zeros((e, k // 16, 4 * n), dtype=torch.int32)
 
-        x = torch.zeros((3, hidden), dtype=torch.bfloat16)
-        ids = torch.zeros((3, 1), dtype=torch.int32)
+        x = torch.zeros((1, hidden), dtype=torch.bfloat16)
+        ids = torch.zeros((1, 1), dtype=torch.int32)
         for qtype in (169, 170):
             with (
                 self.subTest(qtype=qtype),
-                mock.patch(
-                    "sglang.srt.layers.quantization.marlin_utils_fp8."
+                mock.patch.object(
+                    marlin_utils_fp8,
                     "_repack_moe_fp8_weight_for_marlin",
                     side_effect=tiles,
                 ),
                 mock.patch.object(
-                    marlin, "fused_marlin_moe", autospec=True, return_value=x
+                    marlin_utils, "marlin_make_workspace", return_value=ids
+                ),
+                mock.patch.object(gguf_row_scale, "gguf_moe_swiglu_row_scale"),
+                mock.patch.object(gguf_row_scale, "gguf_moe_sum_row_scale"),
+                mock.patch.object(
+                    moe_wna16_marlin, "moe_wna16_marlin_gemm", autospec=True
                 ) as kernel,
             ):
                 w13, w2 = packed(qtype, 2 * inter, hidden), packed(qtype, hidden, inter)
-                layer = B.NativeMoE(qtype, w13, w2, torch.bfloat16)
-                layer.apply(x, torch.ones((3, 1)), ids)
-                kernel.assert_called_once()
-                self.assertIs(kernel.call_args.kwargs.get("use_atomic_add"), False)
+                layer = NativeMoE(qtype, w13, w2, torch.bfloat16)
+                layer.apply(x, torch.ones((1, 1)), ids)
+                self.assertEqual(kernel.call_count, 2)
+                for call in kernel.call_args_list:
+                    self.assertIs(call.kwargs.get("use_atomic_add"), False)
 
 
 if __name__ == "__main__":
