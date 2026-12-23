@@ -23,6 +23,9 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         # HF Qwen3.5 checkpoints may provide RoPE settings under rope_parameters.
         # Normalize it before parent init so downstream code sees the expected values.
         rope_parameters = kwargs.pop("rope_parameters", None)
+        if rope_parameters and not {"rope_type", "type"} & rope_parameters.keys():
+            # Named as transformers' own class does (a GGUF states no type).
+            rope_parameters = {**rope_parameters, "rope_type": "default"}
         if kwargs.get("rope_scaling") is None and rope_parameters is not None:
             kwargs["rope_scaling"] = rope_parameters
 
