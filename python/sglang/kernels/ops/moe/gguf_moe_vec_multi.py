@@ -7,10 +7,11 @@ weight rows once for all of its routes: the weights of an expert are read once p
 block of ``routes`` routes instead of once per route.
 
 IQ2_S has a kernel of its own (the weight block is unpacked once, then multiplied
-with each route's activations). Every other type of the vector kernel runs one kernel
-template that calls the dot product of the type's single-route kernel once per route;
-both kernels of a type are built from one row of one table
-(sgl_kernel/quantization/gguf/moe_vec_types.cuh).
+with each route's activations), and so have ik_llama.cpp's trellis types (IQ1_KT to
+IQ4_KT, one kernel for the four, up to 4 routes a block). Every other type of the
+vector kernel runs one kernel template that calls the dot product of the type's
+single-route kernel once per route; the template and the single-route kernel of a type
+are built from one row of one table (sgl_kernel/quantization/gguf/moe_vec_types.cuh).
 """
 
 from __future__ import annotations
@@ -45,6 +46,17 @@ GGUF_MOE_VEC_MULTI_DEFAULT_ROWS = 8
 # CTAs per group of rows; a CTA walks every lanes-th block of routes
 # (SGLANG_HOTCOLD_VECM_LANES in the hot/cold layer; 8, 16 and 32 measure within 2 %).
 GGUF_MOE_VEC_MULTI_DEFAULT_LANES = 16
+# The types with a kernel of their own, which the op takes in place of the template:
+# IQ2_S, and ik_llama.cpp's trellis types IQ2_KT (153), IQ3_KT (154), IQ4_KT (155)
+# and IQ1_KT (158), which share one: the weight sub-block is unpacked once for the
+# routes of a block (sgl_kernel/quantization/gguf/moe_vec_multi_kt.cuh). Their rows
+# are compared bit for bit with ``gguf_moe_a8_vec``'s and the template's in
+# test_gguf_moe_vec_multi_kt.py.
+GGUF_MOE_VEC_MULTI_OWN_TYPES = (_IQ2_S, 153, 154, 155, 158)
+# The trellis types' kernel is the default up to this block size (the header's
+# kMoeVecMultiKtMaxBlock, where the measurement is: the template is the faster one for
+# full blocks of 8 routes); ``generic=False`` builds it at any block size.
+GGUF_MOE_VEC_MULTI_KT_MAX_ROUTES = 4
 
 
 @cache_once
@@ -57,7 +69,7 @@ def _load_gguf_moe_vec_multi_module(
     generic: bool,
 ) -> Module:
     args = make_cpp_args(dtype, quant_type, routes, rows_per_block, prefix)
-    if not generic:
+    if not generic and quant_type == _IQ2_S:
         return load_jit(
             "gguf_moe_vec_multi",
             *args,
@@ -67,6 +79,15 @@ def _load_gguf_moe_vec_multi_module(
     # The flags of the single-route kernel's build (gguf_moe_vec.py), whose
     # activation quantisation and dot products this module repeats.
     flags = ["--use_fast_math"] if current_arch().is_sm(9, 0) else []
+    if not generic:
+        # a trellis type: its kernel behind the template's host entry
+        return load_jit(
+            "gguf_moe_vec_multi_kt",
+            *args,
+            cuda_files=["moe/gguf_moe_vec_multi_gen.cuh"],
+            cuda_wrappers=[("project", f"gguf_moe_vec_multi_gen<{args}, true>")],
+            extra_cuda_cflags=flags,
+        )
     return load_jit(
         "gguf_moe_vec_multi_gen",
         *args,
@@ -85,11 +106,14 @@ def _jit_gguf_moe_vec_multi_module(
     generic: Optional[bool] = None,
 ) -> Module:
     """``generic``: the kernel template of every type in place of the type's own
-    kernel (None: the own kernel where there is one, which is IQ2_S's)."""
+    kernel (None: the own kernel where there is one, the types of
+    GGUF_MOE_VEC_MULTI_OWN_TYPES, a trellis type's up to
+    GGUF_MOE_VEC_MULTI_KT_MAX_ROUTES routes a block)."""
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"Unsupported GGUF input dtype: {dtype}")
     if (
         quant_type not in GGUF_MOE_VEC_MULTI_TYPES
+        and quant_type not in GGUF_MOE_VEC_MULTI_OWN_TYPES
         and quant_type not in GGUF_MOE_VEC_MULTI_NT_TYPES
     ):
         raise ValueError(
@@ -100,8 +124,10 @@ def _jit_gguf_moe_vec_multi_module(
     if not 1 <= rows_per_block <= 32:
         raise ValueError(f"rows per CTA must be 1..32, got {rows_per_block}")
     if generic is None:
-        generic = quant_type != _IQ2_S
-    elif not generic and quant_type != _IQ2_S:
+        generic = quant_type not in GGUF_MOE_VEC_MULTI_OWN_TYPES or (
+            quant_type != _IQ2_S and routes > GGUF_MOE_VEC_MULTI_KT_MAX_ROUTES
+        )
+    elif not generic and quant_type not in GGUF_MOE_VEC_MULTI_OWN_TYPES:
         raise ValueError(f"GGUF type {quant_type} has no multi-route kernel of its own")
     # one cached module whatever the spelling of the defaults
     return _load_gguf_moe_vec_multi_module(
