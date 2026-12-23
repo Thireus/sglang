@@ -45,6 +45,7 @@ static __device__ __forceinline__ const void* moe_vec_fused_row(
     return ((const block_iq2_s*)vx) + (int64_t)expert * nrows * *blocks_per_row + (int64_t)row * *blocks_per_row;
   } else {
     using Dot = MoeVecFormat<kQuantType>;
+    static_assert(!kVecRowLayout<Dot>, "this kernel is not built for a type of another row layout");
     *blocks_per_row = ncols / Dot::kBlockSize;
     const int64_t row_size = Dot::kRowMeta + (int64_t)*blocks_per_row * Dot::kBlockBytes;
     return (const char*)vx + ((int64_t)expert * nrows + row) * row_size;
