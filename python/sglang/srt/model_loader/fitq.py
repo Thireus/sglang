@@ -54,6 +54,8 @@ _MULTIPLIERS = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 _MASK = 0xFFFFFFFF
 # The input blocks the kernels rotate.
 INPUT_BLOCKS = (256, 512, 1024)
+# The kernels' int32 sums hold 255 * 255 * this many columns.
+MAX_COLUMNS = 32768
 
 
 class FitqError(ValueError):
@@ -86,6 +88,10 @@ def check_shape(n: int, k: int, name: str = "FITQ matrix") -> None:
             f"{name}: {k} columns; the kernels rotate input blocks of "
             f"{', '.join(map(str, INPUT_BLOCKS))} values (the largest power of two that "
             "divides the columns)"
+        )
+    if k > MAX_COLUMNS:
+        raise FitqError(
+            f"{name}: {k} columns; the kernels' integer sums hold at most {MAX_COLUMNS}"
         )
     if _Parts(n, k).used > n * row_bytes(k):
         raise FitqError(

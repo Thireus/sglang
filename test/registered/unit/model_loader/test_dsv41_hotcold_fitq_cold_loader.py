@@ -1,5 +1,6 @@
 # The test vector is from FITQ by Morrowmake (https://github.com/Morrowmake/fitq),
-# FORMAT.md section 6.8, CC-BY-4.0, Copyright 2026 Morrowmake.
+# FORMAT.md section 6.8, CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/),
+# Copyright 2026 Morrowmake.
 """Cold experts in FITQ's 2-bit code in a hot/cold checkpoint, on CPU.
 
 * The format: the test vector of the code, the packed matrix there and back, the stored
@@ -152,6 +153,7 @@ class TestFitqFormat(CustomTestCase):
             ((200, 768), "ties 128 rows"),
             ((256, 640), "input blocks of 256"),
             ((256, 4096), "input blocks of 256"),
+            ((2304, 33792), "at most 32768"),
             ((128, 5120), "too few"),
         ):
             with self.assertRaisesRegex(FitqError, text):
