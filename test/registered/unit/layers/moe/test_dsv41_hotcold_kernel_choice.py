@@ -138,6 +138,36 @@ class TestColdKernelChoice(CustomTestCase):
                     self.assertEqual(hc.select_decode_align(2, qtype, qtype, 162), 0)
                     self.assertEqual(hc.select_decode_align(6, qtype, 144, 162), 0)
 
+    def test_the_register_limit_of_a_fused_launch(self):
+        """The build of a launch for several tensors with a nibble trellis type, several
+        routes a CTA, has a register limit; every other fused build has its earlier
+        flags."""
+        from sglang.kernels.arch._cuda import CudaArch
+        from sglang.kernels.ops.moe import gguf_moe_vec_fused as vf
+
+        class Arch(CudaArch):
+            major, minor = 12, 0
+
+        flags = {}
+
+        def load(name, *args, extra_cuda_cflags, **kwargs):
+            flags[name, args] = list(extra_cuda_cflags)
+
+        lists = ((172, 153, 158), (156, 171), (172,), (171,), (156, 22))
+        with (
+            patch.object(vf, "current_arch", Arch),
+            patch.object(vf, "load_jit", load),
+        ):
+            build = vf._load_gguf_moe_vec_fused_module.__wrapped__
+            for types in lists:
+                for routes in (0, 2, 4, 8):
+                    flags.clear()
+                    build(torch.bfloat16, types, routes, 8)
+                    nt = set(types) & vf.GGUF_MOE_VEC_FUSED_NT_TYPES
+                    limited = bool(nt) and len(types) > 1 and routes > 0
+                    want = ["-maxrregcount=80"] if limited else []
+                    self.assertEqual(list(flags.values()), [want], (types, routes))
+
     def test_default_rule_for_iq2_s(self):
         self.assertEqual([self._sel(n) for n in (1, 2)], ["vec", "vec"])
         self.assertEqual({self._sel(n) for n in (3, 6, 12, 24, 48, 54, 64)}, {"vecm"})
