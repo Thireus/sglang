@@ -2755,3 +2755,27 @@ class ColdGGUFExperts(nn.Module):
         if self.groups is not None:
             return select_decode_align_groups(tokens, self.groups, self.num_cold)
         return select_decode_align(tokens, self.w13_type, self.w2_type, self.num_cold)
+
+    def split_with_rows(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        remap_hot: torch.Tensor,
+        remap_cold: torch.Tensor,
+    ) -> Optional[tuple]:
+        """(hot_ids, cold_ids, ``aligned`` for the forward) when the layer has experts in
+        FITQ 2.0's codes and its route split makes their activations too, else None
+        (hotcold_fitq_codes.py, split_with_rows)."""
+        from sglang.srt.model_loader.fitq_codes import FITQ_CODES
+        from sglang.srt.model_loader.hotcold_manifest import ColdGroupSlots
+
+        groups = self.groups or (
+            ColdGroupSlots("all", self.w13_type, self.w2_type, 0, self.num_cold),
+        )
+        if not any(g.w13_type in FITQ_CODES for g in groups):
+            return None
+        from sglang.srt.layers.quantization.hotcold_fitq_codes import split_with_rows
+
+        remaps = (remap_hot, remap_cold)
+        weights = self.group_weights()
+        return split_with_rows(x, topk_ids, *remaps, groups, weights, self.num_cold)

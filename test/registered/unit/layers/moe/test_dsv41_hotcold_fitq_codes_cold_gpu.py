@@ -9,12 +9,16 @@ call (quantization/hotcold_fitq_codes.py) at DeepSeek-V4.1-Flash's widths, top-k
   torch ops; the SwiGLU in between is the launch for the 1.0 code, on matrices of that code
   with the same signs; the ggml types' rows are those of one-type layers.
 * The same output with the one launch for all groups, the compact prompt rows and the folded
-  sum on and off, with and without the route split's grouping, at 16, 32 and 64 routes a
-  block, from graphs replayed on new inputs and with the call's buffers full of NaN.
+  sum on and off, with and without the route split's grouping and its rows, at 16, 32 and
+  64 routes a block, from graphs replayed on new inputs and with the call's buffers full of
+  NaN.
+* The launch that splits the routes and makes the activations: what the split's own launch
+  and the activations' own launch write.
 * Every input rotation the format has, also two in one layer's down matrices.
 * No call loads a module that check_kernels has not.
 """
 
+import types
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +30,7 @@ from sglang.kernels.jit.utils.compile import cache as jit_cache
 from sglang.kernels.ops.moe import fitq_codes_moe, fitq_moe
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import hotcold as moe_hc
+from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization import hotcold as hc
 from sglang.srt.model_loader import fitq, fitq_matrix
 from sglang.srt.model_loader.fitq import FITQ_2BIT
@@ -136,6 +141,18 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
         super().setUp()
         self.enterContext(patch.object(cold_call, "packed_rows", packed_rows))
 
+    def _cold(self, layer, x, topk, w, remaps, fold_into, split_align):
+        """``split_align`` "rows": as HotColdFusedMoE.forward, the split's launch makes the
+        activations too where the layer asks for it."""
+        if split_align == "rows":
+            made = layer.split_with_rows(x, topk, *remaps)
+            self.assertEqual(made is not None, x.shape[0] <= 64)
+            if made is not None:
+                _, ids, aligned = made
+                return layer(x, w, ids, fold_into=fold_into, aligned=aligned)
+        into, align = fold_into, bool(split_align)
+        return super()._cold(layer, x, topk, w, remaps, into, align)
+
     @torch.inference_mode()
     def _case(self, name, switches=SWITCHES):
         layer, calls = self._layer(SPECS[name]), 0
@@ -145,7 +162,7 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
             rows = reference_rows(layer, x, ids, w, self.gen)
             want = hc._weight_and_sum(rows, w, ids, tokens, TOP_K)
             self.assertTrue(bool(torch.isfinite(want).all()))
-            for split_align in (False, True):
+            for split_align in (False, True, "rows"):
                 for fused, compact, fold in switches:
                     label = f"{name} T={tokens} {split_align} {fused} {compact} {fold}"
                     with (
@@ -213,8 +230,99 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
             got = [layer(x, w, ids, kernel=k) for k in ("vec", "vecm", "mmq")]
             self.assertTrue(torch.equal(got[0], got[1]), f"T={tokens}")
             self.assertTrue(torch.equal(got[0], got[2]), f"T={tokens}")
-            into = self._cold(layer, x, topk, w, remaps, base.clone(), True)
-            self.assertTrue(torch.equal(into, base.add(got[0])), f"T={tokens}")
+            for split in (True, "rows"):
+                into = self._cold(layer, x, topk, w, remaps, base.clone(), split)
+                self.assertTrue(torch.equal(into, base.add(got[0])), f"T={tokens}")
+
+    @torch.inference_mode()
+    def test_split_with_rows(self):
+        spec = ("fq1p5", "fq3")
+        for rotation in (128, 256, 512, 1024):
+            blocks = [(rotation, 256)] * 2
+            layer = self._layer_of_blocks(_codes(*spec), blocks)
+            w13, w2 = zip(*layer.group_weights())
+            groups = fitq_codes_moe.CodeGroups(
+                w13, w2, tuple(FQ[n] for n in spec), (0, 4), rotation, (256, 256)
+            )
+            shapes = ((1, 0, 8), (2, 0, 8), (1, 4, 8), (6, 4, 200), (64, 4, 8))
+            shapes += ((64, 8, 256), (64, 4, 300), (9, 4, 1000))
+            for tokens, block, num_cold in shapes:
+                label = f"{rotation} T={tokens} {block} {num_cold}"
+                x, topk, _, _, *remaps = self._inputs(tokens, num_cold)
+                topk[0, 1] = -1  # a padded route
+                if tokens > 1:
+                    topk[1] = 2 * num_cold  # a token without a cold route
+                got = fitq_codes_moe.fitq_codes_split_rows(
+                    topk,
+                    *remaps,
+                    num_cold,
+                    block,
+                    x,
+                    w13[1],
+                    groups.types[1],
+                    rotation,
+                    with_q8=True,
+                )
+                act, q8 = fitq_codes_moe.fitq_codes_input_rows(x, groups, with_q8=True)
+                ids = moe_hc._split_kernel(topk, *remaps)
+                read = (ids[1] >= 0).any(1)
+                for a, b in zip((*got.rotated, got.quantized), (*act, q8)):
+                    self.assertTrue(torch.equal(a[read], b[read]), label)
+                self.assertTrue(torch.equal(got.hot_ids, ids[0]), label)
+                self.assertTrue(torch.equal(got.cold_ids, ids[1]), label)
+                if block == 0:
+                    self.assertIsNone(got.sorted_ids)
+                    continue
+                want = moe_hc._split_align_kernel(topk, *remaps, num_cold, block)
+                # the order of an expert's routes is free
+                expert = torch.repeat_interleave(got.expert_ids, block)
+                key = expert[: got.sorted_ids.numel()].long() * 1000
+                self.assertEqual(got.sorted_ids.shape, want[2].shape)
+                a, b = ((key + s.long()).sort().values for s in (got[2], want[2]))
+                self.assertTrue(torch.equal(a, b), label)
+                self.assertTrue(torch.equal(got.expert_ids, want[3]), label)
+                self.assertTrue(torch.equal(got.num_post_padded, want[4]), label)
+
+    @torch.inference_mode()
+    def test_the_layers_forward(self):
+        """HotColdFusedMoE.forward around the cold call: the joined launch at 1 to 64
+        tokens, the launches of their own at 65 or with the switch off, the same output."""
+        cold = self._layer(SPECS["two"])
+        real, joined = fitq_codes_moe.fitq_codes_split_rows, []
+
+        def count(*args, **kwargs):
+            joined.append(args)
+            return real(*args, **kwargs)
+
+        for tokens in (1, 6, 64, 65):
+            x, topk, w, base, *remaps = self._inputs(tokens, cold.num_cold)
+            layer = types.SimpleNamespace(
+                cold=cold,
+                hot=lambda hidden, routes: base.clone(),
+                remap_hot=remaps[0],
+                remap_cold=remaps[1],
+                num_cold=cold.num_cold,
+                layer_id=0,
+                zero_cold=False,
+                _recheck_ref=None,
+                _stats_left=0,
+            )
+            layer.split_routes = types.MethodType(
+                moe_hc.HotColdFusedMoE.split_routes, layer
+            )
+            routes = StandardTopKOutput(w, topk, None)
+            got = []
+            for on in (True, False):
+                joined.clear()
+                with (
+                    envs.SGLANG_HOTCOLD_DECODE_SPLIT_ROWS.override(on),
+                    patch.object(fitq_codes_moe, "fitq_codes_split_rows", count),
+                ):
+                    got.append(moe_hc.HotColdFusedMoE.forward(layer, x, routes))
+                self.assertEqual(len(joined), int(on and tokens <= 64))
+            self.assertTrue(torch.equal(*got), f"T={tokens}")
+            want = self._cold(cold, x, topk, w, remaps, base.clone(), False)
+            self.assertTrue(torch.equal(got[0], want), f"T={tokens}")
 
     @torch.inference_mode()
     def test_input_rotations(self):
@@ -287,7 +395,7 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
                     clean = self._cold(layer, x, topk, w, remaps, base.clone(), True)
                     with cold_call.poisoned_buffers():
                         dirty = self._cold(
-                            layer, x, topk, w, remaps, base.clone(), True
+                            layer, x, topk, w, remaps, base.clone(), "rows"
                         )
                 self.assertTrue(torch.equal(clean, dirty), f"T={tokens} {compact}")
 
@@ -298,11 +406,11 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
         for tokens in (1, 2, 4, 9, 54, 150):
             x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
             out_buf = base.clone()
-            self._cold(layer, x, topk, w, remaps, out_buf.clone(), True)
+            self._cold(layer, x, topk, w, remaps, out_buf.clone(), "rows")
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                out = self._cold(layer, x, topk, w, remaps, out_buf, True)
+                out = self._cold(layer, x, topk, w, remaps, out_buf, "rows")
             for skip in (None, (codes.lo, codes.hi), (0, codes.lo)):
                 x2, topk2, w2, base2, *_ = self._inputs(tokens, layer.num_cold, skip)
                 for old, new in ((x, x2), (topk, topk2), (w, w2), (out_buf, base2)):
@@ -325,7 +433,7 @@ class TestColdFitqCodesGPU(cold_call.TestColdCallGPU):
             with patch.object(jit_cache, "find_prebuilt", find):
                 for tokens in (1, 2, 3, 9, 54, 65, 2048):
                     x, topk, w, base, *remaps = self._inputs(tokens, layer.num_cold)
-                    self._cold(layer, x, topk, w, remaps, base, True)
+                    self._cold(layer, x, topk, w, remaps, base, "rows")
         parts = ("gguf_moe_vec", "gguf_moe_mmq", "gguf_moe_cold", "fitq", "silu")
         self.assertEqual([n for n in loaded if any(p in n for p in parts)], [])
 

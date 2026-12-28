@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.moe import fitq_codes_moe as op
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import hotcold as hc
 from sglang.srt.layers.quantization import hotcold_fitq as hf
@@ -70,6 +71,7 @@ class TestCodesCall(CustomTestCase):
         self.assertEqual(chosen["fitq_codes_mmq"], {(64, order, 256)})
         self.assertNotIn("fitq_moe_mmq", chosen)
         self.assertEqual(all_of["_jit_fitq_codes_act_module"], (2,))
+        self.assertIn("_jit_fitq_codes_split_module", all_of)
         self.assertEqual(all_of["_jit_fitq_codes_sum_module"], (6, 2))
         self.assertTrue(all("with the other groups" in p for p in paths.values()))
 
@@ -125,6 +127,46 @@ class TestCodesCall(CustomTestCase):
         self.assertEqual(blocks, [(512, 128), (512, 256)])
         with self.assertRaisesRegex(ValueError, "3 cold groups, 0 pairs"):
             hf.build_kernels(groups, (512, 1024), LIMIT)
+
+    def test_the_split_makes_the_rows_of_a_decode_batch(self):
+        """When split_with_rows takes the launch, with which block, and with the Q8_1 rows
+        exactly when the ggml groups go into the codes' launch."""
+        made = types.SimpleNamespace(**dict.fromkeys(op.SplitRows._fields))
+        calls = []
+
+        def launch(ids, hot, cold, num_cold, block, x, w13, code, rotation, with_q8):
+            calls.append((num_cold, block, code, rotation, with_q8))
+            return made
+
+        def split(tokens, *types_, dtype=torch.bfloat16):
+            calls.clear()
+            groups = groups_of(*types_)
+            weights = [(torch.empty(4, 8, 1), torch.empty(4, 8, 1)) for _ in groups]
+            for w13, _ in weights:
+                w13.fitq_input_block = 512
+            ids = torch.zeros(tokens, 6, dtype=torch.int32)
+            x = torch.zeros(tokens, 1024, dtype=dtype)
+            num_cold = 4 * len(groups)
+            got = hx.split_with_rows(x, ids, ids, ids, groups, weights, num_cold)
+            self.assertEqual(got is not None, bool(calls))
+            return calls[0] if calls else None
+
+        with patch.object(op, "fitq_codes_split_rows", launch):
+            self.assertEqual(split(1, IQ3_NT, FQ3), (8, 0, FQ3, 512, True))
+            self.assertEqual(split(6, IQ3_NT, FQ3), (8, 4, FQ3, 512, True))
+            self.assertEqual(split(64, FQ1P5, FQ3), (8, 4, FQ1P5, 512, False))
+            self.assertEqual(split(6, FQ3), (4, 4, FQ3, 512, False))
+            self.assertFalse(split(6, IQ4_KS, FQ3)[-1])
+            self.assertIsNone(split(65, FQ3))  # a prompt batch
+            self.assertIsNone(split(6, FQ3, dtype=torch.float16))
+            with envs.SGLANG_HOTCOLD_DECODE_SPLIT_ROWS.override(False):
+                self.assertIsNone(split(6, FQ3))
+            with envs.SGLANG_HOTCOLD_DECODE_ALIGN.override(False):
+                self.assertIsNone(split(6, FQ3))  # the call groups the routes itself
+            with patch.object(hc.HotColdImatrixCollector, "get", lambda: object()):
+                self.assertIsNone(split(6, FQ3))
+            with patch.object(hc, "select_cold_group_paths", lambda *a, **k: None):
+                self.assertIsNone(split(6, IQ3_NT, FQ3))
 
     def test_a_layer_of_the_1_0_code_alone_keeps_its_call(self):
         def no(*args, **kwargs):

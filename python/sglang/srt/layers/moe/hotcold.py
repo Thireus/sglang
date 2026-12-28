@@ -315,13 +315,21 @@ class HotColdFusedMoE(nn.Module):
         # tier aligns them itself. The same routes in every block's expert either way.
         aligned = None
         block = 0
+        split = None
         if (
             not self.zero_cold
             and _split_kernel_serves(topk_ids)
             and envs.SGLANG_HOTCOLD_SPLIT_KERNEL.get()
         ):
-            block = self.cold.decode_align_block(hidden_states.shape[0])
-        if block:
+            # with experts in FITQ 2.0's codes the same launch makes their activations
+            split = self.cold.split_with_rows(
+                hidden_states, topk_ids, self.remap_hot, self.remap_cold
+            )
+            if split is None:
+                block = self.cold.decode_align_block(hidden_states.shape[0])
+        if split is not None:
+            hot_ids, cold_ids, aligned = split
+        elif block:
             hot_ids, cold_ids, sorted_ids, expert_ids, post_padded = (
                 _split_align_kernel(
                     topk_ids, self.remap_hot, self.remap_cold, self.num_cold, block

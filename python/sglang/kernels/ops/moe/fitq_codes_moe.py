@@ -9,8 +9,9 @@ FITQ's codes (``model_loader/fitq_matrix.py``), a group a code.
 layer's packed matrices, and every launch here takes it whole. They read a matrix's signs
 only, so a module serves any codes and depends on the NUMBER of groups alone. The rotated
 rows, the Q8_1 rows of the other experts and the sums are bit for bit those of
-``fitq_moe.py`` where that serves the layer. The projections: ``fitq_codes_vec.py``,
-``fitq_codes_mmq.py``.
+``fitq_moe.py`` where that serves the layer. ``fitq_codes_split_rows`` makes the first of
+them in the launch that splits a decode batch's routes. The projections:
+``fitq_codes_vec.py``, ``fitq_codes_mmq.py``.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe.fitq_moe import RotatedRows, _limit, _q8_rows, _rows
+from sglang.kernels.ops.moe.gguf_moe_split import (
+    gguf_moe_split_align_serves,
+    gguf_moe_split_serves,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -81,6 +86,91 @@ def _jit_fitq_codes_sum_module(top_k: int, groups: int) -> Module:
             (name, f"FitqCodesSum<{args}>::{name}") for name in ("fold", "rows")
         ],
     )
+
+
+@cache_once
+def _jit_fitq_codes_split_module() -> Module:
+    return load_jit(
+        "fitq_codes_split",
+        cuda_files=["moe/fitq_codes_split.cuh"],
+        cuda_wrappers=[("split_rows", "fitq_codes_split_rows")],
+        # the flags of the activations' module: the rows must round alike
+        extra_cuda_cflags=["-use_fast_math"],
+    )
+
+
+class SplitRows(NamedTuple):
+    """What ``fitq_codes_split_rows`` makes: ``gguf_moe_split_align``'s five tensors (None
+    for the last three with block 0), the rotated rows and the Q8_1 rows (or None)."""
+
+    hot_ids: torch.Tensor
+    cold_ids: torch.Tensor
+    sorted_ids: Optional[torch.Tensor]
+    expert_ids: Optional[torch.Tensor]
+    num_post_padded: Optional[torch.Tensor]
+    rotated: RotatedRows
+    quantized: Optional[torch.Tensor]
+
+
+@debug_kernel_api
+def fitq_codes_split_rows(
+    ids: torch.Tensor,
+    remap_hot: torch.Tensor,
+    remap_cold: torch.Tensor,
+    num_cold: int,
+    block: int,
+    input: torch.Tensor,
+    w13: torch.Tensor,
+    code: int,
+    rotation: int,
+    with_q8: bool = False,
+) -> SplitRows:
+    """``gguf_moe_split_align`` of ``ids`` int32 [tokens, top_k] (``block`` 0:
+    ``gguf_moe_split``) and ``fitq_codes_input_rows`` of ``input`` bf16 [tokens, hidden],
+    both kinds of rows of every token with a cold route, in one launch. ``w13``: a gate/up
+    tensor of the layer, in ``code``; ``rotation``: the columns the input rotation of the
+    gate and up matrices ties together."""
+    if not gguf_moe_split_serves(ids, remap_hot):
+        raise ValueError("fitq_codes_split_rows needs contiguous int32 ids on CUDA")
+    if block and not gguf_moe_split_align_serves(num_cold, block):
+        raise ValueError(
+            f"fitq_codes_split_rows does not serve {num_cold} cold experts in blocks of {block}"
+        )
+    tokens, k = input.shape
+    hot_ids, cold_ids = torch.empty_like(ids), torch.empty_like(ids)
+    aligned = (None, None, None)
+    if block:
+        # moe_align_block_size's capacities, as gguf_moe_split_align's
+        routes = ids.numel()
+        capacity = routes + (num_cold + 1) * (block - 1)
+        if routes < num_cold + 1:
+            capacity = routes * block
+        capacity = max((capacity + 3) // 4 * 4, 4)
+        aligned = tuple(
+            torch.empty((n,), dtype=torch.int32, device=ids.device)
+            for n in (capacity, -(-capacity // block), 1)
+        )
+    out = _rows(tokens, k, input.device)
+    quantized = _q8_rows(tokens, k, input.device) if with_q8 else None
+    _jit_fitq_codes_split_module().split_rows(
+        ids.view(-1),
+        remap_hot,
+        remap_cold,
+        hot_ids.view(-1),
+        cold_ids.view(-1),
+        *(aligned if block else (hot_ids.view(-1),) * 3),
+        input,
+        w13,
+        *out,
+        quantized if with_q8 else out.sum,
+        int(num_cold),
+        int(block),
+        int(code),
+        int(w13.shape[1] // 2),
+        int(rotation),
+        int(with_q8),
+    )
+    return SplitRows(hot_ids, cold_ids, *aligned, out, quantized)
 
 
 @debug_kernel_api
