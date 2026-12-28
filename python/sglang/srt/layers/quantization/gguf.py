@@ -81,9 +81,12 @@ if _is_cuda:
     )
     from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
         GGUF_MOE_MMQ_STAGED_BLOCKS,
+        GGUF_MOE_MMQ_STAGED_RUNS,
         _jit_gguf_moe_mmq_staged_module,
+        _jit_gguf_moe_mmq_staged_run_module,
         gguf_moe_mmq_staged,
         gguf_moe_mmq_staged_blocks,
+        gguf_moe_mmq_staged_runs,
     )
     from sglang.kernels.ops.moe.gguf_moe_mmq_wide import (
         GGUF_MOE_MMQ_WIDE_BLOCKS,
@@ -756,7 +759,7 @@ def fused_mul_mat_gguf(
 # per expert of the batch (tokens x top-k / experts), not at a token count: with top-8
 # of 128 experts and top-8 of 256 the same type crosses at the same load, at half and at
 # twice the token count.
-_MOE_KERNEL_MODES = ("auto", "legacy", "vec", "vecm", "mmq", "wide", "staged")
+_MOE_KERNEL_MODES = ("auto", "legacy", "vec", "vecm", "mmq", "wide", "staged", "run")
 # A type's batched kernel (staged, wide or 16-route MMQ) serves a batch from this many
 # routes per expert; a layer of two types takes the larger value. Measured on an RTX
 # 5090, one all-GGUF MoE layer (gate/up, SiLU, down, sum) of every type on random valid
@@ -794,6 +797,14 @@ _MOE_MMQ_DEFAULT_MIN_LOAD = 2.0
 # types' MMQ load: at half a route per expert it is more than 1 % faster than the vector
 # kernel for 38 of the 41 types on 128 experts and for every type measured on 256.
 _MOE_VECM_MIN_LOAD = 0.5
+# The staged kernel's run form (a CTA takes up to MMQ_STAGED_RUN blocks of 64 routes of
+# one expert and unpacks its weights once for all of them) serves a batch from this many
+# routes per expert, the load at which an average expert fills one block: below it
+# hardly an expert has a second block and the two kernels do the same work. IQ2_S has a
+# staged kernel of its own, which the run form (the template of the other types) only
+# passes when an expert has two blocks.
+_MOE_RUN_MIN_LOAD = {int(WeightType.IQ2_S): 128.0}
+_MOE_RUN_DEFAULT_MIN_LOAD = 64.0
 _MOE_VECM_TYPES = frozenset(GGUF_MOE_VEC_MULTI_TYPES) if _is_cuda else frozenset()
 _MOE_WIDE_TYPES = frozenset(GGUF_MOE_MMQ_WIDE_TYPES) if _is_cuda else frozenset()
 
@@ -814,6 +825,15 @@ def moe_mmq_min_load(w13_type: int, w2_type: int) -> float:
     """Routes per expert from which the batched kernel serves a layer of these types."""
     return max(
         _MOE_MMQ_MIN_LOAD.get(int(t), _MOE_MMQ_DEFAULT_MIN_LOAD)
+        for t in (w13_type, w2_type)
+    )
+
+
+def moe_run_min_load(w13_type: int, w2_type: int) -> float:
+    """Routes per expert from which the staged kernel's run form serves a layer of
+    these types."""
+    return max(
+        _MOE_RUN_MIN_LOAD.get(int(t), _MOE_RUN_DEFAULT_MIN_LOAD)
         for t in (w13_type, w2_type)
     )
 
@@ -884,14 +904,15 @@ def moe_fast_kernels(
     w2_type: int,
     vec: bool,
     mmq: bool,
-) -> Tuple[int, int, int]:
-    """(vecm, wide, staged): the routes of one expert per block of the multi-route
-    vector kernel, and per CTA of the wide-block and of the staged MMQ kernel, for a
-    layer's two projections; 0 where a kernel does not serve the layer. ``vec`` and
-    ``mmq``: moe_native_kernels' answer (a kernel serves what the kernel whose bits it
-    gives serves)."""
+) -> Tuple[int, int, int, int]:
+    """(vecm, wide, staged, run): the routes of one expert per block of the multi-route
+    vector kernel, per CTA of the wide-block and per block of the staged MMQ kernel, and
+    the blocks of one expert a CTA of the staged kernel's run form takes, for a layer's
+    two projections; 0 where a kernel does not serve the layer. ``vec`` and ``mmq``:
+    moe_native_kernels' answer (a kernel serves what the kernel whose bits it gives
+    serves)."""
     types = (int(w13_type), int(w2_type))
-    vecm = wide = staged = 0
+    vecm = wide = staged = run = 0
     if vec and all(t in _MOE_VECM_TYPES for t in types):
         vecm = envs.SGLANG_GGUF_MOE_VECM_ROUTES.get()
         if vecm not in GGUF_MOE_VEC_MULTI_ROUTES:
@@ -917,7 +938,19 @@ def moe_fast_kernels(
             and _moe_staged_holds(w2)
         ):
             staged = block
-    return vecm, wide, staged
+            length = envs.SGLANG_GGUF_MOE_MMQ_STAGED_RUN.get()
+            runs = set(gguf_moe_mmq_staged_runs(types[0], block)) & set(
+                gguf_moe_mmq_staged_runs(types[1], block)
+            )
+            if length > 1:
+                if length not in GGUF_MOE_MMQ_STAGED_RUNS:
+                    raise ValueError(
+                        f"SGLANG_GGUF_MOE_MMQ_STAGED_RUN must be 0, 1 or one of "
+                        f"{GGUF_MOE_MMQ_STAGED_RUNS}, got {length}"
+                    )
+                if length in runs:
+                    run = length
+    return vecm, wide, staged, run
 
 
 def select_moe_kernel(
@@ -932,17 +965,18 @@ def select_moe_kernel(
     vecm: int = 0,
     wide: int = 0,
     staged: int = 0,
+    run: int = 0,
 ) -> Tuple[str, int]:
     """(kernel, block) of an all-GGUF MoE layer for a batch of ``tokens``: "vec",
-    "vecm", "mmq", "wide" or "staged" with its block of routes (0 for "vec"), or
-    ("", 0) where no kernel of these serves the layer's types. The same answer for a
-    given (mode, tokens, shapes, types): it never looks at the routes, so a captured
-    graph and its replay agree.
+    "vecm", "mmq", "wide", "staged" or "run" (the staged kernel's run form) with its
+    block of routes (0 for "vec"), or ("", 0) where no kernel of these serves the
+    layer's types. The same answer for a given (mode, tokens, shapes, types): it never
+    looks at the routes, so a captured graph and its replay agree.
 
-    ``vec``, ``mmq``: moe_native_kernels; ``vecm``, ``wide``, ``staged``:
-    moe_fast_kernels. auto: by the batch's load (see _MOE_MMQ_MIN_LOAD); a batch of
-    one token stays on the vector kernel (its routes go to different experts: no
-    block has two)."""
+    ``vec``, ``mmq``: moe_native_kernels; ``vecm``, ``wide``, ``staged``, ``run``:
+    moe_fast_kernels. auto: by the batch's load (see _MOE_MMQ_MIN_LOAD and
+    _MOE_RUN_MIN_LOAD); a batch of one token stays on the vector kernel (its routes go
+    to different experts: no block has two)."""
     if mode == "legacy":
         if mmq and tokens > MOE_MMQ_MIN_TOKENS:
             return "mmq", gguf_moe_mmq_block_size(w13_type)
@@ -954,6 +988,7 @@ def select_moe_kernel(
             "mmq": gguf_moe_mmq_block_size(w13_type) if mmq else 0,
             "wide": wide,
             "staged": staged,
+            "run": staged if run else 0,
         }[mode]
         if not block:
             raise RuntimeError(
@@ -964,6 +999,8 @@ def select_moe_kernel(
     load = tokens * top_k / experts
     if mmq and tokens > 1 and load >= moe_mmq_min_load(w13_type, w2_type):
         if staged:
+            if run and load >= moe_run_min_load(w13_type, w2_type):
+                return "run", staged
             return "staged", staged
         if wide:
             return "wide", wide
@@ -984,12 +1021,17 @@ def moe_kernels_in_use(
     vecm: int = 0,
     wide: int = 0,
     staged: int = 0,
+    run: int = 0,
 ) -> frozenset:
     """Every (kernel, block) select_moe_kernel answers for a layer over all batch sizes
     (what the layer builds at load): its answers at one and two tokens and around the
     first batch of each load and token threshold."""
     probes = {1, 2, MOE_MMQ_MIN_TOKENS + 1}
-    for load in (_MOE_VECM_MIN_LOAD, moe_mmq_min_load(w13_type, w2_type)):
+    for load in (
+        _MOE_VECM_MIN_LOAD,
+        moe_mmq_min_load(w13_type, w2_type),
+        moe_run_min_load(w13_type, w2_type),
+    ):
         first = math.ceil(load * experts / top_k)
         probes.update(max(1, first + step) for step in (-1, 0, 1))
     return frozenset(
@@ -1005,6 +1047,7 @@ def moe_kernels_in_use(
             vecm,
             wide,
             staged,
+            run,
         )
         for tokens in probes
     )
@@ -1224,7 +1267,7 @@ def _fused_moe_gguf(
     fast = (
         moe_fast_kernels(w1, w2, qweight_type, qweight_type2, vec, mmq)
         if mode != "legacy"
-        else (0, 0, 0)
+        else (0, 0, 0, 0)
     )
     kernel, block = select_moe_kernel(
         mode,
@@ -1284,11 +1327,11 @@ def _fused_moe_gguf(
         )
         # TODO(FlamingoPg): maybe we can use moe_sum_reduce here?
         out_hidden_states = sum_expert_outputs(out)
-    elif kernel in ("mmq", "wide", "staged", "vecm"):
+    elif kernel in ("mmq", "wide", "staged", "run", "vecm"):
         # the routes grouped per expert in blocks: the batched MoE MMQ kernels
-        # (kernels/ops/moe/gguf_moe_mmq.py; the wide-block and the staged kernel give
-        # the 16-route kernel's bits) and the multi-route vector kernel (the vector
-        # kernel's bits per route)
+        # (kernels/ops/moe/gguf_moe_mmq.py; the wide-block kernel, the staged kernel
+        # and its run form give the 16-route kernel's bits) and the multi-route vector
+        # kernel (the vector kernel's bits per route)
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
@@ -1310,10 +1353,12 @@ def _fused_moe_gguf(
             if kernel == "vecm":
                 project = gguf_moe_vec_multi
                 extra["lanes"] = envs.SGLANG_GGUF_MOE_VECM_LANES.get()
+            elif kernel == "wide":
+                project = gguf_moe_mmq_wide
             else:
-                project = (
-                    gguf_moe_mmq_staged if kernel == "staged" else gguf_moe_mmq_wide
-                )
+                project = gguf_moe_mmq_staged
+                if kernel == "run":
+                    extra["run"] = fast[3]
         out = project(
             x, w1, *aligned, qweight_type, N, top_k, num_tokens, block, **extra
         )
@@ -1816,10 +1861,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         projection of the layer runs on it, and every kernel fused_moe_gguf can take
         for the layer at some batch size (moe_kernels_in_use: the vector kernels of
         both types, the multi-route vector kernel, the staged or the wide-block MMQ
-        kernel, the one-launch sum), with the alignment that groups the routes per
-        expert in front of every kernel but the vector kernel, and the activation. The
-        packed widths are known here, so the padding an sgl_kernel MMQ projection needs
-        is chosen once too (select_gguf_moe)."""
+        kernel, the staged kernel's run form, the one-launch sum), with the alignment
+        that groups the routes per expert in front of every kernel but the vector
+        kernel, and the activation. The packed widths are known here, so the padding
+        an sgl_kernel MMQ projection needs is chosen once too (select_gguf_moe)."""
         layer.materialize_gguf_weights()
         if isinstance(layer.w13_qweight, UninitializedParameter) or isinstance(
             layer.w2_qweight, UninitializedParameter
@@ -1917,19 +1962,17 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     qweight, w2, w13_type, w2_type, _CLASSIC_MMQ_MAX_INDEX + 1
                 )
             )
+        fast = {
+            native: moe_fast_kernels(qweight, w2, w13_type, w2_type, *native)
+            for native in served
+        }
+        run = max(numbers[3] for numbers in fast.values())
         in_use = frozenset().union(
             *(
                 moe_kernels_in_use(
-                    mode,
-                    top_k,
-                    experts,
-                    w13_type,
-                    w2_type,
-                    vec,
-                    mmq,
-                    *moe_fast_kernels(qweight, w2, w13_type, w2_type, vec, mmq),
+                    mode, top_k, experts, w13_type, w2_type, *native, *numbers
                 )
-                for vec, mmq in served
+                for native, numbers in fast.items()
             )
         )
         for kernel, block in sorted(in_use):
@@ -1946,6 +1989,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                     )
                 elif kernel == "staged":
                     _jit_gguf_moe_mmq_staged_module(dtype, qweight_type, block)
+                elif kernel == "run":
+                    _jit_gguf_moe_mmq_staged_run_module(dtype, qweight_type, block, run)
                 elif kernel == "wide":
                     _jit_gguf_moe_mmq_wide_module(dtype, qweight_type, block, True)
                 elif kernel == "mmq":
