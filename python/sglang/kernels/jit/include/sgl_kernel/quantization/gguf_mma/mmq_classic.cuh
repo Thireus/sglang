@@ -969,7 +969,7 @@ static __device__ __forceinline__ void load_tiles_iq1_m(
 // 8 (scale, min) pairs a row, one a 32 values; y: block_q8_1_mmq with mmq_ds headers. An element
 // adds dB x (C x scale + sum of the 8-bit activations x min) a 32 values.
 template <int mmq_x, int mmq_y>
-static __device__ __forceinline__ void
+static __device__ __forceinline__ MmqProductName<MmqProduct::kPair32>
 vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
   typedef tile<16, 8, int> tile_A;
   typedef tile<8, 8, int> tile_B;
@@ -1043,12 +1043,13 @@ vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, floa
       }
     }
   }
+  return {};
 }
 
 // Q2_K: 16 (scale, min) pairs a row, one a 16 values; y: the D4 layout. The sums of the 8-bit
 // activations of each 16 values come from products against a tile of ones.
 template <int mmq_x, int mmq_y>
-static __device__ __forceinline__ void
+static __device__ __forceinline__ MmqProductName<MmqProduct::kPair16>
 vec_dot_q2_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
   typedef tile<16, 4, int> tile_A;
   typedef tile<16, 8, int> tile_A_8;
@@ -1130,6 +1131,7 @@ vec_dot_q2_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, floa
       }
     }
   }
+  return {};
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1149,8 +1151,9 @@ vec_dot_q2_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, floa
       loader<mmq_y, need_check, kWarps>(x, t, kb, i_max, stride);                                       \
     }                                                                                                   \
     template <int mmq_x, int mmq_y>                                                                     \
-    static __device__ __forceinline__ void dot(const int* x, const int* y, float* sum, int k00) {       \
-      product<mmq_x, mmq_y>(x, y, sum, k00);                                                            \
+    static __device__ __forceinline__ auto dot(const int* x, const int* y, float* sum, int k00)         \
+        -> decltype(product<mmq_x, mmq_y>(x, y, sum, k00)) {                                            \
+      return product<mmq_x, mmq_y>(x, y, sum, k00);                                                     \
     }                                                                                                   \
   }
 

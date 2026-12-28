@@ -839,6 +839,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 w13_qweight_type=SimpleNamespace(weight_type=int(w13_type)),
                 w2_qweight=experts(w2_type, w13_values, w2_values),
                 w2_qweight_type=SimpleNamespace(weight_type=int(w2_type)),
+                materialize_gguf_weights=lambda: None,
             )
 
         Q = GGMLQuantizationType
