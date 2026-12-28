@@ -232,8 +232,7 @@ struct FitqCodesVec<kRoutes, fitq::TypeList<kCodeTypes...>, fitq::TypeList<kType
         split,
         warps,
         kRoutes == 1 ? 1 : 2);
-    constexpr int kRegisters =
-        kRoutes == 1 ? fitq::kCodesVecRegisters : fitq::codes_vec_multi_registers(Others::kCount > 0);
+    constexpr int kRegisters = fitq::codes_vec_registers<Codes, Others>(kRoutes > 1);
     CHECK_HOST(warps * 32 * kRegisters <= 65536) << "FITQ vector kernel: " << warps << " warps of " << kRegisters
                                                  << " registers a thread exceed a multiprocessor";
     const tvm::ffi::TensorView views[] = {output, others...};

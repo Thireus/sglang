@@ -8,7 +8,8 @@ hotcold_fitq.py's launches), and groups of ggml types. Every code multiplies the
 rotated 8-bit activations, so the steps are those of hotcold_fitq.py, one launch a step
 whatever the list:
 
-* a decode batch: the activations, gate/up, the SwiGLU, down, the folded sum. The vector
+* a decode batch: the activations (in the launch of the layer's route split:
+  ``split_with_rows``), gate/up, the SwiGLU, down, the folded sum. The vector
   launch (kernels/ops/moe/fitq_codes_vec.py) takes every code, 1020 too, and the ggml
   types it is built for;
 * a prompt batch: the tensor-core launch (fitq_codes_mmq.py) takes every code of 2.0 and
@@ -21,7 +22,7 @@ the same bits whichever launch makes it.
 from __future__ import annotations
 
 import logging
-from typing import Optional, Sequence, Tuple
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -36,6 +37,9 @@ from sglang.srt.model_loader.fitq_matrix import FITQ_COLD_TYPES
 logger = logging.getLogger(__name__)
 
 _KERNELS_LOGGED: set = set()
+
+# The most tokens whose rows the route split's launch makes: a decode batch's.
+SPLIT_ROWS_MAX_TOKENS = 64
 
 
 def _read_block(ggml_type: int, weight: torch.Tensor, matrices: int) -> int:
@@ -88,6 +92,81 @@ def _in_slot_order(codes, others, joined: bool):
     return sorted(enumerate(both), key=lambda item: item[1][1])
 
 
+class ReadyRows(NamedTuple):
+    """The gate/up projection's input as the route split's launch left it: the rotated
+    rows and, for the ggml groups in the codes' launch, the Q8_1 rows (or None)."""
+
+    rotated: tuple
+    quantized: Optional[torch.Tensor]
+
+
+def split_with_rows(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    remap_hot: torch.Tensor,
+    remap_cold: torch.Tensor,
+    groups: Sequence,
+    weights: Sequence,
+    num_cold: int,
+) -> Optional[tuple]:
+    """(hot_ids, cold_ids, aligned) of a decode batch whose route split also makes the
+    rows the gate/up projection reads (SGLANG_HOTCOLD_DECODE_SPLIT_ROWS): ``aligned`` is
+    what the cold call takes, (block, sorted_ids, expert_ids, num_post_padded,
+    ReadyRows), block 0 and None for the grouping of the one-route launch. None: the
+    split and the rows are launches of their own. The same bits either way; one answer
+    per (tokens, groups), so a captured graph and its replay agree."""
+    from sglang.kernels.ops.moe.fitq_codes_moe import fitq_codes_split_rows
+
+    tokens, top_k = topk_ids.shape
+    if (
+        not envs.SGLANG_HOTCOLD_DECODE_SPLIT_ROWS.get()
+        or not 0 < tokens <= SPLIT_ROWS_MAX_TOKENS
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or hc._cold_kernel_mode() == "legacy"
+        or hc.HotColdImatrixCollector.get() is not None
+    ):
+        return None
+    groups = tuple(groups)
+    if len(groups) == 1:
+        plans = (hf._plan(tokens, top_k, None),)
+        g = groups[0]
+        grouped = hc.select_decode_align(tokens, g.w13_type, g.w2_type, num_cold)
+    else:
+        plans = hc.select_cold_group_paths(tokens, groups, None, top_k)
+        grouped = hc.select_decode_align_groups(tokens, groups, num_cold)
+    if plans is None:
+        return None
+    mine = [i for i, g in enumerate(groups) if g.w13_type in FITQ_COLD_TYPES]
+    rest = [i for i in range(len(groups)) if i not in mine]
+    path, block = plans[mine[0]]
+    if path not in ("vec", "vecm") or block != grouped:
+        return None
+    with_q8 = _joined_decode(
+        (path, block),
+        tuple(plans[i] for i in rest),
+        tuple(groups[i].w13_type for i in mine),
+        tuple(groups[i].w13_type for i in rest),
+        tuple(groups[i].w2_type for i in rest),
+    )
+    code, w13 = groups[mine[0]].w13_type, weights[mine[0]][0]
+    made = fitq_codes_split_rows(
+        topk_ids,
+        remap_hot,
+        remap_cold,
+        num_cold,
+        block,
+        x,
+        w13,
+        code,
+        _block(code, w13, 2),
+        with_q8,
+    )
+    ready = ReadyRows(made.rotated, made.quantized)
+    aligned = (block, made.sorted_ids, made.expert_ids, made.num_post_padded, ready)
+    return made.hot_ids, made.cold_ids, aligned
+
+
 class CodesCall(hf._Call):
     """One cold call: the groups in FITQ's codes, the ggml groups and what all read."""
 
@@ -126,10 +205,11 @@ class CodesCall(hf._Call):
         for _, block in plans:
             if block and block not in self.aligns:
                 if aligned is not None and aligned[0] == block:
-                    self.aligns[block] = tuple(aligned[1:])
+                    self.aligns[block] = tuple(aligned[1:4])
                 else:
                     self.aligns[block] = hc._mmq_align(ids, block, num_cold)
         self.lanes = hc.select_vecm_lanes(self.tokens)
+        self.ready = aligned[4] if aligned is not None and len(aligned) > 4 else None
 
     def vec(self, act, weights, top_k, matrices, others):
         from sglang.kernels.ops.moe import fitq_codes_vec as op
@@ -160,9 +240,12 @@ class CodesCall(hf._Call):
             self.types2,
         )
         first = [g.lo for g in self.rest]
-        act, quantized = op.fitq_codes_input_rows(
-            self.x, self.codes, with_q8=joined, ids=self.ids
-        )
+        if self.ready is not None and joined == (self.ready.quantized is not None):
+            act, quantized = self.ready
+        else:
+            act, quantized = op.fitq_codes_input_rows(
+                self.x, self.codes, with_q8=joined, ids=self.ids
+            )
         others = None
         if joined:
             others = OtherExperts(self.rest13, self.types13, first, quantized)
@@ -405,6 +488,7 @@ def call_modules(groups: Sequence, shapes: Tuple[int, int], limit: Optional[floa
         from sglang.kernels.ops.moe.gguf_moe_split import _jit_gguf_moe_split_module
 
         need(_jit_gguf_moe_split_module)
+        need(moe._jit_fitq_codes_split_module)
     return modules, paths
 
 

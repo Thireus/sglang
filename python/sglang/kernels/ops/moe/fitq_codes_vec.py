@@ -102,8 +102,8 @@ def _project(act, experts, ids, blocks, top_k, matrices, others, routes, lanes, 
     rotated = torch.empty((count, rows), dtype=torch.float32, device=device)
     weights, first, out, live = _other_args(others, rows, count, device, None)
     split, warps = shape or _vec_shape(k)
-    if shape is None and not routes and not live:
-        # few blocks of threads, none of ggml types: of one pair of tile rows each
+    if shape is None and not live:
+        # no blocks of ggml types, whose rows these would be too: one pair of tile rows each
         warps = split
     _jit_fitq_codes_vec_module(
         routes, experts.types, others.types if live else ()
