@@ -92,6 +92,13 @@ class IkGGUFReader(gguf.GGUFReader):
                 raise GGMLTypeError(f"{name}: {e}") from None
             tensors.append(self._ik_tensor(field, name, dims, t, data_offs))
         self.tensors = tensors
+        from sglang.srt.model_loader.gguf_ik.ternary import (
+            check_ids_by_size,
+            check_prism,
+        )
+
+        check_ids_by_size(self, tensors)
+        check_prism(self)
 
     def _classic_tensor(self, field, name, dims, raw, data_offs):
         # The same steps as gguf.GGUFReader._build_tensors, for one tensor.
@@ -134,12 +141,18 @@ class IkGGUFReader(gguf.GGUFReader):
         except GGMLTypeError as e:
             raise GGMLTypeError(f"{name}: {e}") from None
         n_bytes = n_elems // ne[0] * rb
+        from sglang.srt.model_loader.gguf_ik.ternary import i2s_tensor_bytes
+
+        # I2_S: the codes of the whole tensor, then one float scale (ggml_nbytes)
+        n_bytes = i2s_tensor_bytes(t, ne) or n_bytes
         if data_offs + n_bytes > len(self.data):
             raise GGMLTypeError(
                 f"{name}: {t.name} {ne} needs {n_bytes} bytes at offset "
                 f"{data_offs}, past the end of the file ({len(self.data)} bytes)"
             )
         np_dims = tuple(reversed(ne[1:])) + (rb,)
+        if i2s_tensor_bytes(t, ne):
+            np_dims = (n_bytes,)
         return ReaderTensor(
             name=name,
             tensor_type=t,

@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 # ggml type id -> (name, values a block, bytes a block, row header bytes): the
 # types jit/csrc/gemm/gguf_dequantize.cuh has a Format for.
 GGUF_DEQUANTIZE_TYPES: Dict[int, Tuple[str, int, int, int]] = {
+    42: ("Q2_0", 64, 18, 0),
+    346: ("IQ3_KS_R16", 32, 13, 4),
+    397: ("Q8_K_R16", 256, 260, 0),
     133: ("Q6_0", 32, 26, 0),
     134: ("IQ1_BN", 64, 13, 2),
     135: ("IQ2_BN", 64, 16, 4),
@@ -99,6 +102,20 @@ _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 # (code bytes a block below), then the 16 bytes of exact columns the loader appends.
 NT_ROW: Dict[int, int] = {171: 64, 172: 48}
 NT_EXACT_BYTES = 16
+# IQ3_KS_R16 as the loader serves it (gguf_ik.rowgroups): a float row scale, then the
+# blocks of 256 values of IQ3_KS (102 bytes), not the table's blocks of 32 (ik's type
+# traits round its 204 bytes for 16 rows x 32 values up to 13 bytes a row).
+R16_IQ3_KS = 346
+
+
+def _iq3_ks_r16_columns(row_bytes: int) -> int:
+    blocks, rest = divmod(row_bytes - 4, 102)
+    if blocks <= 0 or rest:
+        raise ValueError(
+            f"IQ3_KS_R16: a row of {row_bytes} bytes is not a float row scale plus "
+            f"whole blocks of 256 values in 102 bytes"
+        )
+    return blocks * 256
 
 
 def gguf_dequantize_nt_row_bytes(quant_type: int, k: int) -> int:
@@ -109,6 +126,8 @@ def gguf_dequantize_nt_row_bytes(quant_type: int, k: int) -> int:
 
 def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
     """Values in a row of ``row_bytes`` packed bytes of ``quant_type``."""
+    if int(quant_type) == R16_IQ3_KS:
+        return _iq3_ks_r16_columns(row_bytes)
     fmt = GGUF_DEQUANTIZE_TYPES.get(
         int(quant_type)
     ) or GGUF_DEQUANTIZE_CLASSIC_TYPES.get(int(quant_type))

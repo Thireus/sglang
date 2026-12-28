@@ -300,10 +300,7 @@ class TestIkTypes(_Tmp):
             ],
         )
         a, b, c, d = IkGGUFReader(self.p("x.gguf")).tensors
-        with self.assertRaisesRegex(
-            GGMLTypeError, "a.weight: type IQ3_KS_R16 .*no dequantise or matmul kernel"
-        ):
-            served_type(a)
+        self.assertEqual(served_type(a).name, "IQ3_KS_R16")  # regrouped at load
         # Q8_KV_R8 is restored to Q8_KV, whose rows carry 4 more bytes (the sum)
         st, rows = served_tensor(d)
         self.assertEqual(st.name, "Q8_KV")
