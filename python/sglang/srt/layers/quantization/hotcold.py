@@ -37,8 +37,9 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
-from sglang.srt.model_loader import fitq
+from sglang.srt.model_loader import fitq_matrix
 from sglang.srt.model_loader.fitq import FITQ_TYPES
+from sglang.srt.model_loader.fitq_matrix import FITQ_COLD_TYPES
 from sglang.srt.model_loader.gguf_ik.types import GGUF_NATIVE_IDS, native_served_ids
 from sglang.srt.model_loader.hotcold_manifest import (
     COLD_NT_TYPES,
@@ -427,12 +428,13 @@ def dequantize_cold_rows(
     packed: torch.Tensor, ggml_type: int, matrices: int = 1
 ) -> torch.Tensor:
     """float32 [..., K] from packed rows [..., row_bytes]; CPU, gguf-py types and FITQ's
-    2-bit code, whose tensor holds ``matrices`` whole matrices an expert one after the
+    codes, whose tensor holds ``matrices`` whole matrices an expert one after the
     other (2: gate, up)."""
-    if int(ggml_type) in FITQ_TYPES:
+    if int(ggml_type) in FITQ_COLD_TYPES:
         experts, rows, size = packed.shape
         whole = packed.detach().to("cpu").view(-1, rows // matrices, size)
-        return torch.stack([fitq.dequantize(m) for m in whole]).view(experts, rows, -1)
+        out = [fitq_matrix.dequantize(int(ggml_type), m) for m in whole]
+        return torch.stack(out).view(experts, rows, -1)
     import gguf
     import numpy as np
 
@@ -2143,9 +2145,11 @@ class ColdGGUFExperts(nn.Module):
                     f"non-empty slot ranges from 0, got {[(g.name, g.lo, g.hi) for g in groups]}"
                 )
             lo = g.hi
-        if sum(g.w13_type in FITQ_TYPES for g in groups) > 1:
+        coded = [g.w13_type for g in groups if g.w13_type in FITQ_COLD_TYPES]
+        if len(set(coded)) != len(coded):
             raise ValueError(
-                f"hot/cold layer {self.layer_id}: one cold group at most in FITQ's 2-bit code"
+                f"hot/cold layer {self.layer_id}: one cold group at most in one FITQ "
+                f"code, got the types {coded}"
             )
         if lo != self.num_cold:
             raise ValueError(
@@ -2253,18 +2257,34 @@ class ColdGGUFExperts(nn.Module):
                 loaded, self.hidden_size if role == "w13" else inter, name
             )
         target.copy_(loaded)
-        if ggml_type in FITQ_TYPES:
+        if ggml_type in FITQ_COLD_TYPES:
             # on the parameter's device: every packed value is decoded once
-            other = None
-            if role == "w13" and loaded_of["w13"] == {0, 1}:
-                other = param.data[:, (1 - shard_id) * inter : (2 - shard_id) * inter]
-            check_cold_fitq(target, name, shared_signs=role == "w13", other=other)
+            others = self._loaded_fitq_inputs(param, shard_id) if role == "w13" else ()
+            check_cold_fitq(target, ggml_type, name, role == "w13", others)
         self._reference = None
+
+    def _loaded_fitq_inputs(self, param: Parameter, shard_id: int) -> list:
+        """(type, matrices) of the layer's loaded gate and up halves in FITQ codes, of
+        every group, without the half ``shard_id`` of ``param``: all of them read one
+        rotated copy of the layer's input."""
+        inter = self.intermediate_size
+        halves = []
+        for w13, _ in self.group_weights():
+            _, group, w13_type, _ = self._param_role(w13)
+            loaded = self._loaded if group is None else self._loaded[group]
+            if w13_type in FITQ_COLD_TYPES:
+                halves += [
+                    (w13_type, w13.data[:, i * inter : (i + 1) * inter])
+                    for i in sorted(loaded["w13"])
+                    if w13 is not param or i != shard_id
+                ]
+        return halves
 
     def check_kernels(self) -> None:
         """At load on CUDA: build the kernels this layer will run (the JIT compiles
         here instead of at the first request) and refuse a type they lack. A layer
         of several cold groups builds every group's."""
+        self._refuse_fitq_without_kernels()
         if self.groups is not None:
             if any(g.w13_type in FITQ_TYPES for g in self.groups):
                 self._check_fitq_kernels()
@@ -2288,6 +2308,21 @@ class ColdGGUFExperts(nn.Module):
             self.num_cold,
             (self.w13_qweight, self.w2_qweight),
         )
+
+    def _refuse_fitq_without_kernels(self) -> None:
+        """FITQ's codes of 2.0 are read and checked, but no kernel multiplies with them."""
+        pairs = zip(self.groups or (self,), self.group_weights())
+        types = [g.w13_type for g, pair in pairs if pair[0].is_cuda]
+        missing = [
+            t
+            for t in types
+            if t in FITQ_COLD_TYPES and t not in COLD_PATH_TYPES["vecm"]
+        ]
+        if missing:
+            raise RuntimeError(
+                f"hot/cold layer {self.layer_id}: no kernel serves cold experts in "
+                + ", ".join(f"{FITQ_COLD_TYPES[t]}, type {t}" for t in missing)
+            )
 
     def _check_fitq_kernels(self) -> None:
         """check_kernels of a layer with experts in FITQ's 2-bit code: the kernels of
