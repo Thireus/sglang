@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
 import msgspec
@@ -74,11 +75,30 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
-def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+@lru_cache(maxsize=None)
+def _mxfp8_lm_head_backend(k: int) -> Optional[str]:
+    from sglang.srt.layers.quantization.fp8_utils import mxfp8_small_m_backend
+
+    backend = mxfp8_small_m_backend(k)
+    if backend is None:
+        logger.warning(
+            "--speculative-dspark-lm-head-dtype mxfp8: this device has no fast MXFP8 "
+            "GEMM for an lm_head with K=%d; the draft keeps the lm_head's own dtype.",
+            k,
+        )
+    return backend
+
+
+def _mxfp8_lm_head_matmul(
+    hidden: torch.Tensor, lm_head: nn.Module, backend: str
+) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
     from sglang.srt.layers.quantization.batch_invariant_quant import (
         use_flashinfer_bi_quantizers,
+    )
+    from sglang.srt.layers.quantization.fp8_utils import (
+        flashinfer_mxfp8_blockscaled_linear,
     )
 
     weight = lm_head.weight
@@ -93,10 +113,17 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         ).contiguous()
         cache = (w_q, w_sf)
         lm_head._mxfp8_weight_cache = cache
+        logger.info("DSpark draft lm_head: MXFP8 copy of the [%d, %d] weight.", n, k)
     hidden_bf16 = hidden.to(torch.bfloat16)
     # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
     # batch-invariant kernels, which take the "auto" backend only.
     batch_invariant = use_flashinfer_bi_quantizers(hidden_bf16.device)
+    if backend == "b12x" and not batch_invariant:
+        # As the block-fp8 linears run it: FlashInfer's tuner left out.
+        logits = flashinfer_mxfp8_blockscaled_linear(
+            hidden_bf16, *cache, backend=backend, pin_tactic=True
+        )
+        return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
     h_q, h_sf = mxfp8_quantize(
         hidden_bf16, is_sf_swizzled_layout=True, batch_invariant=batch_invariant
     )
@@ -105,7 +132,7 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         cache[0].t(),
         h_sf,
         cache[1],
-        backend="auto" if batch_invariant else "cute-dsl",
+        backend="auto" if batch_invariant else backend,
         batch_invariant=batch_invariant,
     )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
@@ -160,7 +187,9 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[-1] % 32 == 0
             and weight.shape[0] % 128 == 0
         ):
-            return _mxfp8_lm_head_matmul(hidden, lm_head)
+            backend = _mxfp8_lm_head_backend(weight.shape[-1])
+            if backend is not None:
+                return _mxfp8_lm_head_matmul(hidden, lm_head, backend)
     hidden = hidden.to(weight.dtype)
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
