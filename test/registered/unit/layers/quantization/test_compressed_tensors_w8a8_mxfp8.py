@@ -306,8 +306,20 @@ class TestMxfp8DenseBackendResolution(CustomTestCase):
                 "get_fp8_gemm_runner_backend",
                 return_value=fp8_utils.Fp8GemmRunnerBackend.AUTO,
             ):
-                auto_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+                with mock.patch.object(
+                    fp8_utils, "_flashinfer_b12x_mxfp8_usable", return_value=True
+                ):
+                    auto_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+                # A b12x kernel that cannot run or does not fence its slot refill.
+                with mock.patch.object(
+                    fp8_utils, "_flashinfer_b12x_mxfp8_usable", return_value=False
+                ):
+                    unfenced_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
             self.assertIs(auto_fn.func, fp8_utils._b12x_or_cutlass_mxfp8_linear)
+            self.assertIs(
+                unfenced_fn.func, fp8_utils.flashinfer_mxfp8_blockscaled_linear
+            )
+            self.assertEqual(unfenced_fn.keywords.get("backend"), "cutlass")
 
             with mock.patch.object(
                 fp8_utils,

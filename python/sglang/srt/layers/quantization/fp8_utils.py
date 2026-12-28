@@ -1428,7 +1428,7 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
         if (
             not get_fp8_gemm_runner_backend().is_flashinfer_cutlass()
             and "_raw_flashinfer_mm_mxfp8" in globals()
-            and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+            and _flashinfer_b12x_mxfp8_usable()
         ):
             return partial(_b12x_or_cutlass_mxfp8_linear, pin_tactic=False)
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cutlass")
