@@ -890,6 +890,9 @@ async def health_generate(request: Request) -> Response:
     return Response(status_code=503)
 
 
+# /get_model_info and /get_server_info: the older names, which upstream removed in
+# #62110; launchers, dashboards and proxies in front of this server still ask by them.
+@app.get("/get_model_info")
 @app.get("/model_info")
 async def model_info():
     """Get the model information."""
@@ -922,6 +925,7 @@ async def model_info():
     return msgspec_to_builtins(result)
 
 
+@app.get("/get_server_info")
 @app.get("/server_info")
 async def server_info(request: Request):
     """The startup configuration, plus live scheduler state.
