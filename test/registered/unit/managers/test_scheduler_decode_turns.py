@@ -21,6 +21,7 @@ maybe_stub_sgl_kernel()
 import test_scheduler_pp_chunked_cap as chunked_cap
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import SetInternalStateReq
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.decode_turns import (
@@ -30,6 +31,9 @@ from sglang.srt.managers.scheduler_components.decode_turns import (
     build_decode_turns,
     decode_turns_refusal,
     read_decode_turn_tokens,
+)
+from sglang.srt.managers.scheduler_components.internal_state import (
+    SchedulerInternalStateController,
 )
 from sglang.srt.managers.scheduler_components.request_list import move
 
@@ -584,6 +588,50 @@ class TestSchedulerInit(_Rounds):
         with self.assertLogs(TURNS_LOGGER, level="WARNING") as logs:
             self.assertIsNone(self._init(s, 4096))
         self.assertIn("--prefill-decode-interval", logs.output[0])
+
+
+class TestBudgetOfARunningEngine(_Rounds):
+    """/set_internal_state, prefill_decode_turn_tokens."""
+
+    def _update(self, s, value):
+        controller = SchedulerInternalStateController(s, record_step_time=False)
+        return controller.set_internal_state(
+            SetInternalStateReq(server_args={"prefill_decode_turn_tokens": value})
+        ).updated
+
+    def test_it_is_switched_on_changed_and_switched_off(self):
+        s = self._scheduler([_running(1)], budget=0, pipeline=False)
+        self.assertTrue(self._update(s, 4096))
+        self.assertEqual(s.decode_turns.budget_tokens, 4096)
+        self.assertTrue(self._update(s, 8192))
+        self.assertEqual(s.decode_turns.budget_tokens, 8192)
+        with self.assertLogs(TURNS_LOGGER, level="INFO") as logs:
+            self.assertTrue(self._update(s, 0))
+        self.assertIsNone(s.decode_turns)
+        self.assertEqual(len(logs.output), 1)
+        self.assertTrue(logs.output[0].endswith("Decode turns: off"))
+
+    def test_a_count_under_way_is_logged_when_the_budget_changes(self):
+        s = self._scheduler([_running(1)], budget=100, pipeline=False)
+        turns = s.decode_turns
+        for tokens in (0, 100):
+            turns.due(0, decodes=True, prefill_pending=True, prefill_tokens=tokens)
+        s.processed_tokens_counter = 100
+        with self.assertLogs(TURNS_LOGGER, level="INFO") as logs:
+            self.assertTrue(self._update(s, 0))
+        self.assertIn("1 turns in 1 rounds, 100 prefill tokens", logs.output[0])
+        self.assertIn("(the turns were changed)", logs.output[0])
+
+    def test_what_it_cannot_take_changes_nothing(self):
+        s = self._scheduler([_running(1)], budget=4096, pipeline=False)
+        for value in (-1, 0.5, "4096", True, None):
+            with self.subTest(value=value):
+                self.assertFalse(self._update(s, value))
+        s.require_mlp_sync = True
+        self.assertFalse(self._update(s, 8192))
+        self.assertEqual(s.decode_turns.budget_tokens, 4096)
+        self.assertTrue(self._update(s, 0))
+        self.assertIsNone(s.decode_turns)
 
 
 if __name__ == "__main__":

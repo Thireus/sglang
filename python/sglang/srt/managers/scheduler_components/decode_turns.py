@@ -13,14 +13,22 @@ a pipeline share (the count of prefill tokens launched, which running batch a
 round serves, whether it decodes), never a clock, so they all take the same
 turns. Each of them logs its own count of the turns it took, so that their
 logs can be held against one another.
+
+/set_internal_state changes the budget of a running engine
+(prefill_decode_turn_tokens, 0 = off): the request reaches every rank and stage
+in the same round, before that round is scheduled.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +80,39 @@ def decode_turns_refusal(
         # not know of each other.
         return "--prefill-decode-interval already spaces the prefill batches"
     return None
+
+
+def decode_turns_launch_facts(scheduler: Scheduler) -> Dict[str, bool]:
+    """What decode_turns_refusal reads of a launch."""
+    return dict(
+        require_mlp_sync=scheduler.require_mlp_sync,
+        is_mixed_chunk=scheduler.is_mixed_chunk,
+        disaggregated=scheduler.disaggregation_mode != DisaggregationMode.NULL,
+        prefill_decode_interval=scheduler.prefill_decode_interval > 0,
+    )
+
+
+def decode_turns_update_refusal(scheduler: Scheduler, value: Any) -> Optional[str]:
+    """Why a running engine cannot take ``value`` as its budget, or None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return f"{value!r} is not a whole number of prefill tokens"
+    if value == 0:
+        return None
+    return decode_turns_refusal(**decode_turns_launch_facts(scheduler))
+
+
+def set_decode_turns(scheduler: Scheduler, budget_tokens: int) -> None:
+    """Change the budget of a running engine; 0 switches the turns off. The
+    waits are counted anew from this round."""
+    if scheduler.decode_turns is not None:
+        scheduler.decode_turns.end_count(scheduler.processed_tokens_counter)
+    scheduler.decode_turns = None
+    if budget_tokens == 0:
+        logger.info("Decode turns: off")
+        return
+    scheduler.decode_turns = build_decode_turns(
+        budget_tokens, **decode_turns_launch_facts(scheduler)
+    )
 
 
 def build_decode_turns(
@@ -191,6 +232,12 @@ class PrefillDecodeTurns:
             if self.num_turns > self._counted_from[2]:
                 self._log_count(prefill_tokens, "the prefill ended")
             self._counted_from = None
+
+    def end_count(self, prefill_tokens: int) -> None:
+        """Log the prefill being counted when the turns are changed under it."""
+        if self._counted_from is not None and self.num_turns > self._counted_from[2]:
+            self._log_count(prefill_tokens, "the turns were changed")
+        self._counted_from = None
 
     def _log_count(self, prefill_tokens: int, state: str) -> None:
         """One line a rank or stage: equal lines mean equal turns."""

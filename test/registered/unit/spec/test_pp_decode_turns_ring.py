@@ -32,9 +32,14 @@ from pp_dspark_toy_ring import (
 )
 from test_pp_dspark_split_round import ToyCard
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import SetInternalStateReq
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.decode_turns import PrefillDecodeTurns
+from sglang.srt.managers.scheduler_components.internal_state import (
+    SchedulerInternalStateController,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -93,9 +98,14 @@ def _run(
     max_slots=1,
     skip=True,
     done_early="mixed",
+    flips=(),
+    late_stage=None,
+    timeout=60.0,
     **ring_kwargs,
 ):
-    """One ring run. Returns the ring, each stage's decisions (iteration,
+    """One ring run. ``flips``: (round, budget) pairs, taken by every stage
+    through /set_internal_state's handler before that round is scheduled;
+    ``late_stage`` takes them one round late. Returns the ring, each stage's decisions (iteration,
     micro-batch, kind, rids), each stage's logged lines and the skipped outputs.
 
     Kinds: "P" a middle chunk, "L" a last chunk, "D" a decode round, "T" a decode
@@ -105,6 +115,7 @@ def _run(
     real_run_batch = ToyStage.run_batch
     real_next_prefill = ToyStage._next_prefill
     real_get_next = ToyStage.get_next_batch_to_run
+    real_ingest = ToyStage.ingest_requests
     real_skip = SchedulerPPMixin._pp_make_skip_output_result
     skips = []
 
@@ -113,6 +124,11 @@ def _run(
         self.decode_turns = PrefillDecodeTurns(budget) if budget else None
         self.processed_tokens_counter = 0
         self.chunked_req = None
+        # What a budget given to a running engine is checked against.
+        self.require_mlp_sync = self.is_mixed_chunk = False
+        self.disaggregation_mode = DisaggregationMode.NULL
+        self.prefill_decode_interval = 0
+        self.flips = [(at + (self.rank == late_stage), n) for at, n in flips]
         self.turn = False
         self.decisions = []
         self.thread_ident = threading.get_ident()
@@ -120,6 +136,16 @@ def _run(
         self.device_module.Stream = lambda: SimpleNamespace(
             wait_event=lambda event: None
         )
+
+    def ingest(self, stop_at_pause=False):
+        while self.flips and self.iterations >= self.flips[0][0]:
+            _, tokens = self.flips.pop(0)
+            controller = SchedulerInternalStateController(self, False)
+            request = SetInternalStateReq(
+                server_args={"prefill_decode_turn_tokens": tokens}
+            )
+            assert controller.set_internal_state(request).updated
+        return real_ingest(self, stop_at_pause)
 
     def next_prefill(self, running_batch):
         # Where the engine's prefill pass would start: first the turn.
@@ -174,6 +200,7 @@ def _run(
             envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(skip),
             mock.patch.object(ToyStage, "init_pp_loop_state", init),
             mock.patch.object(ToyStage, "run_batch", run_batch),
+            mock.patch.object(ToyStage, "ingest_requests", ingest),
             mock.patch.object(ToyStage, "_next_prefill", next_prefill),
             mock.patch.object(ToyStage, "get_next_batch_to_run", get_next),
             # What the turn reads of a scheduler and its running batch.
@@ -193,7 +220,7 @@ def _run(
             )
             if split:
                 ToyCard(ring, done_early)
-            ring.run()
+            ring.run(timeout=timeout)
     finally:
         turns_logger.removeHandler(lines)
         turns_logger.setLevel(level)
@@ -379,6 +406,49 @@ class TestTurnsOnTheRing(_RingCase):
             _long("long", prompt_len=120, arrival=45, seed=14)
         ]
         self._check(requests, budget=CHUNK, max_micro_batch=3, accuracy=0.8, seed=6)
+
+
+class TestBudgetChangedInARunningPipeline(_RingCase):
+    def _requests(self):
+        return _streams(6, max_new=150) + [_long("long", prompt_len=400, arrival=40)]
+
+    def _run(self, **kwargs):
+        requests = self._requests()
+        ring, decisions, logged, _ = _run(
+            requests, max_micro_batch=4, accuracy=0.8, seed=3, **kwargs
+        )
+        self._assert_plain_greedy(ring, requests)
+        for lines in logged:
+            self.assertEqual(lines, logged[0])
+        return self._assert_stages_agree(decisions), logged[0]
+
+    def test_off_is_the_launch_without_the_switch(self):
+        without, _ = self._run(budget=0)
+        off, logged = self._run(budget=2 * CHUNK, flips=((0, 0),))
+        self.assertEqual(off, without)
+        self.assertTrue(logged[-1].endswith("Decode turns: off"))
+
+    def test_on_is_the_launch_with_the_switch(self):
+        launched, _ = self._run(budget=2 * CHUNK)
+        on, _ = self._run(budget=0, flips=((0, 2 * CHUNK),))
+        self.assertEqual(on, launched)
+
+    def test_changed_between_the_chunks_of_a_prompt(self):
+        for at in range(50, 62):
+            with self.subTest(round=at):
+                ran, logged = self._run(
+                    budget=2 * CHUNK, flips=((at, 0), (at + 40, 3 * CHUNK))
+                )
+                off = [d[2] for d in ran if at <= d[0] < at + 40]
+                self.assertNotIn("T", off)
+                self.assertIn("T", [d[2] for d in ran if d[0] < at])
+                self.assertIn("T", [d[2] for d in ran if d[0] >= at + 40])
+                self.assertTrue(any("(the turns were changed)" in x for x in logged))
+
+    def test_a_stage_that_changes_a_round_late_is_caught(self):
+        for rank in range(PP):
+            with self.subTest(stage=rank), self.assertRaises(Exception):
+                self._run(budget=CHUNK, flips=((55, 0),), late_stage=rank, timeout=5.0)
 
 
 if __name__ == "__main__":

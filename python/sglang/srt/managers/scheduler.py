@@ -300,6 +300,7 @@ from sglang.srt.managers.scheduler_components.checkpoint_manager import (
 from sglang.srt.managers.scheduler_components.decode_turns import (
     PrefillDecodeTurns,
     build_decode_turns,
+    decode_turns_launch_facts,
     read_decode_turn_tokens,
 )
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -1730,11 +1731,7 @@ class Scheduler(
         if budget_tokens == 0:
             return
         self.decode_turns = build_decode_turns(
-            budget_tokens,
-            require_mlp_sync=self.require_mlp_sync,
-            is_mixed_chunk=self.is_mixed_chunk,
-            disaggregated=self.disaggregation_mode != DisaggregationMode.NULL,
-            prefill_decode_interval=self.prefill_decode_interval > 0,
+            budget_tokens, **decode_turns_launch_facts(self)
         )
 
     def _decode_turn_slot(self) -> int:

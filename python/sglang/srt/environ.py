@@ -860,7 +860,8 @@ class Envs:
     # unset: prefill first. Anything but a whole number stops the launch
     # (read_decode_turn_tokens). Not with data-parallel attention,
     # --enable-mixed-chunk, a disaggregated launch or
-    # --prefill-decode-interval, where it is ignored.
+    # --prefill-decode-interval, where it is ignored. /set_internal_state
+    # changes it in a running engine (prefill_decode_turn_tokens, 0 = off).
     # On a pipeline the micro-batches take their turns one loop pass apart, so
     # a low budget stops shortening the wait: with three decoding micro-batches
     # each of them already decodes every 9 chunks (18,432 tokens with
