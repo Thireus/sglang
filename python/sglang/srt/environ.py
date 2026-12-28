@@ -794,6 +794,16 @@ class Envs:
     # micro-batch has a free slot; N >= 2 waits until N of its slots are free.
     # Anything but a whole number stops the launch (read_pp_min_free_slots).
     SGLANG_PP_DSPARK_MIN_FREE_SLOTS = EnvInt(None)
+    # PP: a waiting request joins the micro-batch that holds the fewest requests
+    # instead of the one being served, whatever it holds (the largest micro-batch
+    # paces the loop). Requests that run never move. A micro-batch under the
+    # admission hold takes nobody, and with one micro-batch open the rule is the
+    # one without the switch. /set_internal_state flips it (pp_even_seating).
+    # Not with data-parallel attention, --enable-mixed-chunk, a disaggregated
+    # launch or priority preemption, where it is ignored.
+    # Not exercised: HiSparse, LoRA, dynamic chunking, the unified cache's
+    # external linker.
+    SGLANG_PP_EVEN_SEATING = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
