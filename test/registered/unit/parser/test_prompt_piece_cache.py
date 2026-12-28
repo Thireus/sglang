@@ -368,9 +368,11 @@ class TestFirstRequestAfterTheStart(PieceCacheCase):
 
         state = SimpleNamespace(tokenizer_manager=SimpleNamespace(server_status=None))
         serving = SimpleNamespace(checkpoint_prepare_on_startup=False)
+        spec = SimpleNamespace(speculative_token_map_record=False)
         with (
             patch.object(http_server, "_global_state", state),
             patch.object(http_server, "get_serving", return_value=serving),
+            patch.object(http_server, "get_spec", return_value=spec),
         ):
             http_server._mark_server_up(None)
         self.assertEqual(

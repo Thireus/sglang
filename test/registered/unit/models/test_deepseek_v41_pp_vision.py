@@ -85,6 +85,8 @@ class _Stage(nn.Module):
     """One pipeline stage of DeepseekV4ForCausalLM, reduced to its multimodal entry."""
 
     get_image_feature = dsv4.DeepseekV4ForCausalLM.get_image_feature
+    _encode_spans = dsv4.DeepseekV4ForCausalLM._encode_spans
+    use_data_parallel = False
     _prepare_mm_embeddings = dsv4.DeepseekV4ForCausalLM._prepare_mm_embeddings
     prepare_language_model_inputs = (
         dsv4.DeepseekV4ForCausalLM.prepare_language_model_inputs

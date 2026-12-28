@@ -728,7 +728,10 @@ class TestHttpCheck(unittest.TestCase):
         for value in ("x", True, [2.0], _HUGE, -_HUGE, math.nan, 4.5, -1, 2.255):
             with self.subTest(value=value if isinstance(value, float) else type(value)):
                 params = SamplingParams(custom_params={GLP_ALPHA_PARAM: value})
-                with self.assertRaisesRegex(ValueError, "^Invalid glp_alpha: "):
+                # An integer beyond 64 bits is refused before its name is read.
+                with self.assertRaisesRegex(
+                    ValueError, "^Invalid glp_alpha: |^custom_params integers must be"
+                ):
                     params.verify(vocab_size=128)
 
     def test_valid_and_absent_values_pass_verify(self):

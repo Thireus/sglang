@@ -19,7 +19,7 @@ from unittest import mock
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache import deepseek_v41_pp_sources as pp
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dspark_components import dspark_pp_launch as launch
 from sglang.test.ci.ci_register import register_cpu_ci

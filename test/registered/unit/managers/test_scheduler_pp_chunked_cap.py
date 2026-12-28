@@ -28,6 +28,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -76,6 +77,10 @@ class _Req:
         self.pp_linker_verdict_pending = False
         self.beam_group = None
         self.token_indices_to_pool = None
+        # upstream #60050 and #60694: no session, media or input embeddings here
+        self.session = None
+        self.input_embeds = None
+        self.multimodal_inputs = None
         self.next_round_inputs = 0
 
     def init_next_round_input(self, tree_cache=None):
@@ -187,13 +192,17 @@ class _AdmitAdder(PrefillAdder):
         # #57119): the admitted requests are the counted ones.
         self.chunked_req_waits = False
         self.counted_reqs = self.can_run_list
+        self.remaining_mm_patches = None
+        self._chunked_hold = None
 
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        # The verdict comes as an outcome since upstream #60695.
+        match.keep()
         self.can_run_list.append(req)
-        return AddReqResult.CONTINUE
+        return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
 
 def _filter_reqs(batch, keep_indices=None, **kwargs):
@@ -215,6 +224,7 @@ class TestScheduler(CustomTestCase):
 
     def _scheduler(self, chunked_req, waiting=()):
         s = Scheduler.__new__(Scheduler)
+        s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -239,17 +249,18 @@ class TestScheduler(CustomTestCase):
             calc_priority=lambda queue, *a, **k: list(queue),
             admission_candidates=lambda queue: iter(queue),
         )
-        # The planner keeps the adder's chunk budget (upstream #57119).
-        s.schedule_planner.next_chunk_tokens.side_effect = (
-            lambda req, queue, chunk_tokens, *a, **k: chunk_tokens
+        # The planner keeps the adder's chunk budget and shares none of it
+        # (upstream #57119, #54949).
+        s.schedule_planner.plan_chunked_req.side_effect = (
+            lambda req, queue, budget, *a, **k: (budget, None)
         )
+        s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: PrefillAdder
         s.page_size = PAGE
         s.tree_cache = _tree_cache()
         s.token_to_kv_pool_allocator = _allocator()
@@ -430,7 +441,7 @@ class TestDSparkAdmissionHold(CustomTestCase):
         s = self._scheduler(None, waiting=waiting)
         s.spec_algorithm = SpeculativeAlgorithm.DSPARK
         s.enable_unified_cache_external_linker = False
-        s.get_prefill_adder_class = lambda: _AdmitAdder
+        s._create_prefill_adder = lambda **kwargs: _AdmitAdder()
         # Rows are not the limit here: only the micro-batch cap is.
         s.req_to_token_pool = SimpleNamespace(available_size=lambda: 1 << 10)
         parallel = SimpleNamespace(

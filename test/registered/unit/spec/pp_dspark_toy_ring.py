@@ -475,6 +475,9 @@ class ToyStage(SchedulerPPMixin):
         self.flush_wrapper = SimpleNamespace(
             prepare_pp_probe=lambda vote: False, finish_pp_probe=lambda idle: None
         )
+        # The receiver relays the requests and their frame header (upstream #61966);
+        # every toy stage takes its requests from the ring itself.
+        self.request_receiver = SimpleNamespace(send_pp_reqs=lambda reqs: [])
         self.waiting: List[ToyReq] = []
         self.admitted: Dict[str, ToyReq] = {}
         self.iterations = 0
@@ -516,9 +519,7 @@ class ToyStage(SchedulerPPMixin):
             self._maybe_finish(req)
         return []
 
-    def _pp_send_pyobj_to_next_stage(
-        self, data, async_send=False, tag=0, requests=False
-    ):
+    def _pp_send_pyobj_to_next_stage(self, data, async_send=False, tag=0):
         return []
 
     def _send_tensor_dict(self, tensor_dict, all_gather_group=None, async_send=True):
