@@ -786,6 +786,10 @@ class Envs:
     # micro-batch has a free slot; N >= 2 waits until N of its slots are free.
     # Anything but a whole number stops the launch (read_pp_min_free_slots).
     SGLANG_PP_DSPARK_MIN_FREE_SLOTS = EnvInt(None)
+    # The same launch: rounds a prefill waits for those slots when the waiting
+    # requests all fit in the free ones (other launches: 8 since #52719). A round
+    # is one micro-batch's turn. Negative: no bound.
+    SGLANG_PP_DSPARK_FITTING_HOLD_ROUNDS = EnvInt(-1)
     # PP: a waiting request joins the micro-batch that holds the fewest requests
     # instead of the one being served, whatever it holds (the largest micro-batch
     # paces the loop). Requests that run never move. A micro-batch under the

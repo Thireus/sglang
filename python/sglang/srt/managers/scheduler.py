@@ -259,6 +259,7 @@ from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     read_pp_min_free_slots,
+    resolve_fitting_hold_rounds,
     resolve_min_free_slots_rule,
 )
 from sglang.srt.managers.mm_schedule import (
@@ -5701,12 +5702,23 @@ class Scheduler(
             running_cap=self.get_max_running_requests(),
         )
         if min_free_slots is not None:
+            hold_rounds = resolve_fitting_hold_rounds(
+                self.spec_algorithm.is_dflash_family(),
+                get_parallel().pp_size,
+                envs.SGLANG_PP_DSPARK_FITTING_HOLD_ROUNDS.get(),
+            )
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
+                min_free_slots=min_free_slots, max_fitting_hold_rounds=hold_rounds
             )
             logger.info(
                 "Admission hold: a running batch admits only with at least "
-                f"{min_free_slots} free slots ({min_free_slots_why})"
+                f"{min_free_slots} free slots ({min_free_slots_why}); requests "
+                "that all fit in the free slots wait "
+                + (
+                    "for them too"
+                    if hold_rounds is None
+                    else f"at most {hold_rounds} rounds"
+                )
             )
         else:
             logger.info(f"Admission hold: off ({min_free_slots_why})")

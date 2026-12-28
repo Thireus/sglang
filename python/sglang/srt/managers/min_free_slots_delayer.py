@@ -135,20 +135,42 @@ def read_pp_min_free_slots(
 MAX_FITTING_HOLD_ROUNDS = 8
 
 
+def resolve_fitting_hold_rounds(
+    is_dflash_family: bool, pp_size: int, pp_rounds: int
+) -> Optional[int]:
+    """Rounds a prefill whose waiting requests all fit in the free slots is held
+    (None: until the slots are free).
+
+    A DFlash-family algorithm under pipeline parallelism takes pp_rounds
+    (SGLANG_PP_DSPARK_FITTING_HOLD_ROUNDS, negative = no bound): one scheduler
+    serves the micro-batches in turn and counts one round per micro-batch, so
+    MAX_FITTING_HOLD_ROUNDS passes in under three turns of a 3-stage pipeline
+    and few admissions would still coalesce.
+    """
+    if pp_size <= 1 or not is_dflash_family:
+        return MAX_FITTING_HOLD_ROUNDS
+    return None if pp_rounds < 0 else pp_rounds
+
+
 class MinFreeSlotsDelayer:
     """Delay fresh prefill admissions until at least ``min_free_slots`` running-
     request slots free up, batching them into one admission instead of one at a
     time. Useful when each admission is expensive (e.g. DFlash's draft prefill).
     When every waiting request already fits in the free slots, the prefill is
-    held for at most ``MAX_FITTING_HOLD_ROUNDS`` rounds rather than until the
-    running batch drains.
+    held for at most ``max_fitting_hold_rounds`` rounds rather than until the
+    running batch drains; None holds it until the slots are free.
 
     Per-rank local: running-batch slots are private to each DP rank, so a rank
     with free slots does not wait for a congested peer.
     """
 
-    def __init__(self, min_free_slots: int):
+    def __init__(
+        self,
+        min_free_slots: int,
+        max_fitting_hold_rounds: Optional[int] = MAX_FITTING_HOLD_ROUNDS,
+    ):
         self._min_free_slots = min_free_slots
+        self._max_fitting_hold_rounds = max_fitting_hold_rounds
         self._fitting_hold_rounds = 0
 
     @property
@@ -164,7 +186,10 @@ class MinFreeSlotsDelayer:
         if num_waiting_reqs > num_allocatable_reqs:
             self._fitting_hold_rounds = 0
             return True
-        if self._fitting_hold_rounds < MAX_FITTING_HOLD_ROUNDS:
+        if (
+            self._max_fitting_hold_rounds is None
+            or self._fitting_hold_rounds < self._max_fitting_hold_rounds
+        ):
             self._fitting_hold_rounds += 1
             return True
         self._fitting_hold_rounds = 0
