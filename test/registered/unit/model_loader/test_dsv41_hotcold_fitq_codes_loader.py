@@ -22,6 +22,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.quantization import hotcold as hc
+from sglang.srt.layers.quantization import hotcold_fitq_codes
 from sglang.srt.model_loader import fitq
 from sglang.srt.model_loader import fitq_matrix as fm
 from sglang.srt.model_loader.fitq import FITQ_2BIT, FitqError
@@ -458,14 +459,21 @@ class TestLayer(CustomTestCase):
         with self.assertRaisesRegex(HotColdManifestError, text):
             self._layer(0)
 
-    def test_no_kernel_yet(self):
-        cold = self._layer(0)
+    def test_kernels_are_built_on_the_gpu_only(self):
+        cold, built = self._layer(0), []
         cold.check_kernels()  # nothing to build off the GPU
         on_gpu = types.SimpleNamespace(is_cuda=True)
-        with patch.object(cold, "group_weights", lambda: ((on_gpu, on_gpu),) * 5):
-            text = r"no kernel serves .*fq1p5.*, type 1106, FITQ 3 bits .*, FITQ 0.75"
-            with self.assertRaisesRegex(RuntimeError, text):
-                cold.check_kernels()
+        with (
+            patch.object(cold, "group_weights", lambda: ((on_gpu, on_gpu),) * 5),
+            patch.object(cold, "_check_kernels_of", lambda *a, **k: None),
+            patch.object(
+                hotcold_fitq_codes, "build_kernels", lambda *a: built.append(a)
+            ),
+        ):
+            cold.check_kernels()
+        ((groups, shapes, _, weights),) = built
+        self.assertEqual((groups, len(weights)), (cold.groups, 5))
+        self.assertEqual(shapes, (2 * INTER, HID))
 
 
 if __name__ == "__main__":
