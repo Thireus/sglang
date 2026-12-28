@@ -129,10 +129,19 @@ def read_pp_min_free_slots(
     return int(raw.strip())
 
 
+# Scheduling rounds a prefill whose waiting requests all fit in the free slots
+# is held, so that requests arriving under sustained load still coalesce, before
+# it is admitted anyway. Rounds rather than wall time keep TP ranks in agreement.
+MAX_FITTING_HOLD_ROUNDS = 8
+
+
 class MinFreeSlotsDelayer:
     """Delay fresh prefill admissions until at least ``min_free_slots`` running-
     request slots free up, batching them into one admission instead of one at a
     time. Useful when each admission is expensive (e.g. DFlash's draft prefill).
+    When every waiting request already fits in the free slots, the prefill is
+    held for at most ``MAX_FITTING_HOLD_ROUNDS`` rounds rather than until the
+    running batch drains.
 
     Per-rank local: running-batch slots are private to each DP rank, so a rank
     with free slots does not wait for a congested peer.
@@ -140,10 +149,23 @@ class MinFreeSlotsDelayer:
 
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
+        self._fitting_hold_rounds = 0
 
     @property
     def min_free_slots(self) -> int:
         return self._min_free_slots
 
-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+    def should_delay(
+        self, *, running_bs: int, num_allocatable_reqs: int, num_waiting_reqs: int
+    ) -> bool:
+        if running_bs == 0 or num_allocatable_reqs >= self._min_free_slots:
+            self._fitting_hold_rounds = 0
+            return False
+        if num_waiting_reqs > num_allocatable_reqs:
+            self._fitting_hold_rounds = 0
+            return True
+        if self._fitting_hold_rounds < MAX_FITTING_HOLD_ROUNDS:
+            self._fitting_hold_rounds += 1
+            return True
+        self._fitting_hold_rounds = 0
+        return False

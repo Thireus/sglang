@@ -180,12 +180,17 @@ def gguf_moe_a8_vec(
     scratch of the Q8_1 rows of ``input``; with ``prequantized`` it already holds
     them (``gguf_moe_a8_vec_quantize``) and the call makes one launch.
     """
-    if out is None:
-        output = torch.zeros(
+    if out is not None:
+        output = out
+    elif expert_range is None:
+        # Every route is written, an inactive one as zeros.
+        output = torch.empty(
             (tokens * top_k, row), dtype=input.dtype, device=input.device
         )
     else:
-        output = out
+        output = torch.zeros(
+            (tokens * top_k, row), dtype=input.dtype, device=input.device
+        )
     padded = (input.shape[1] + 511) // 512 * 512
     if quantized_input is None:
         if prequantized:
