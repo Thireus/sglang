@@ -214,7 +214,11 @@ class GGUFSplit:
             return out
         out, seen = [], {}
         for s in self.shards:
-            rd = self.first if s == self.first_path else IkGGUFReader(s)
+            rd = (
+                self.first
+                if s == self.first_path
+                else IkGGUFReader(s, first=self.first)
+            )
             for ti in rd.tensor_infos():
                 if ti.name in seen:
                     raise GGUFSplitError(
@@ -237,7 +241,11 @@ class GGUFSplit:
         self.check_complete()
         n = 0
         for i, s in enumerate(self.shards, 1):
-            rd = self.first if s == self.first_path else IkGGUFReader(s)
+            rd = (
+                self.first
+                if s == self.first_path
+                else IkGGUFReader(s, first=self.first)
+            )
             no = self._field(rd, "split.no")
             if no is not None and int(no) != i - 1:
                 raise GGUFSplitError(f"{s}: split.no is {int(no)}, expected {i - 1}")
@@ -275,7 +283,7 @@ class GGUFSplit:
             path = os.path.join(self.dir, r.shard)
             if not os.path.isfile(path):
                 raise GGUFSplitError(f"{path}: missing; it holds tensor {name}")
-            rd = IkGGUFReader(path)
+            rd = IkGGUFReader(path, first=self.first)
             for t in rd.tensors:
                 if t.name == name:
                     self._check_against_map(path, t)
