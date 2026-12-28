@@ -16,11 +16,13 @@ derived from FITQ v2.0.3 (commit 89054defccbbf3528b0dfc81fb4bc19e6ebd53eb), Apac
 CC-BY-4.0.
 
 What is used: the codes' windows, multipliers, value rules, plain bits, centres and default
-units (FORMAT.md, sections 2 and 3) and the words of the test vectors of check_spec_20.py.
-The packed layout and the code are SGLang's own; no file of FITQ is copied here.
+units (FORMAT.md, sections 2 and 3), the order of the value arithmetic and of the rotation
+back (section 1.3), and how the test vectors of check_spec_20.py and the 256 x 512 test
+matrices of reader2/fitq_golden.py are made. The packed layout and the code are SGLang's own;
+no file of FITQ is copied here.
 
-Files: fitq_codes.cuh in this folder, srt/model_loader/fitq_codes.py and, under
-test/registered/unit/kernels, fitq_codes_check.cpp and test_fitq_codes.py.
+Files: fitq_codes.cuh in this folder, srt/model_loader/fitq_codes.py and fitq_matrix.py,
+test/kernels/fitq_matrix_reference.py and the tests named *fitq_codes*.
 
 The NOTICE file of FITQ:
 
