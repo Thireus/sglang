@@ -218,6 +218,9 @@ class PendingLastStageRound:
     # the output keys it sent.
     on_accept: Any = None
     accept_keys: tuple = ()
+    # SGLANG_PP_DSPARK_HOST_ACCEPT: the accept on its way to the host, then its values
+    # until they are sent.
+    host_accept: Any = None
 
 
 def pp_dspark_round_splits(batch: ScheduleBatch) -> bool:
