@@ -794,6 +794,16 @@ class Envs:
     # micro-batch has a free slot; N >= 2 waits until N of its slots are free.
     # Anything but a whole number stops the launch (read_pp_min_free_slots).
     SGLANG_PP_DSPARK_MIN_FREE_SLOTS = EnvInt(None)
+    # PP: a waiting request joins the micro-batch that holds the fewest requests
+    # instead of the one being served, whatever it holds (the largest micro-batch
+    # paces the loop). Requests that run never move. A micro-batch under the
+    # admission hold takes nobody, and with one micro-batch open the rule is the
+    # one without the switch. /set_internal_state flips it (pp_even_seating).
+    # Not with data-parallel attention, --enable-mixed-chunk, a disaggregated
+    # launch or priority preemption, where it is ignored.
+    # Not exercised: HiSparse, LoRA, dynamic chunking, the unified cache's
+    # external linker.
+    SGLANG_PP_EVEN_SEATING = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
@@ -921,6 +931,11 @@ class Envs:
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # On top of SGLANG_RADIX_INSERT_RESUME_AT_LAST_NODE, a request's first insert
+    # starts at the node its prefix match ended on; the path above it also gets
+    # its hit counts. With HiCache or an external cache linker, whose write-through
+    # reads those counts during the walk, a first insert walks from the root.
+    SGLANG_RADIX_FIRST_INSERT_AT_MATCHED_NODE = EnvBool(False)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)
@@ -2400,6 +2415,14 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # DeepSeek-V4 / V4.1: encode only the pieces of a prompt not encoded before, and
+    # convert Messages requests off the event loop (prompt_piece_cache.py).
+    SGLANG_PROMPT_PIECE_CACHE = EnvBool(False)
+    # Memory of the kept ids, per server process: 128 MB hold some 25 million tokens
+    # of agent conversations.
+    SGLANG_PROMPT_PIECE_CACHE_MB = EnvInt(128)
+    # Share of the requests that are also encoded whole and compared (0 to 1).
+    SGLANG_PROMPT_PIECE_CACHE_VERIFY = EnvFloat(0.0)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

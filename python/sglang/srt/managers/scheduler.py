@@ -309,6 +309,10 @@ from sglang.srt.managers.scheduler_components.dp_attn import (
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
+from sglang.srt.managers.scheduler_components.even_seating import (
+    EvenSeating,
+    set_even_seating,
+)
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_controller import GCController
@@ -595,6 +599,8 @@ class Scheduler(
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # SGLANG_PP_EVEN_SEATING (set_even_seating); None: off.
+    even_seating: Optional[EvenSeating] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -817,6 +823,8 @@ class Scheduler(
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
+        if envs.SGLANG_PP_EVEN_SEATING.get():
+            set_even_seating(self, True)
         self.init_new_token_ratio_tracker()
 
         # Init watchdog, memory saver, input blocker and recv skipper
@@ -5552,6 +5560,16 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        # Before the returns that read batch_is_full: every stage must count the
+        # same rounds.
+        seating = None
+        if self.even_seating is not None:
+            seating = self.even_seating.seat_round(self, running_batch)
+            if self.chunked_req is None and seating.waiting == 0:
+                # Their place is in another micro-batch. This one is not full:
+                # marked so, it would stay shut until one of its requests leaves.
+                return None, running_batch
+
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -5680,7 +5698,10 @@ class Scheduler(
             # The last chunk merges the request into this running batch. Under PP
             # another micro-batch may have admitted it, so it finishes only in a
             # micro-batch under the cap; a full one runs its decode step instead.
-            adder.chunked_req_can_finish = running_bs < self.get_admission_cap()
+            has_room = running_bs < self.get_admission_cap()
+            adder.chunked_req_can_finish = has_room and (
+                seating is None or seating.last_chunk
+            )
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
@@ -5690,7 +5711,7 @@ class Scheduler(
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
             if not adder.can_run_list and not adder.chunked_req_can_finish:
-                running_batch.batch_is_full = True
+                running_batch.batch_is_full |= not has_room
                 return None, running_batch
 
         if self.enable_lora:
@@ -5737,6 +5758,9 @@ class Scheduler(
         ):
             # No KV for the next chunk of a bootstrapped request: refused as well.
             self.prefill_admission_no_token = True
+        seat_limit = (
+            None if seating is None else len(adder.can_run_list) + seating.waiting
+        )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
@@ -5796,6 +5820,9 @@ class Scheduler(
                     req, self.request_retirer
                 ):
                     break
+
+            if seat_limit is not None and len(adder.can_run_list) >= seat_limit:
+                break
 
             if (
                 self.enable_hicache_storage
@@ -5925,6 +5952,9 @@ class Scheduler(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
             return None, running_batch
+
+        if self.even_seating is not None:
+            self.even_seating.note_prefill()
 
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries

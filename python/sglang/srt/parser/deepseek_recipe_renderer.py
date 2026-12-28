@@ -10,6 +10,8 @@ import logging
 from types import ModuleType
 from typing import Any, Optional, Union
 
+from sglang.srt.parser import prompt_piece_cache
+
 DEEPSEEK_RECIPE_INSTALL_HINT = (
     "Serving DeepSeek-V4 / V4.1 requires the `sgl-deepseek-recipe` package "
     "(SGLang's build of DeepSeek's reference encoder and parser; wheels for Linux "
@@ -172,6 +174,10 @@ def _error_message(body: Any) -> str:
         return str(body)
 
 
+def _image_urls(rendered: Any) -> list[str]:
+    return [source.url or source.data_url for source in rendered.image_sources]
+
+
 class DeepSeekRecipe:
     """`tokenizer` is the checkpoint's `tokenizers.Tokenizer`; recipe encodes prompts
     with its own copy of it, and the SGLang extensions splice ids from the original."""
@@ -208,6 +214,7 @@ class DeepSeekRecipe:
         self._encoding = encoding.with_special_tokens(
             self.special_tokens
         ).with_tokenizer(self.tokenizer)
+        self._piece_encoder = prompt_piece_cache.for_recipe(self)
 
     @classmethod
     def from_hf_tokenizer(
@@ -231,9 +238,9 @@ class DeepSeekRecipe:
         """Prompt ids for `body` (see `pre_normalize`); a request recipe rejects
         raises ValueError. `image_urls` receives the images in placeholder order."""
         conversation = self.convert(body, effort_budget=effort_budget)
-        prompt_ids = self.encode_conversation(conversation, effort_budget=effort_budget)
-        if image_urls is not None:
-            image_urls.extend(self.image_urls(conversation))
+        prompt_ids = self.encode_conversation(
+            conversation, effort_budget=effort_budget, image_urls=image_urls
+        )
         if task is not None:
             prompt_ids = self._attach_task(prompt_ids, task, body["thinking"])
         return prompt_ids
@@ -295,35 +302,60 @@ class DeepSeekRecipe:
         except recipe.ConversionError as error:
             raise ValueError(_error_message(error.body)) from error
 
+    def render(self, conversation: Any) -> Any:
+        """The prompt text of `conversation`, with the ranges of its control tokens
+        and its images."""
+        return self._encoding.render_conversation(conversation)
+
     def image_urls(self, conversation: Any) -> list[str]:
         """The images of `conversation` in the order its prompt places them."""
-        rendered = self._encoding.render_conversation(conversation)
-        return [source.url or source.data_url for source in rendered.image_sources]
+        return _image_urls(self.render(conversation))
 
     def encode_conversation(
-        self, conversation: Any, *, effort_budget: Optional[int] = None
+        self,
+        conversation: Any,
+        *,
+        effort_budget: Optional[int] = None,
+        image_urls: Optional[list[str]] = None,
     ) -> list[int]:
-        """Encode a recipe `Conversation`, including a prefix of its messages."""
-        if self._fast_prompt_tokenizer is None:
-            prompt_ids = self._encoding.encode(conversation)
+        """Encode a recipe `Conversation`, including a prefix of its messages.
+        `image_urls` receives its images in placeholder order."""
+        pieces = self._piece_encoder
+        if pieces is not None and pieces.enabled:
+            rendered = self.render(conversation)
+            prompt_ids = pieces.prompt_ids(
+                rendered.prompt,
+                rendered.special_ranges,
+                encode_whole=lambda: self.encode_whole(conversation),
+            )
+            if image_urls is not None:
+                image_urls.extend(_image_urls(rendered))
         else:
-            rendered = self._encoding.render_conversation(conversation)
-            prompt = rendered.prompt
-            segments = []
-            cursor = 0
-            # Recipe distinguishes control tokens from identical spellings in
-            # user text. Its Python ranges use code-point offsets, not bytes.
-            for start, end in rendered.special_ranges:
-                if start > cursor:
-                    segments.append((prompt[cursor:start], False))
-                segments.append((prompt[start:end], True))
-                cursor = end
-            if cursor < len(prompt):
-                segments.append((prompt[cursor:], False))
-            prompt_ids = self._fast_prompt_tokenizer.encode_segments(segments).ids
+            prompt_ids = self.encode_whole(conversation)
+            if image_urls is not None:
+                image_urls.extend(self.image_urls(conversation))
         if effort_budget is not None and conversation.thinking_mode:
             prompt_ids = self._replace_effort_budget(prompt_ids, effort_budget)
         return prompt_ids
+
+    def encode_whole(self, conversation: Any) -> list[int]:
+        """The ids of the whole prompt in one encoding, without the piece cache."""
+        if self._fast_prompt_tokenizer is None:
+            return self._encoding.encode(conversation)
+        rendered = self.render(conversation)
+        prompt = rendered.prompt
+        segments = []
+        cursor = 0
+        # Recipe distinguishes control tokens from identical spellings in
+        # user text. Its Python ranges use code-point offsets, not bytes.
+        for start, end in rendered.special_ranges:
+            if start > cursor:
+                segments.append((prompt[cursor:start], False))
+            segments.append((prompt[start:end], True))
+            cursor = end
+        if cursor < len(prompt):
+            segments.append((prompt[cursor:], False))
+        return self._fast_prompt_tokenizer.encode_segments(segments).ids
 
     def parse_start(
         self,

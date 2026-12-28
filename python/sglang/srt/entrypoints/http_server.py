@@ -225,6 +225,7 @@ from sglang.srt.observability.trace import (
     set_global_trace_level,
     trace_set_thread_info,
 )
+from sglang.srt.parser import prompt_piece_cache
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.plugins import load_plugins
@@ -2884,6 +2885,7 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    prompt_piece_cache.compare_next_prompt()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 

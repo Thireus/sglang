@@ -28,6 +28,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe.gguf_moe_vec import (
     GGUF_MOE_VEC_NT_TYPES,
@@ -53,6 +54,13 @@ GGUF_MOE_VEC_FUSED_TYPES = frozenset({_IQ2_S, 153, 156, 158})
 # (test_gguf_nt_cold_kernels.py).
 GGUF_MOE_VEC_FUSED_NT_TYPES = frozenset(GGUF_MOE_VEC_NT_TYPES)
 GGUF_MOE_VEC_FUSED_MAX_TENSORS = 4
+# Registers a thread of the multi-route kernel of a list with IQ4_NT or IQ3_NT, two
+# tensors or more. An SM's scheduler holds 512 registers a lane and gets two warps of
+# each CTA (32 x 8 threads): up to 80 registers three CTAs run on an SM, above that two.
+# Without a limit ptxas takes 88 for IQ3_NT + IQ2_KT + IQ1_KT, and 69 to 104 for the
+# other lists; none of them spills at 80. One tensor alone stays below by itself (69 and
+# 72), and the one-route kernel (56) is slower at any limit.
+GGUF_MOE_VEC_NT_MULTI_FUSED_REGISTERS = 80
 
 
 def gguf_moe_vec_fused_serves(types: Sequence[int]) -> bool:
@@ -74,8 +82,16 @@ def _load_gguf_moe_vec_fused_module(
     # IQ2_S's multi-route kernel does not. A list that mixes IQ2_S with another
     # type takes the flag there, so IQ2_S's rows in it are not guaranteed to be
     # its own module's bits on SM 9.0 (see SGLANG_HOTCOLD_GROUP_FUSED).
-    sm90 = current_arch().is_sm(9, 0)
+    arch = current_arch()
+    sm90 = arch.is_sm(9, 0)
     if set(types) & GGUF_MOE_VEC_FUSED_NT_TYPES:
+        flags = ["--use_fast_math"] if sm90 else []
+        nvcc = arch.cuda is not None and not is_sail_runtime()
+        if routes and len(types) > 1 and nvcc:
+            # nvcc's own option, not ptxas's: the front end works to the limit too,
+            # and the lists that spill with the latter do not
+            limit = GGUF_MOE_VEC_NT_MULTI_FUSED_REGISTERS
+            flags.append(f"-maxrregcount={limit}")
         args = make_cpp_args(
             dtype, *([routes] if routes else []), rows_per_block, *types
         )
@@ -85,7 +101,7 @@ def _load_gguf_moe_vec_fused_module(
             *args,
             cuda_files=["moe/gguf_moe_vec_nt_fused.cuh"],
             cuda_wrappers=[("project", f"{entry}<{args}>::run")],
-            extra_cuda_cflags=["--use_fast_math"] if sm90 else [],
+            extra_cuda_cflags=flags,
         )
     if routes == 0:
         args = make_cpp_args(dtype, rows_per_block, *types)

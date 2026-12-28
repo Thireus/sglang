@@ -217,15 +217,14 @@ class DeepSeekRecipeChatEncodingAdapter:
             )
             for tool in loaded_tools(conversation)
         ]
+        image_urls = []
+        prompt_ids = self.deepseek_recipe.encode_conversation(
+            conversation, effort_budget=budget, image_urls=image_urls
+        )
         return NativePrompt(
-            prompt_ids=self.deepseek_recipe.encode_conversation(
-                conversation, effort_budget=budget
-            ),
+            prompt_ids=prompt_ids,
             tools=tools,
-            image_data=[
-                ImageData(url=url)
-                for url in self.deepseek_recipe.image_urls(conversation)
-            ],
+            image_data=[ImageData(url=url) for url in image_urls],
             namespace_names=namespace_names,
             resolved_search_results=resolved_search_results,
         )
