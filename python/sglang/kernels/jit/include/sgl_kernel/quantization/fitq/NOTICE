@@ -11,6 +11,17 @@ the loader are SGLang's own; no file of FITQ is copied here.
 Files: this folder, csrc/moe/fitq_moe_*.cuh, kernels/ops/moe/fitq_moe.py,
 srt/model_loader/fitq.py, test/kernels/fitq_reference.py and the tests named *fitq*.
 
+SGLang's table of the fifteen codes of FITQ 2.0 ("fq0p5" to "fq6", types 1102 to 1124) is
+derived from FITQ v2.0.3 (commit 89054defccbbf3528b0dfc81fb4bc19e6ebd53eb), Apache-2.0 /
+CC-BY-4.0.
+
+What is used: the codes' windows, multipliers, value rules, plain bits, centres and default
+units (FORMAT.md, sections 2 and 3) and the words of the test vectors of check_spec_20.py.
+The packed layout and the code are SGLang's own; no file of FITQ is copied here.
+
+Files: fitq_codes.cuh in this folder, srt/model_loader/fitq_codes.py and, under
+test/registered/unit/kernels, fitq_codes_check.cpp and test_fitq_codes.py.
+
 The NOTICE file of FITQ:
 
     FITQ (Fewest-Instruction Trellis Quantization)
