@@ -66,7 +66,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 
 from sglang.srt.model_loader import fitq_matrix
-from sglang.srt.model_loader.fitq_matrix import FITQ_COLD_TYPES, FitqError
+from sglang.srt.model_loader.fitq import FitqError
+from sglang.srt.model_loader.fitq_matrix import FITQ_COLD_TYPES
 
 logger = logging.getLogger(__name__)
 

@@ -26,7 +26,7 @@ fitq_codes_*.py, srt/layers/quantization/hotcold_fitq_codes.py, srt/model_loader
 fitq_codes.py and fitq_matrix.py, test/kernels/fitq_matrix_reference.py and
 fitq_codes_reference.py, and the tests named *fitq_codes*.
 
-The NOTICE file of FITQ:
+The NOTICE file of FITQ (v2.0.3):
 
     FITQ (Fewest-Instruction Trellis Quantization)
     Copyright 2026 Morrowmake
@@ -37,7 +37,7 @@ The NOTICE file of FITQ:
 
     Licensed under the Apache License, Version 2.0 (see LICENSE).
     The FITQ binary format specification (FORMAT.md) and conformance vectors are
-    separately licensed as noted in FORMAT.md and vectors/README.md.
+    separately licensed as noted in FORMAT.md and vectors_v2/README.md.
 
     Third-Party Attributions
     ------------------------
