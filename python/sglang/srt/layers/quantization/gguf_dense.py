@@ -69,6 +69,16 @@ class GGUFFileMatrices:
             # no output head in the file: the embedding table is the head too
             self._matrices.setdefault("lm_head", table)
 
+    def keep_packed(self, tensors: Iterable[str]) -> None:
+        """Leave the F16 and BF16 matrices among ``tensors`` to the packed method,
+        which holds them as they are (an F32 one has no packed parameter)."""
+        names = set(tensors)
+        self._matrices = {
+            key: m
+            for key, m in self._matrices.items()
+            if m.tensor not in names or not m.dense or m.type == "F32"
+        }
+
     def parts(self, prefix: str) -> List[FileMatrix]:
         """The matrices of the file that make up the layer ``prefix``."""
         path, dot, leaf = _key(prefix).rpartition(".")

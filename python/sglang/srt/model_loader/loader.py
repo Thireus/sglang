@@ -3630,7 +3630,8 @@ class GGUFModelLoader(BaseModelLoader):
         ] and is_plain_dflash_gguf(local_model_path)
         if not plain_dflash:
             gguf_weights_map = self._get_gguf_weights_map(model_config)
-            tensor_infos = open_gguf(local_model_path).tensor_infos()
+            gguf_file = open_gguf(local_model_path)
+            tensor_infos = gguf_file.tensor_infos()
             # we can only know if tie word embeddings after mapping weights
             if "lm_head.weight" in get_gguf_extra_tensor_names(
                 local_model_path, gguf_weights_map, tensor_infos
@@ -3646,6 +3647,10 @@ class GGUFModelLoader(BaseModelLoader):
                     gguf_weights_map,
                     getattr(model_class, "packed_modules_mapping", None),
                 )
+                # the packed method is the one that rotates its input
+                from sglang.srt.model_loader.gguf_hadamard import rotated_tensors
+
+                matrices.keep_packed(rotated_tensors(gguf_file.fields))
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
@@ -3665,6 +3670,16 @@ class GGUFModelLoader(BaseModelLoader):
                 )
 
                 transform = get_gguf_weight_transform(model_config.hf_config)
+                # weights stored Hadamard-rotated (prism.hadamard.*): read and
+                # checked before any weight moves
+                from sglang.srt.model_loader import gguf_hadamard
+
+                prism = gguf_hadamard.prepare(
+                    local_model_path,
+                    model_config.hf_config,
+                    gguf_weights_map,
+                    transform,
+                )
                 _load_validated_weights(
                     model,
                     self._get_weights_iterator(
@@ -3680,6 +3695,9 @@ class GGUFModelLoader(BaseModelLoader):
             finish_loading = getattr(transform, "finish_loading", None)
             if finish_loading is not None:
                 finish_loading(model)
+            if not plain_dflash and prism is not None:
+                # the layers of rotated weights rotate their input
+                prism.attach(model, target_device)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
