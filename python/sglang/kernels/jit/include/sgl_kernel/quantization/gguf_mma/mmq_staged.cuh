@@ -36,6 +36,7 @@
 #include <sgl_kernel/quantization/gguf_mma/mmq_wide.cuh>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 namespace gguf_mma {
@@ -659,12 +660,8 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
 // 16, not at its own memory address modulo 16: it keeps the alignment of its reads (4 bytes for
 // a float header, 2 for a half) because the block bytes are a multiple of that (asserted below).
 
-// kScale32, kScale16: a scale a 32 or a 16 values on the D4 activation layout. kPair32: a scale and
-// a min a 32 values, the block sums of quantize_mmq_q8_1_ds4 (Q4_1, Q5_1, Q4_K, Q5_K). kPair16: a
-// scale and a min a 16 values on the D4 layout (Q2_K).
-enum class MmqProduct { kScale32, kScale16, kPair32, kPair16, kOther };
-
-// The product of a type by its tile and activation layout.
+// The product (MmqProduct, mmq_id.cuh) whose staged form a type runs, by its tile and activation
+// layout.
 template <int kType>
 constexpr __host__ __device__ MmqProduct mmq_product() {
   if (mmq_act_sums<kType>::value) {
@@ -676,11 +673,21 @@ constexpr __host__ __device__ MmqProduct mmq_product() {
                                                      : MmqProduct::kOther;
 }
 
+// The product a type's traits name: what their dot returns. kOther: a product without a name.
+template <typename T>
+struct mmq_product_named : std::integral_constant<MmqProduct, MmqProduct::kOther> {};
+template <MmqProduct kProduct>
+struct mmq_product_named<MmqProductName<kProduct>> : std::integral_constant<MmqProduct, kProduct> {};
+
 constexpr int kStSharedMax = 101376;  // dynamic shared memory of one CTA (sm_120: 99 KiB)
 
 template <int kType>
 struct MmqStage {
   using Traits = MmqTraits<kType>;
+  static_assert(
+      mmq_product<kType>() ==
+          mmq_product_named<decltype(Traits::template dot<8, kMmqY>(nullptr, nullptr, nullptr, 0))>::value,
+      "the staged product, taken from the tile and activation layout, is the product the traits name");
   static_assert(Traits::kAlignment % 2 == 0, "a block starts on an even byte");
   static_assert(Traits::kRowMeta % 2 == 0, "a row header is read as 16-bit words");
   // the header in front of staged block kb0 moves by kb0 * kBlockBytes against its memory address
