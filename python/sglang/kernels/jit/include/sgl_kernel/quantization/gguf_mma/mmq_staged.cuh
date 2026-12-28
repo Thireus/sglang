@@ -632,10 +632,13 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
 }
 
 // ----------------------------------------------------------------------------------------------
-// The staged kernel for every type with MmqTraits whose product is one of the two below (a scale
-// a 32 values or a 16 values on the D4 activation layout). Same memory traffic as the IQ2_S
-// kernel above: the packed rows of the next tile travel to shared memory by cp.async while the
-// current tile is unpacked and multiplied; the activations of the block's columns sit in shared
+// The staged kernel for every type with MmqTraits whose product is one of the four below (a scale
+// a 32 values or a 16 values on the D4 activation layout; a scale and a min a 32 values with the
+// activation sums of the DS4 layout; Q2_K's scale and min a 16 values). Same memory traffic as the
+// IQ2_S kernel above: the packed rows of the next tile travel to shared memory by cp.async while the
+// current tile is unpacked and multiplied (a type whose two staged tiles do not fit one CTA keeps
+// one: its next tile travels while the current one is multiplied, mmq_stage_count); the
+// activations of the block's columns sit in shared
 // memory. The unpack is the type's own tile loader (MmqTraits<kType>::load, the statements of the
 // 16-route kernel) run by the 16 warps on the staged copy; a loader's tables stay in constant or
 // global memory. The products are the type's (same float expression, same order), with the
@@ -656,16 +659,20 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_iq2_s_kerne
 // 16, not at its own memory address modulo 16: it keeps the alignment of its reads (4 bytes for
 // a float header, 2 for a half) because the block bytes are a multiple of that (asserted below).
 
-enum class MmqProduct { kScale32, kScale16, kOther };
+// kScale32, kScale16: a scale a 32 or a 16 values on the D4 activation layout. kPair32: a scale and
+// a min a 32 values, the block sums of quantize_mmq_q8_1_ds4 (Q4_1, Q5_1, Q4_K, Q5_K). kPair16: a
+// scale and a min a 16 values on the D4 layout (Q2_K).
+enum class MmqProduct { kScale32, kScale16, kPair32, kPair16, kOther };
 
 // The product of a type by its tile and activation layout.
 template <int kType>
 constexpr __host__ __device__ MmqProduct mmq_product() {
   if (mmq_act_sums<kType>::value) {
-    return MmqProduct::kOther;  // the block sums of quantize_mmq_q8_1_ds4
+    return MmqTraits<kType>::kTileXK == kTileXK_Q3_K ? MmqProduct::kPair32 : MmqProduct::kOther;
   }
   return MmqTraits<kType>::kTileXK == kTileXK_Q8_0   ? MmqProduct::kScale32
          : MmqTraits<kType>::kTileXK == kTileXK_Q3_K ? MmqProduct::kScale16
+         : MmqTraits<kType>::kTileXK == kTileXK_Q2_K ? MmqProduct::kPair16
                                                      : MmqProduct::kOther;
 }
 
@@ -695,11 +702,30 @@ struct MmqStage {
   }
 };
 
+template <int kType, int kWide, int kStages>
+constexpr __host__ __device__ int mmq_staged_types_words() {
+  // ids_dst + ids_src, the row headers, the staged tiles, the y tile of both halves, the x tile
+  return 2 * kWide + MmqStage<kType>::kHdrWords + kStages * MmqStage<kType>::kStageWords + 2 * kWide * kTileYK +
+         kMmqY * MmqTraits<kType>::kTileXK;
+}
+
+// The staging buffers of (type, routes a CTA). Two where they fit the shared memory of one CTA:
+// the next tile's packed rows travel while this tile is unpacked and multiplied. One where only
+// one fits (the longer blocks: Q8_0's 272 bytes a step take 96,528 bytes at 64 routes with one
+// buffer): the next tile's rows travel while this tile is multiplied, into the buffer its unpack
+// has left. 0 where neither fits.
+template <int kType, int kWide>
+constexpr __host__ __device__ int mmq_stage_count() {
+  return mmq_staged_types_words<kType, kWide, 2>() * 4 <= kStSharedMax   ? 2
+         : mmq_staged_types_words<kType, kWide, 1>() * 4 <= kStSharedMax ? 1
+                                                                         : 0;
+}
+
 template <int kType, int kWide>
 constexpr __host__ __device__ int mmq_staged_types_shared_words() {
-  // ids_dst + ids_src, the row headers, two staged tiles, the y tile of both halves, the x tile
-  return 2 * kWide + MmqStage<kType>::kHdrWords + 2 * MmqStage<kType>::kStageWords + 2 * kWide * kTileYK +
-         kMmqY * MmqTraits<kType>::kTileXK;
+  // with no fit: the two-buffer size, which the callers' checks against kStSharedMax refuse
+  constexpr int kStages = mmq_stage_count<kType, kWide>() == 1 ? 1 : 2;
+  return mmq_staged_types_words<kType, kWide, kStages>();
 }
 
 // Whether the template is built for (type, routes a CTA): its product and its shared memory.
@@ -873,14 +899,220 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma_staged(
   }
 }
 
+// The four headers of an activation block of quantize_mmq_q8_1_ds4 (a half scale and the int16
+// sum of the 32 int8 values, one a 32 values) as one 16-byte load.
+struct alignas(16) StDs4 {
+  mmq_ds v[4];
+};
+
+// vec_dot_q8_1_q8_1_mma (mmq_classic.cuh: a scale and a min a 32 values, the activation sums of
+// the DS4 layout) for the column groups of this warp, shared as above: the four (scale, min)
+// pairs of a row for a half as two 16-byte loads, the four headers of a column as one, the
+// activation words of a group through ldmatrix. The same float expression per element.
+template <int kGroups>
+static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma_staged(
+    const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+  typedef tile<16, 8, int> tile_A;
+  typedef tile<8, 8, int> tile_B;
+  typedef tile<16, 8, int> tile_C;
+  static_assert(tile_C::J == kWideGroup, "one group is one C tile");
+  constexpr int kMine = (kGroups + 1) / 2;
+
+  const int part = threadIdx.y / kNWarps;
+  if (part >= kGroups) {
+    return;  // one group: the second half of the warps has no column
+  }
+
+  const int* x_qs = (const int*)x;
+  const float* x_dm = (const float*)x_qs + 2 * kTileNeK;
+  const int* y_qs = (const int*)y + 4;
+
+  const int i0 = (threadIdx.y % kNWarps) * tile_A::I;
+
+  tile_A A[kTileNeK / kQI8_1];
+  float dA[tile_C::ne / 2][kTileNeK / kQI8_1];
+  float mA[tile_C::ne / 2][kTileNeK / kQI8_1];
+
+#pragma unroll
+  for (int k01 = 0; k01 < kTileNeK; k01 += kQI8_1) {
+    const int k0 = k00 + k01;
+    load_ldmatrix(A[k01 / kQI8_1], x_qs + i0 * kTileXK_Q3_K + k0, kTileXK_Q3_K);
+  }
+
+  // the four (scale, min) pairs of a row for this half (x_dm[i * kTileXK_Q3_K + 2 * ((k00 + k01) / 8) + 0 and + 1],
+  // k01 = 0, 8, 16, 24): two 16-byte loads
+#pragma unroll
+  for (int l = 0; l < tile_C::ne / 2; ++l) {
+    const int i = i0 + tile_C::get_i(2 * l);
+    const StFloat4* row = (const StFloat4*)(x_dm + i * kTileXK_Q3_K + k00 / 4);
+    const StFloat4 lo = row[0];
+    const StFloat4 hi = row[1];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      dA[l][k] = lo.f[2 * k + 0];
+      mA[l][k] = lo.f[2 * k + 1];
+      dA[l][2 + k] = hi.f[2 * k + 0];
+      mA[l][2 + k] = hi.f[2 * k + 1];
+    }
+  }
+
+#pragma unroll
+  for (int n = 0; n < kMine; ++n) {
+    const int group = 2 * n + part;
+    if (group < kGroups) {
+      const int j0 = group * kWideGroup;
+      // word w of column j0 + threadIdx.x / 4 is yq[w / 16][w / 4 % 4] at w + threadIdx.x % 4
+      int yq[2][4];
+      load_ldmatrix_x4_rows(yq[0], y_qs + j0 * kTileYK, kTileYK);
+      load_ldmatrix_x4_rows(yq[1], y_qs + j0 * kTileYK + 16, kTileYK);
+      StDs4 dsv[tile_C::ne / 2];
+#pragma unroll
+      for (int l = 0; l < tile_C::ne / 2; ++l) {
+        dsv[l] = *(const StDs4*)(y + (j0 + tile_C::get_j(l)) * kTileYK);
+      }
+#pragma unroll
+      for (int k01 = 0; k01 < kTileNeK; k01 += kQI8_1) {
+        tile_B B;
+        float dB[tile_C::ne / 2];
+        float sB[tile_C::ne / 2];
+
+        B.x[0] = yq[k01 / 16][(k01 % 16) / 4 + 0];
+        B.x[1] = yq[k01 / 16][(k01 % 16) / 4 + 1];
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne / 2; ++l) {
+          const mmq_ds ds = dsv[l].v[k01 / kQI8_1];
+          dB[l] = __half2float(ds.d);
+          sB[l] = static_cast<float>(ds.s);
+        }
+
+        tile_C C;
+        mma(C, A[k01 / kQI8_1], B);
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+          sum[n * tile_C::ne + l] +=
+              dB[l % 2] * (C.x[l] * dA[l / 2][k01 / kQI8_1] + sB[l % 2] * mA[l / 2][k01 / kQI8_1]);
+        }
+      }
+    }
+  }
+}
+
+// vec_dot_q2_K_q8_1_mma (mmq_classic.cuh: a scale and a min a 16 values on the D4 layout, the
+// sums of the 8-bit activations of each 16 values from products against a tile of ones) for the
+// column groups of this warp, shared as above: the eight (scale, min) pairs of a row for a half
+// as four 16-byte loads, the four scales of a column as one, the activation words of a group
+// through ldmatrix. The same float expression per element.
+template <int kGroups>
+static __device__ __forceinline__ void vec_dot_q2_K_q8_1_mma_staged(
+    const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+  typedef tile<16, 4, int> tile_A;
+  typedef tile<16, 8, int> tile_A_8;
+  typedef tile<8, 4, int> tile_B;
+  typedef tile<16, 8, int> tile_C;
+  static_assert(tile_C::J == kWideGroup, "one group is one C tile");
+  constexpr int kMine = (kGroups + 1) / 2;
+
+  const int part = threadIdx.y / kNWarps;
+  if (part >= kGroups) {
+    return;  // one group: the second half of the warps has no column
+  }
+
+  const int* x_qs = (const int*)x;
+  const float* x_dm = (const float*)x_qs + 2 * kTileNeK;
+  const int* y_qs = (const int*)y + 4;
+  const float* y_df = (const float*)y;
+
+  const int i0 = (threadIdx.y % kNWarps) * tile_A::I;
+
+  tile_A A[8];
+  float dA[tile_C::ne / 2][8];
+  float mA[tile_C::ne / 2][8];
+
+#pragma unroll
+  for (int k01 = 0; k01 < kTileNeK; k01 += 8) {
+    const int k0 = k00 + k01;
+    load_ldmatrix(((tile_A_8*)A)[k01 / 8], x_qs + i0 * kTileXK_Q2_K + k0, kTileXK_Q2_K);
+  }
+
+  // the eight (scale, min) pairs of a row for this half (x_dm[i * kTileXK_Q2_K + 2 * ((k00 + k01) / 4) + 0 and + 1],
+  // k01 = 0, 4, .., 28): four 16-byte loads
+#pragma unroll
+  for (int l = 0; l < tile_C::ne / 2; ++l) {
+    const int i = i0 + tile_C::get_i(2 * l);
+    const StFloat4* row = (const StFloat4*)(x_dm + i * kTileXK_Q2_K + k00 / 2);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const StFloat4 pairs = row[q];
+      dA[l][2 * q + 0] = pairs.f[0];
+      mA[l][2 * q + 0] = pairs.f[1];
+      dA[l][2 * q + 1] = pairs.f[2];
+      mA[l][2 * q + 1] = pairs.f[3];
+    }
+  }
+
+#pragma unroll
+  for (int n = 0; n < kMine; ++n) {
+    const int group = 2 * n + part;
+    if (group < kGroups) {
+      const int j0 = group * kWideGroup;
+      // word w of column j0 + threadIdx.x / 4 is yq[w / 16][w / 4 % 4] at w + threadIdx.x % 4
+      int yq[2][4];
+      load_ldmatrix_x4_rows(yq[0], y_qs + j0 * kTileYK, kTileYK);
+      load_ldmatrix_x4_rows(yq[1], y_qs + j0 * kTileYK + 16, kTileYK);
+      StFloat4 dBv[tile_C::ne / 2];
+#pragma unroll
+      for (int l = 0; l < tile_C::ne / 2; ++l) {
+        dBv[l] = *(const StFloat4*)(y_df + (j0 + tile_C::get_j(l)) * kTileYK);
+      }
+#pragma unroll
+      for (int k01 = 0; k01 < kTileNeK; k01 += 8) {
+        tile_B B[2];
+        float dB[tile_C::ne / 2];
+
+        B[0].x[0] = yq[k01 / 16][(k01 % 16) / 4 + 0];
+        B[1].x[0] = yq[k01 / 16][(k01 % 16) / 4 + 1];
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne / 2; ++l) {
+          dB[l] = dBv[l].f[k01 / kQI8_1];
+        }
+
+        tile_A A1;
+        A1.x[0] = 0x01010101;
+        A1.x[1] = 0x01010101;
+        tile_C Cm[2];
+        mma(Cm[0], A1, B[0]);
+        mma(Cm[1], A1, B[1]);
+
+        tile_C C[2];
+        mma(C[0], A[k01 / 4 + 0], B[0]);
+        mma(C[1], A[k01 / 4 + 1], B[1]);
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+          sum[n * tile_C::ne + l] +=
+              dB[l % 2] * (C[0].x[l] * dA[l / 2][k01 / 4 + 0] + C[1].x[l] * dA[l / 2][k01 / 4 + 1] +
+                           Cm[0].x[l] * mA[l / 2][k01 / 4 + 0] + Cm[1].x[l] * mA[l / 2][k01 / 4 + 1]);
+        }
+      }
+    }
+  }
+}
+
 template <int kType, int kGroups>
 static __device__ __forceinline__ void
 mmq_stage_dot(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
   if constexpr (mmq_product<kType>() == MmqProduct::kScale32) {
     vec_dot_q8_0_q8_1_mma_staged<kGroups>(x, y, sum, k00);
-  } else {
-    static_assert(mmq_product<kType>() == MmqProduct::kScale16, "no staged product for this type");
+  } else if constexpr (mmq_product<kType>() == MmqProduct::kScale16) {
     vec_dot_q8_0_16_q8_1_mma_staged<kGroups>(x, y, sum, k00);
+  } else if constexpr (mmq_product<kType>() == MmqProduct::kPair32) {
+    vec_dot_q8_1_q8_1_mma_staged<kGroups>(x, y, sum, k00);
+  } else {
+    static_assert(mmq_product<kType>() == MmqProduct::kPair16, "no staged product for this type");
+    vec_dot_q2_K_q8_1_mma_staged<kGroups>(x, y, sum, k00);
   }
 }
 
@@ -906,6 +1138,11 @@ static __device__ __forceinline__ void mmq_stage_block(
   typedef tile<16, 8, int> tile_C;
   constexpr int kMine = (kGroups + 1) / 2;
   constexpr int kStageBytes = MmqStage<kType>::kStageWords * 4;
+  // Two staging buffers: the next tile's copies are issued before this tile's unpack, into the
+  // other buffer. One: they are issued after the unpack (behind its barrier: every thread has
+  // read the staged rows), into the same buffer, and travel during the products only.
+  constexpr bool kAhead = mmq_stage_count<kType, kWide>() == 2;
+  constexpr int kOther = kAhead ? kStageBytes : 0;
 
   float sum[kMine * tile_C::ne] = {0.0f};
 
@@ -922,10 +1159,10 @@ static __device__ __forceinline__ void mmq_stage_block(
     __syncthreads();  // every thread's copies of the first tile have landed, its headers are written
 
     for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
-      char* cur = stage + (kb0 & 1) * kStageBytes;
-      char* next = stage + ((kb0 + 1) & 1) * kStageBytes;
+      char* cur = stage + (kb0 & 1) * kOther;
+      char* next = stage + ((kb0 + 1) & 1) * kOther;
       const int* y_cur = tile_y + (kb0 & 1) * 2 * kHalfWords;
-      if (kb0 + 1 < blocks_per_row) {
+      if (kAhead && kb0 + 1 < blocks_per_row) {
         // The next tile, into the buffers the previous tile left (its unpack and its products are done): on its
         // way from memory while this tile is unpacked and multiplied.
         mmq_stage_copy_x<kType, need_check>(xt, next, kb0 + 1, tile_x_max_i, stride_row_x);
@@ -936,6 +1173,13 @@ static __device__ __forceinline__ void mmq_stage_block(
       mmq_stage_unpack<kType, need_check>(xt, cur, tile_x, kb0, tile_x_max_i, stride_row_x);
 
       __syncthreads();
+
+      if (!kAhead && kb0 + 1 < blocks_per_row) {
+        // One buffer: the unpack has left it, the next tile travels while this one is multiplied.
+        mmq_stage_copy_x<kType, need_check>(xt, next, kb0 + 1, tile_x_max_i, stride_row_x);
+        mmq_staged_copy_y<kGroups>(y, ids_src, tile_y + ((kb0 + 1) & 1) * 2 * kHalfWords, kb0 + 1, nrows_y, kHalfWords);
+        mmq_staged_cp_async_commit();
+      }
 
       mmq_stage_dot<kType, kGroups>(tile_x, y_cur, sum, 0);
       mmq_stage_dot<kType, kGroups>(tile_x, y_cur + kHalfWords, sum, kTileNeK);
@@ -960,9 +1204,9 @@ static __device__ __forceinline__ void mmq_stage_block(
     __syncthreads();
 
     for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
-      char* cur = stage + (kb0 & 1) * kStageBytes;
-      char* next = stage + ((kb0 + 1) & 1) * kStageBytes;
-      if (kb0 + 1 < blocks_per_row) {
+      char* cur = stage + (kb0 & 1) * kOther;
+      char* next = stage + ((kb0 + 1) & 1) * kOther;
+      if (kAhead && kb0 + 1 < blocks_per_row) {
         // The next tile's packed rows, into the buffer the previous tile left: on their way from memory while
         // this tile is unpacked and multiplied; its activations into registers (stored after the products).
         mmq_stage_copy_x<kType, need_check>(xt, next, kb0 + 1, tile_x_max_i, stride_row_x);
@@ -973,6 +1217,13 @@ static __device__ __forceinline__ void mmq_stage_block(
       mmq_stage_unpack<kType, need_check>(xt, cur, tile_x, kb0, tile_x_max_i, stride_row_x);
 
       __syncthreads();
+
+      if (!kAhead && kb0 + 1 < blocks_per_row) {
+        // One buffer: the unpack has left it, the next tile's rows travel while this one is multiplied.
+        mmq_stage_copy_x<kType, need_check>(xt, next, kb0 + 1, tile_x_max_i, stride_row_x);
+        mmq_staged_cp_async_commit();
+        mmq_staged_fetch_y<kGroups>(y, ids_src, regs_y, kb0 + 1, nrows_y);
+      }
 
       mmq_stage_dot<kType, kGroups>(tile_x, tile_y, sum, 0);
       mmq_stage_dot<kType, kGroups>(tile_x, tile_y + kWide * kTileYK, sum, kTileNeK);
@@ -1041,7 +1292,7 @@ static __device__ __forceinline__ void mmq_stage_cta(
   int* ids_src = ids_dst + kWide;
   uint16_t* hdr = (uint16_t*)(ids_src + kWide);
   char* stage = (char*)(ids_src + kWide + Stage::kHdrWords);
-  int* tile_y = ids_src + kWide + Stage::kHdrWords + 2 * Stage::kStageWords;
+  int* tile_y = ids_src + kWide + Stage::kHdrWords + mmq_stage_count<kType, kWide>() * Stage::kStageWords;
   int* tile_x = tile_y + 2 * kWide * kTileYK;
 
   const char* xt = x + (int64_t)expert * stride_expert_x + (int64_t)it * kMmqY * stride_row_x;
@@ -1148,7 +1399,7 @@ __global__ void __launch_bounds__(kStThreads, 1) gguf_moe_mmq_staged_kernel(
   static_assert(mmq_product<kType>() != MmqProduct::kOther, "no staged product for this type");
   static_assert(
       mmq_staged_types_shared_words<kType, kWide>() * 4 <= kStSharedMax,
-      "two staged tiles of this type do not fit one CTA with this many routes");
+      "not even one staged tile of this type fits one CTA with this many routes");
 
   extern __shared__ int data_mul_mat_q[];
   const int jt = blockIdx.x;
@@ -1236,6 +1487,81 @@ static void quantize_mmq_q8_1_d4_counted_cuda(
       nrows < kStCountedGrid ? nrows : kStCountedGrid, (k / 4 + kQuantizeMmqBlock - 1) / kQuantizeMmqBlock, 1);
   quantize_mmq_q8_1_d4_counted<scalar_t>
       <<<grid, kQuantizeMmqBlock, 0, stream>>>(x, (block_q8_1_mmq*)y, row_count, k, nrows);
+}
+
+// quantize_mmq_q8_1_ds4 (mmq_classic.cuh: the layout with the block sums, for the types whose
+// product reads them) over the first row_count[0] rows only, the count read on the device: the
+// statements of a row are that kernel's, the grid and the row walk those of the counted D4 form.
+template <typename scalar_t>
+__global__ void quantize_mmq_q8_1_ds4_counted(
+    const scalar_t* __restrict__ x,
+    block_q8_1_mmq* __restrict__ y,
+    const int32_t* __restrict__ row_count,
+    const int k,
+    const int nrows) {
+  const int ix0 = (blockDim.x * blockIdx.y + threadIdx.x) * 4;
+  if (ix0 >= k) {
+    return;  // k % 128 == 0: whole warps leave together
+  }
+  const int counted = row_count[0];
+  const int count = counted < nrows ? counted : nrows;
+  for (int64_t row = blockIdx.x; row < count; row += gridDim.x) {
+    const scalar_t* xr = x + row * k + ix0;
+    const float x0 = static_cast<float>(xr[0]);
+    const float x1 = static_cast<float>(xr[1]);
+    const float x2 = static_cast<float>(xr[2]);
+    const float x3 = static_cast<float>(xr[3]);
+
+    float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 32));
+    }
+
+    const float d = amax / 127;
+    char4 q;
+    q.x = amax == 0.0f ? 0 : roundf(x0 / d);
+    q.y = amax == 0.0f ? 0 : roundf(x1 / d);
+    q.z = amax == 0.0f ? 0 : roundf(x2 / d);
+    q.w = amax == 0.0f ? 0 : roundf(x3 / d);
+
+    int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, mask, 32);
+    }
+
+    const int64_t ib = (int64_t)(ix0 / 128) * nrows + row;
+    const int iqs = ix0 % 128;
+    reinterpret_cast<char4*>(y[ib].qs)[iqs / 4] = q;
+    if (iqs % 32 == 0) {
+      mmq_ds ds;
+      ds.d = __float2half(d);
+      ds.s = static_cast<int16_t>(sum_q);
+      reinterpret_cast<mmq_ds*>(y[ib].d4)[iqs / 32] = ds;
+    }
+  }
+}
+
+template <typename scalar_t>
+static void quantize_mmq_q8_1_ds4_counted_cuda(
+    const scalar_t* x, void* y, const int32_t* row_count, const int k, const int nrows, cudaStream_t stream) {
+  const dim3 grid(
+      nrows < kStCountedGrid ? nrows : kStCountedGrid, (k / 4 + kQuantizeMmqBlock - 1) / kQuantizeMmqBlock, 1);
+  quantize_mmq_q8_1_ds4_counted<scalar_t>
+      <<<grid, kQuantizeMmqBlock, 0, stream>>>(x, (block_q8_1_mmq*)y, row_count, k, nrows);
+}
+
+// The counted activations in the layout the product of `kType` reads (quantize_mmq_q8_1_cuda's
+// choice, mmq_classic.cuh).
+template <typename scalar_t, int kType>
+static void quantize_mmq_q8_1_counted_cuda(
+    const scalar_t* x, void* y, const int32_t* row_count, const int k, const int nrows, cudaStream_t stream) {
+  if constexpr (mmq_act_sums<kType>::value) {
+    quantize_mmq_q8_1_ds4_counted_cuda<scalar_t>(x, y, row_count, k, nrows, stream);
+  } else {
+    quantize_mmq_q8_1_d4_counted_cuda<scalar_t>(x, y, row_count, k, nrows, stream);
+  }
 }
 
 }  // namespace gguf_mma

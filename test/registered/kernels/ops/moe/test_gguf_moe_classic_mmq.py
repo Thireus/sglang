@@ -399,7 +399,8 @@ class TestGgufMoeClassicMmq(CustomTestCase):
 
     @torch.inference_mode()
     def test_moe_layer_route(self):
-        """fused_moe_gguf: all-classic experts above 64 tokens on the GGUF MoE MMQ kernel."""
+        """fused_moe_gguf: all-classic experts on the GGUF MoE MMQ kernel's bits from
+        the type's load on (here 32 routes per expert: the staged kernel)."""
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.gguf_moe_mmq import gguf_moe_mmq_block_size
         from sglang.srt.layers.quantization import gguf as layer
@@ -438,14 +439,16 @@ class TestGgufMoeClassicMmq(CustomTestCase):
             self.assertTrue(torch.equal(legacy, none), f"type={qtype}")
             err = (got.float() - legacy.float()).abs().max() / legacy.abs().max()
             self.assertLess(float(err), 0.2, f"type={qtype}")
-            # a batch at the limit keeps the vector kernel with either setting
-            few = layer.fused_moe_gguf(
-                x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
-            )
-            with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
-                few_legacy = layer.fused_moe_gguf(
+            # the earlier kernels keep the vector kernel at 64 tokens with either
+            # setting of the classic switch
+            with envs.SGLANG_GGUF_MOE_KERNEL.override("legacy"):
+                few = layer.fused_moe_gguf(
                     x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
                 )
+                with envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"):
+                    few_legacy = layer.fused_moe_gguf(
+                        x[:64], w1, w2, weights[:64], ids[:64], qtype, qtype, "silu"
+                    )
             self.assertTrue(torch.equal(few, few_legacy), f"type={qtype}")
 
     @torch.inference_mode()

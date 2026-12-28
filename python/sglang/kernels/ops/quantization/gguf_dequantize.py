@@ -12,7 +12,10 @@ A row is ``row header + K / block * block bytes`` long (ggml_row_size). Three
 types are stored by ik_llama.cpp as interleaved groups of 4 or 8 rows
 (IQ1_S_R4, IQ1_M_R4, Q8_K_R8); the kernels read them regrouped into one row
 after the other, which is what the GGUF loader hands over
-(``sglang.srt.model_loader.gguf_ik.rowgroups``).
+(``sglang.srt.model_loader.gguf_ik.rowgroups``). The nibble trellis types
+IQ4_NT and IQ3_NT keep the scale byte of every block in the row header, and the
+loader appends their exact columns to each row (``gguf_ik.nt``): such a row is
+``NT_ROW`` below.
 """
 
 from __future__ import annotations
@@ -55,6 +58,8 @@ GGUF_DEQUANTIZE_TYPES: Dict[int, Tuple[str, int, int, int]] = {
     156: ("IQ3_KS", 256, 102, 2),
     157: ("IQ2_KL", 256, 86, 2),
     158: ("IQ1_KT", 256, 56, 4),
+    171: ("IQ4_NT", 128, 65, 4),
+    172: ("IQ3_NT", 128, 49, 4),
     219: ("IQ1_S_R4", 32, 6, 2),
     229: ("IQ1_M_R4", 32, 7, 2),
     399: ("Q8_K_R8", 256, 258, 0),
@@ -89,6 +94,18 @@ GGUF_DEQUANTIZE_CLASSIC_TYPES: Dict[int, Tuple[str, int, int, int]] = {
 
 _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
+# The nibble trellis types (jit/include/.../dequant/nt.cuh): a row of K values is the
+# float scale, K / 128 block scale bytes, two bytes and the padding to 4, the codes
+# (code bytes a block below), then the 16 bytes of exact columns the loader appends.
+NT_ROW: Dict[int, int] = {171: 64, 172: 48}
+NT_EXACT_BYTES = 16
+
+
+def gguf_dequantize_nt_row_bytes(quant_type: int, k: int) -> int:
+    """Bytes of a served row of ``k`` values of IQ4_NT / IQ3_NT."""
+    nb = k // 128
+    return (4 + nb + 2 + 3) // 4 * 4 + nb * NT_ROW[int(quant_type)] + NT_EXACT_BYTES
+
 
 def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
     """Values in a row of ``row_bytes`` packed bytes of ``quant_type``."""
@@ -98,6 +115,15 @@ def gguf_dequantize_columns(quant_type: int, row_bytes: int) -> int:
     if fmt is None:
         raise ValueError(f"No GPU dequantise kernel for ggml type id {int(quant_type)}")
     name, block, block_bytes, meta = fmt
+    if int(quant_type) in NT_ROW:
+        nb = max(1, (row_bytes - 6 - NT_EXACT_BYTES) // block_bytes)
+        for b in range(max(1, nb - 2), nb + 3):
+            if gguf_dequantize_nt_row_bytes(quant_type, b * block) == row_bytes:
+                return b * block
+        raise ValueError(
+            f"{name}: a row of {row_bytes} bytes is not a row of {name} with its "
+            f"{NT_EXACT_BYTES} bytes of exact columns"
+        )
     blocks, rest = divmod(row_bytes - meta, block_bytes)
     if blocks <= 0 or rest:
         raise ValueError(

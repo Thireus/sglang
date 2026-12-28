@@ -20,7 +20,13 @@ from sglang.kernels.jit.utils import (
     parallel_compile,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.kernels.ops.moe.gguf_moe_vec import GGUF_MOE_VEC_IK_TYPES
+from sglang.kernels.ops.moe.gguf_moe_vec import (
+    GGUF_MOE_VEC_IK_TYPES,
+    GGUF_MOE_VEC_NT_ALIGNMENT,
+    GGUF_MOE_VEC_NT_TYPES,
+    gguf_moe_vec_columns,
+    gguf_moe_vec_nt_row_bytes,
+)
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -74,18 +80,26 @@ GGUF_MOE_MMQ_CLASSIC_TYPES = {
     23: (0, 136),  # IQ4_XS
     29: (0, 56),  # IQ1_M
 }
+# ik_llama.cpp's nibble trellis types on the same kernel and its dense form
+# (sgl_kernel/quantization/gguf_mma/mmq_nt.cuh): their packed rows are not a header and
+# whole blocks (gguf_moe_vec.py GGUF_MOE_VEC_NT_TYPES), so they have no row above.
+GGUF_MOE_MMQ_NT_TYPES = frozenset(GGUF_MOE_VEC_NT_TYPES)
 GGUF_MOE_MMQ_BLOCKS = (16, 32)
 # BLOCK 16 beat 32 on SM120 at every measured shape (RTX 5090, 3 types x 2 projections x 7 loads).
 GGUF_MOE_MMQ_DEFAULT_BLOCK = 16
 
 
 def _mmq_row_layout(quant_type: int) -> tuple:
-    """Row header bytes and block bytes per 256 values of a type the kernel serves."""
+    """Row header bytes and block bytes per 256 values of a type the kernel serves
+    (the nibble trellis types: the row's float and the codes of 256 values; the bytes
+    of their rows are ``gguf_moe_mmq_row_bytes``)."""
     quant_type = int(quant_type)
     if quant_type in GGUF_MOE_MMQ_TYPES:
         return GGUF_MOE_MMQ_TYPES[quant_type]
     if quant_type in GGUF_MOE_MMQ_CLASSIC_TYPES:
         return GGUF_MOE_MMQ_CLASSIC_TYPES[quant_type]
+    if quant_type in GGUF_MOE_MMQ_NT_TYPES:
+        return (4, 2 * GGUF_MOE_VEC_NT_TYPES[quant_type])
     raise ValueError(f"Unsupported GGUF MMQ quantization type: {quant_type}")
 
 
@@ -94,7 +108,20 @@ def gguf_moe_mmq_row_bytes(quant_type: int, k: int) -> int:
     meta, block = _mmq_row_layout(quant_type)
     if k % 256:
         raise ValueError(f"GGUF MMQ needs K % 256 == 0, got {k}")
+    if int(quant_type) in GGUF_MOE_MMQ_NT_TYPES:
+        return gguf_moe_vec_nt_row_bytes(quant_type, k)
     return meta + k // 256 * block
+
+
+def _mmq_row_columns(quant_type: int, row_bytes: int) -> int:
+    """The values of packed rows of ``row_bytes`` bytes when they are whole steps of
+    256 values, else 0."""
+    if int(quant_type) in GGUF_MOE_MMQ_NT_TYPES:
+        return gguf_moe_vec_columns(row_bytes, quant_type)
+    meta, block = _mmq_row_layout(quant_type)
+    if row_bytes > meta and (row_bytes - meta) % block == 0:
+        return (row_bytes - meta) // block * 256
+    return 0
 
 
 def gguf_moe_mmq_block_size(quant_type: int) -> int:
@@ -313,22 +340,25 @@ def gguf_mmq_matmul_serves_weight(qweight: torch.Tensor, type: int) -> bool:
     MMQ kernel, whole packed rows of blocks of 256 values, contiguous, on the address
     the type's rows need, and a size the kernel's int32 offsets and its grid
     hold."""
-    layout = GGUF_MOE_MMQ_TYPES.get(int(type)) or GGUF_MOE_MMQ_CLASSIC_TYPES.get(
-        int(type)
+    served = (
+        int(type) in GGUF_MOE_MMQ_TYPES
+        or int(type) in GGUF_MOE_MMQ_CLASSIC_TYPES
+        or int(type) in GGUF_MOE_MMQ_NT_TYPES
     )
-    if layout is None or qweight.dim() != 2:
+    if not served or qweight.dim() != 2:
         return False
-    meta, block = layout
-    alignment = GGUF_MMQ_DENSE_ALIGNMENT.get(
-        int(type), GGUF_MOE_VEC_IK_TYPES.get(int(type), (0, 0, 4))[2]
-    )
+    if int(type) in GGUF_MOE_MMQ_NT_TYPES:
+        alignment = GGUF_MOE_VEC_NT_ALIGNMENT
+    else:
+        alignment = GGUF_MMQ_DENSE_ALIGNMENT.get(
+            int(type), GGUF_MOE_VEC_IK_TYPES.get(int(type), (0, 0, 4))[2]
+        )
     rows, row_bytes = qweight.shape
     return (
         qweight.dtype == torch.uint8
         and qweight.is_cuda
         and qweight.is_contiguous()
-        and row_bytes > meta
-        and (row_bytes - meta) % block == 0
+        and _mmq_row_columns(type, row_bytes) > 0
         and row_bytes % alignment == 0
         and qweight.data_ptr() % alignment == 0
         and rows > 0
@@ -344,21 +374,17 @@ def gguf_mmq_matmul_serves(x: torch.Tensor, qweight: torch.Tensor, type: int) ->
     int32 offsets and its grid hold. Any number of rows of input: a batch larger
     than the kernel's offsets of a call hold runs in chunks. A caller takes another
     path when it does not."""
-    layout = GGUF_MOE_MMQ_TYPES.get(int(type)) or GGUF_MOE_MMQ_CLASSIC_TYPES.get(
-        int(type)
-    )
-    if layout is None or x.dim() != 2:
+    if x.dim() != 2:
         return False
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
-    meta, block = layout
     k = x.shape[1]
     return (
         gguf_mmq_matmul_serves_weight(qweight, type)
         and qweight.device == x.device
         and k > 0
         and k % 256 == 0
-        and qweight.shape[1] == meta + k // 256 * block
+        and qweight.shape[1] == gguf_moe_mmq_row_bytes(type, k)
     )
 
 

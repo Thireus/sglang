@@ -168,8 +168,9 @@ class TestGgufInactiveRoutes(CustomTestCase):
     @torch.inference_mode()
     def test_padded_graph_replay_matches_unpadded_experts(self):
         """Changing the live count must zero dropped GGUF routes on every replay."""
-        # above 64 tokens: the int8 tensor-core MoE kernel ("mma"), or the dp4a
-        # kernel with SGLANG_GGUF_CLASSIC_MMQ=legacy
+        # "mma": the staged int8 tensor-core MoE kernel at the three sizes (32 routes
+        # per expert and more); SGLANG_GGUF_CLASSIC_MMQ=legacy: the dp4a kernel above
+        # 64 tokens, the multi-route vector kernel at 64
         for mode in ("mma", "legacy"):
             for quant_type in (GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q8_0):
                 packed, dense = self._weights(quant_type)
@@ -221,8 +222,9 @@ class TestGgufInactiveRoutes(CustomTestCase):
 
         native_outputs = []
         # the tensor-core kernel takes its block size last, the dp4a kernel's is 4
-        provider_name = "gguf_moe_mmq" if mode == "mma" else "ggml_moe_a8"
+        provider_name = "gguf_moe_mmq_staged" if mode == "mma" else "ggml_moe_a8"
         native_mmq = getattr(gguf_runtime, provider_name)
+        observed = mode == "mma" or tokens > 64
 
         def record_mmq_outputs(*args, **kwargs):
             if not torch.cuda.is_current_stream_capturing():
@@ -236,10 +238,12 @@ class TestGgufInactiveRoutes(CustomTestCase):
             return result
 
         # Observe the real provider's returned buffers without replacing its
-        # computation. Poisoning them makes a skipped MMQ store deterministic.
+        # computation. Poisoning them makes a skipped MMQ store deterministic (the
+        # staged kernel's outputs are not zero-filled: the row of a dropped route
+        # keeps the poison, and nothing after it may read that row).
         observe_mmq = (
             patch.object(gguf_runtime, provider_name, record_mmq_outputs)
-            if tokens > 64
+            if observed
             else nullcontext()
         )
         with observe_mmq:
@@ -252,7 +256,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output, ids = run()
-        self.assertEqual(len(native_outputs), 2 if tokens > 64 else 0)
+        self.assertEqual(len(native_outputs), 2 if observed else 0)
         # Dropped routes must not consume poisoned native intermediates.
         for live in (tokens, partial, 0, partial // 2, tokens):
             hidden.copy_(base_hidden)
@@ -268,10 +272,9 @@ class TestGgufInactiveRoutes(CustomTestCase):
             self.assertTrue((ids[live:] == -1).all().item())
             self.assertEqual(torch.count_nonzero(output[live:]).item(), 0)
             if live:
-                # up to 64 tokens the vector kernel of this tree runs, above them the
-                # tensor-core kernel (mma) or the prebuilt library's MMQ kernel
-                # (legacy), whose block sum is this tree's only when the library is
-                # built from it (SGLANG_TEST_GGUF_AOT_Q8=1)
+                # the kernels of this tree, or above 64 tokens with "legacy" the
+                # prebuilt library's MMQ kernel, whose block sum is this tree's only
+                # when the library is built from it (SGLANG_TEST_GGUF_AOT_Q8=1)
                 expected = self._reference(
                     base_hidden[:live],
                     base_logits[:live],
@@ -364,9 +367,10 @@ class TestGgufInactiveRoutes(CustomTestCase):
 
     @torch.inference_mode()
     def test_experts_off_the_256_step_keep_the_dp4a_kernel(self):
-        """Above 64 tokens a classic type runs the tensor-core MoE kernel only when
-        every projection of that type is whole steps of 256 values: an expert width
-        (128, 1408) or a hidden size off that step keeps the dp4a kernel."""
+        """Above 64 tokens a classic type runs a tensor-core MoE kernel (the staged
+        one at these loads) only when every projection of that type is whole steps of
+        256 values: an expert width (128, 1408) or a hidden size off that step keeps
+        the dp4a kernel."""
         rng = np.random.default_rng(1408)
         generator = torch.Generator(device="cuda").manual_seed(1408)
         experts, top_k = 4, 2
@@ -406,9 +410,10 @@ class TestGgufInactiveRoutes(CustomTestCase):
                             envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
                             observe("ggml_moe_a8", calls),
                             observe("gguf_moe_mmq", calls),
+                            observe("gguf_moe_mmq_staged", calls),
                         ):
                             got = fused_moe_gguf(*args, quant_type, quant_type, "silu")
-                        kernel = "gguf_moe_mmq" if whole else "ggml_moe_a8"
+                        kernel = "gguf_moe_mmq_staged" if whole else "ggml_moe_a8"
                         self.assertEqual(calls, [kernel, kernel])
                         self.assertTrue(torch.isfinite(got).all().item())
                         self.assertGreater(got.abs().max().item(), 1e-3)
@@ -723,7 +728,10 @@ class TestGgufInactiveRoutes(CustomTestCase):
             reference = (
                 actual_vector if reads_sum and not own_library else legacy_vector
             )
-            with patch.object(gguf_runtime, "ggml_moe_a8_vec", reference):
+            with (
+                patch.object(gguf_runtime, "ggml_moe_a8_vec", reference),
+                envs.SGLANG_GGUF_MOE_KERNEL.override("vec"),
+            ):
                 expected = fused_moe_gguf(
                     hidden.nan_to_num(),
                     *packed,
@@ -737,6 +745,8 @@ class TestGgufInactiveRoutes(CustomTestCase):
             with (
                 ObserveRoutePreparation(),
                 patch.object(gguf_runtime, "ggml_moe_a8_vec", observe_vector),
+                # the vector kernel at this load too (4 experts: 1.5 routes each)
+                envs.SGLANG_GGUF_MOE_KERNEL.override("vec"),
             ):
                 actual = fused_moe_gguf(
                     hidden, *packed, scores, ids, quant_type, quant_type, "silu"
@@ -999,10 +1009,11 @@ class TestGgufInactiveRoutes(CustomTestCase):
     @torch.inference_mode()
     def test_vector_branch_of_ggml_types_chunks_routes_past_the_grid(self):
         """The vector kernel puts the routes on the CUDA z-grid (at most 65535). A
-        layer of ggml's i-quants alone (no MMQ of their own) reaches it at every
-        size when the classic MoE MMQ does not serve it: a prefill of 8192 tokens
-        at top-8 is 65536 routes and runs in parts, each token's bits those of a
-        call of its own part."""
+        layer of ggml's i-quants alone (no MMQ of their own) reaches it below one
+        route per expert at every size when the classic MoE MMQ does not serve it
+        (here: at every load, by the switch): a prefill of 8192 tokens at top-8 is
+        65536 routes and runs in parts, each token's bits those of a call of its own
+        part."""
         generator = torch.Generator(device="cuda").manual_seed(8192)
         experts, top_k, tokens, hidden, width = 16, 8, 8192, 256, 256
         # block scales that keep the fp16 outputs in range (IQ4_XS adds a 6-bit
@@ -1032,6 +1043,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
             with (
                 self.subTest(quant_type=quant_type),
                 envs.SGLANG_GGUF_CLASSIC_MMQ.override("legacy"),
+                envs.SGLANG_GGUF_MOE_KERNEL.override("vec"),
             ):
                 got = fused_moe_gguf(
                     x, *packed, weights, ids, quant_type, quant_type, "silu"

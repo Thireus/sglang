@@ -7,8 +7,9 @@ columns that hold a route: the weight tile of an expert is unpacked once per
 ``wide`` routes, and a partly filled block does not pay for its empty columns.
 The routing comes from ``moe_align_block_size(ids, wide, E, pad_expert_ids=True)``.
 
-The kernel is one template over the types of ``gguf_moe_mmq``;
-``GGUF_MOE_MMQ_WIDE_TYPES`` lists the ones whose bits are tested against it.
+The kernel is one template over the types of ``gguf_moe_mmq``, ik_llama.cpp's and
+ggml's classic ones (``GGUF_MOE_MMQ_WIDE_TYPES``); the rows of each are compared bit
+for bit with the 16-route kernel's in test_gguf_moe_staged_types.py.
 """
 
 from __future__ import annotations
@@ -19,12 +20,16 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.moe.gguf_moe_mmq import (
+    GGUF_MOE_MMQ_CLASSIC_TYPES,
+    GGUF_MOE_MMQ_TYPES,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# IQ2_S, Q4_0, Q4_K, IQ3_K, IQ2_KT, IQ3_KS, IQ1_KT
-GGUF_MOE_MMQ_WIDE_TYPES = (22, 2, 12, 138, 153, 156, 158)
+# every type of gguf_moe_mmq
+GGUF_MOE_MMQ_WIDE_TYPES = (*GGUF_MOE_MMQ_TYPES, *GGUF_MOE_MMQ_CLASSIC_TYPES)
 GGUF_MOE_MMQ_WIDE_BLOCKS = (16, 32, 64, 128)
 GGUF_MOE_MMQ_WIDE_DEFAULT_BLOCK = 64
 

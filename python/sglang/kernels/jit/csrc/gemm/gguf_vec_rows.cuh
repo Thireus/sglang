@@ -12,6 +12,7 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/quantization/gguf/quantize_q8_1.cuh>
+#include <sgl_kernel/quantization/gguf/vec_row_layout.cuh>
 #include <sgl_kernel/quantization/gguf/vec_rows.cuh>
 
 #include <algorithm>
@@ -85,7 +86,7 @@ void gguf_vec_rows(
   const int64_t tokens = tokens_.unwrap();
   const int64_t k = columns.unwrap();
   CHECK_HOST(k > 0 && k <= kMaxIndex - 511 && k % Format::kBlockSize == 0);
-  const int64_t packed_columns = Format::kRowMeta + k / Format::kBlockSize * Format::kBlockBytes;
+  const int64_t packed_columns = gguf::vec_row_bytes<Format>(k);
   constexpr int kWeightAlignment = std::max({2, Format::kAlignment, Format::kRowMeta});
   TensorMatcher({rows_, packed_columns})
       .with_dtype<uint8_t>()

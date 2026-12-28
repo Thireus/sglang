@@ -61,6 +61,8 @@
 #include <sgl_kernel/quantization/gguf_mma/quantize_mmq.cuh>
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace sglang {
 namespace gguf_mma {
@@ -602,34 +604,19 @@ static __device__ __forceinline__ void load_tiles_iq6_k(
 // The trellis types: a thread makes one group of 8 values of a row with the generator of
 // iqk_types.cuh; 8 fp32 scales a row (one per 32 values).
 //
-// IQ1_KT: row scale x iq4k[4 bits of sh].
+// IQ1_KT: row scale x iq4k[4 bits of sh]. Here a thread makes a whole 32-value sub-block of a
+// row (four groups) and its scale: the sub-block's index bits are one word of ql, one word of qh
+// and one byte of sh, three loads for 32 values. (With one group a thread the three were byte
+// loads for 8 values, and the 128-row builds kept the addresses of 16 rows of them on the stack.)
 template <int mmq_y, bool need_check, int kWarps = kNWarps>
 static __device__ __forceinline__ void load_tiles_iq1_kt(
     const char* __restrict__ x, int* __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
   int* x_qs = (int*)x_tile;
   float* x_df = (float*)(x_qs + 2 * kTileNeK);
+  static_assert(mmq_y % (4 * kWarps) == 0, "four rows a warp and pass");
 
-  const int kqsx = threadIdx.x;
-
-#pragma unroll
-  for (int i0 = 0; i0 < mmq_y; i0 += kWarps) {
-    int i = i0 + threadIdx.y;
-
-    if (need_check) {
-      i = min(i, i_max);
-    }
-
-    const block_iq1_kt* bxi = (const block_iq1_kt*)(x + (int64_t)i * stride + sizeof(float)) + kbx0;
-
-    const int ib32 = kqsx / 4;
-    const int j = kqsx % 4;
-    uint32_t val = bxi->ql[kqsx] + ((bxi->qh[kqsx % 16] << (8 - 4 * (kqsx / 16))) & 0xf00) +
-                   ((bxi->sh[kqsx / 4] << (8 - (kqsx % 4))) & 0x1000) + 4096;
-    const int v0 = iqk_trellis4(val);
-    const int v1 = iqk_trellis4(val);
-    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 0] = v0;
-    x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 1] = v1;
-  }
+  const int ib32 = threadIdx.x % 8;
+  const int nibble = 4 * (ib32 / 4);
 
 #pragma unroll
   for (int i0 = 0; i0 < mmq_y; i0 += kWarps * 4) {
@@ -640,11 +627,25 @@ static __device__ __forceinline__ void load_tiles_iq1_kt(
     }
 
     const float* dptr = (const float*)(x + (int64_t)i * stride);
-    const float d = dptr[0];
     const block_iq1_kt* bxi = (const block_iq1_kt*)(dptr + 1) + kbx0;
-    const int ls = iqk_iq4k_values[bxi->sh[threadIdx.x % 8] & 0xf];
+    // the 4-bit scale and the 13th index bits; the low bytes and the 4-bit middles of the four
+    // groups (a block is whole words behind a float: both words are aligned)
+    const uint32_t sh = bxi->sh[ib32];
+    const uint32_t ql = *(const uint32_t*)(bxi->ql + 4 * ib32);
+    const uint32_t qh = *(const uint32_t*)(bxi->qh + 4 * (ib32 % 4));
 
-    x_df[i * kTileXK_Q8_0 + threadIdx.x % 8] = d * ls;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint32_t val =
+          ((ql >> 8 * j) & 0xff) + (((qh >> (8 * j + nibble)) & 0xf) << 8) + (((sh >> (4 + j)) & 1) << 12) + 4096;
+      const int v0 = iqk_trellis4(val);
+      const int v1 = iqk_trellis4(val);
+      x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 0] = v0;
+      x_qs[i * kTileXK_Q8_0 + 8 * ib32 + 2 * j + 1] = v1;
+    }
+
+    const int ls = iqk_iq4k_values[sh & 0xf];
+    x_df[i * kTileXK_Q8_0 + ib32] = dptr[0] * ls;
   }
 }
 
@@ -1485,6 +1486,25 @@ SGLANG_MMQ_TRAITS_ROWS(
 
 #undef SGLANG_MMQ_TRAITS_ROWS
 
+// A type whose packed rows are not a row header and whole blocks (ik_llama.cpp's nibble trellis
+// types, mmq_nt.cuh) gives the bytes of a row of k values with row_bytes(k), and starts a tile's
+// sums from what its rows carry outside their blocks with begin(...). The kernels on MmqTraits
+// and their host entries ask here; for every other type a row is kRowMeta + k / 256 * kBlockBytes
+// bytes (ggml_row_size) and a tile's sums start from zero.
+template <typename Traits, typename = void>
+inline constexpr bool kMmqRowLayout = false;
+template <typename Traits>
+inline constexpr bool kMmqRowLayout<Traits, std::void_t<decltype(Traits::row_bytes(int64_t{0}))>> = true;
+
+template <typename Traits>
+constexpr __host__ __device__ int64_t mmq_row_bytes(const int64_t k) {
+  if constexpr (kMmqRowLayout<Traits>) {
+    return Traits::row_bytes(k);
+  } else {
+    return Traits::kRowMeta + k / QK_K * Traits::kBlockBytes;
+  }
+}
+
 template <int kType, int mmq_x>
 constexpr __host__ __device__ int mmq_shared_words() {
   // ids_dst + ids_src, the y tile padded to the thread count, the x tile
@@ -1584,6 +1604,10 @@ __global__ void __launch_bounds__(kWarpSize* kNWarps, 1) gguf_moe_mmq_kernel(
   const int blocks_per_row = ncols_x / QK_K;
 
   float sum[mmq_x * kMmqY / (kNWarps * kWarpSize)] = {0.0f};
+  if constexpr (kMmqRowLayout<Traits>) {
+    Traits::template begin<mmq_x, kMmqY, need_check>(
+        xt, stride_row_x, tile_x_max_i, y, nrows_y, ids_src, 0, tile_x, sum);
+  }
 
   for (int kb0 = 0; kb0 < blocks_per_row; ++kb0) {
     Traits::template load<kMmqY, need_check>(xt, tile_x, kb0, tile_x_max_i, stride_row_x);

@@ -794,6 +794,16 @@ class Envs:
     # micro-batch has a free slot; N >= 2 waits until N of its slots are free.
     # Anything but a whole number stops the launch (read_pp_min_free_slots).
     SGLANG_PP_DSPARK_MIN_FREE_SLOTS = EnvInt(None)
+    # PP: a waiting request joins the micro-batch that holds the fewest requests
+    # instead of the one being served, whatever it holds (the largest micro-batch
+    # paces the loop). Requests that run never move. A micro-batch under the
+    # admission hold takes nobody, and with one micro-batch open the rule is the
+    # one without the switch. /set_internal_state flips it (pp_even_seating).
+    # Not with data-parallel attention, --enable-mixed-chunk, a disaggregated
+    # launch or priority preemption, where it is ignored.
+    # Not exercised: HiSparse, LoRA, dynamic chunking, the unified cache's
+    # external linker.
+    SGLANG_PP_EVEN_SEATING = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
@@ -940,6 +950,11 @@ class Envs:
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # On top of SGLANG_RADIX_INSERT_RESUME_AT_LAST_NODE, a request's first insert
+    # starts at the node its prefix match ended on; the path above it also gets
+    # its hit counts. With HiCache or an external cache linker, whose write-through
+    # reads those counts during the walk, a first insert walks from the root.
+    SGLANG_RADIX_FIRST_INSERT_AT_MATCHED_NODE = EnvBool(False)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)
@@ -2419,6 +2434,14 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # DeepSeek-V4 / V4.1: encode only the pieces of a prompt not encoded before, and
+    # convert Messages requests off the event loop (prompt_piece_cache.py).
+    SGLANG_PROMPT_PIECE_CACHE = EnvBool(False)
+    # Memory of the kept ids, per server process: 128 MB hold some 25 million tokens
+    # of agent conversations.
+    SGLANG_PROMPT_PIECE_CACHE_MB = EnvInt(128)
+    # Share of the requests that are also encoded whole and compared (0 to 1).
+    SGLANG_PROMPT_PIECE_CACHE_VERIFY = EnvFloat(0.0)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2519,7 +2542,7 @@ class Envs:
     # The ik_llama.cpp types that multiply straight from the packed rows where a
     # layer has such a kernel: IQ2_K, IQ2_KL, the KS types IQ2_KS to IQ5_KS, IQ4_KSS
     # and the trellis types IQ1_KT to IQ4_KT (blocks of 256) in a hot/cold cold tier, in
-    # an all-GGUF MoE layer (the vector kernel up to 64 tokens, MMQ above) and in a
+    # an all-GGUF MoE layer (its vector and MMQ kernels: SGLANG_GGUF_MOE_KERNEL) and in a
     # dense layer at decode-size batches (the vector kernel). "all" is every one of
     # them, "none" sends them back to dequantise-and-multiply, a comma separated
     # list of names keeps only those on their kernels. Every other layer kind and
@@ -2533,6 +2556,8 @@ class Envs:
     # The row-group formats IQ1_S_R4, IQ1_M_R4 and Q8_K_R8 are such types in a dense layer
     # and an all-GGUF MoE layer (on the rows the loader regroups), not in a cold tier.
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.
+    # The nibble trellis types IQ4_NT and IQ3_NT are such types in all three (in a cold
+    # tier their rows are stored with their exact columns: hotcold_manifest.py).
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")
     # A dense layer of such a type runs the vector kernel up to this many rows of
     # input: the vector kernel takes the rows in one pass over the packed matrix and
@@ -2559,14 +2584,39 @@ class Envs:
     SGLANG_GGUF_DENSE_MMQ_STREAM_K = EnvBool(True)
     # ggml's classic types (Q4_0 to Q8_0, Q2_K to Q6_K and the i-quants) above the
     # vector kernel's rows: "mma" runs the int8 tensor-core kernels (a dense layer
-    # from two rows of input: the batched MMQ kernel; an all-GGUF MoE layer above 64
-    # tokens: the MoE MMQ kernel; kernels/ops/moe/gguf_moe_mmq.py), "legacy" the
+    # from two rows of input: the batched MMQ kernel; an all-GGUF MoE layer from the
+    # type's load on: the MoE MMQ kernels; kernels/ops/moe/gguf_moe_mmq.py), "legacy" the
     # earlier ones (the dp4a kernels in tiles of 4 rows of input for the standard
     # and K types, a dequantise of the whole matrix or the vector kernel for the
     # i-quants). SGLANG_GGUF_NATIVE_TYPES=none is "legacy" too. The tensor-core
     # kernels apply a type's offset to the 8-bit activations they multiply, the
     # dp4a kernels to the unrounded ones, so the two do not give the same bits.
     SGLANG_GGUF_CLASSIC_MMQ = EnvStr("mma")
+    # An all-GGUF MoE layer's kernels (fused_moe_gguf in layers/quantization/gguf.py),
+    # chosen by the batch's load, its routes per expert (tokens x top-k / experts): the
+    # vector kernels' time grows with the routes, the batched (MMQ) kernels unpack an
+    # expert's weights once for all of its routes of a block, so the two cross at a
+    # load, not at a token count. "auto": the vector kernel below a load of one route
+    # per expert; from there the multi-route vector kernel (VECM_ROUTES routes of one
+    # expert per block, the weights read once a block; the vector kernel's bits per
+    # route); from the type's MMQ load (0.5 to 4 routes per expert, the table in
+    # gguf.py) the staged MMQ kernel with MMQ_STAGED routes of one expert per CTA,
+    # the wide-block kernel (MMQ_WIDE) where the staged one does not serve the layer,
+    # the 16-route kernel where neither does (the 16-route kernel's bits all three);
+    # and the route weights and the sum over top-k in one launch (a top-k of 5 to 16,
+    # bf16 or fp16; the bits of the two launches). "legacy": the earlier launches (the
+    # vector kernel up to 64 tokens, the 16-route MMQ kernel above, weights and sum in
+    # two launches), for an A/B. "vec", "vecm", "mmq", "wide", "staged": that kernel
+    # at every batch size, for measurements; an error where it does not serve the
+    # layer's types. MMQ rounds a row's sum in another order than the vector kernels
+    # (at most 2 bf16 ulp per element), so "auto" and "legacy" differ by that much on
+    # the batches the two serve with different kernels (up to 64 tokens from a type's
+    # MMQ load on, and above 64 tokens below it).
+    SGLANG_GGUF_MOE_KERNEL = EnvStr("auto")
+    SGLANG_GGUF_MOE_MMQ_STAGED = EnvInt(64)
+    SGLANG_GGUF_MOE_MMQ_WIDE = EnvInt(64)
+    SGLANG_GGUF_MOE_VECM_ROUTES = EnvInt(4)
+    SGLANG_GGUF_MOE_VECM_LANES = EnvInt(16)
     # MMQ serves a batch of more than this many tokens, the vector kernels the rest.
     # MMQ rounds a row's sum in another order than the vector kernels (at most 2
     # bf16 ulp per element), so moving it changes the bits of the batches in

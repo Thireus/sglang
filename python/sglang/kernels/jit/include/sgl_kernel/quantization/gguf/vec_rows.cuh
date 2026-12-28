@@ -165,6 +165,15 @@ static __global__ void vec_rows_iqk(
   vec_rows_store<scalar_t, kN, kOneWarp>(tmp, dst, nrows, row, live);
 }
 
+}  // namespace gguf
+}  // namespace sglang
+
+// ik_llama.cpp's nibble trellis types: their kernel (it ends with vec_rows_store too).
+#include "vec_rows_nt.cuh"
+
+namespace sglang {
+namespace gguf {
+
 // The layout of a type's packed rows and its kernel: row bytes = kRowMeta + K / kBlockSize *
 // kBlockBytes, a row starting on kAlignment (see gguf_moe_vec.cuh). kThreadsPerBlock threads
 // share a block, each taking one run of its values a step.
@@ -267,6 +276,12 @@ GGUF_VEC_ROWS_IQK(229, block_iq1_m_r4_x8, IQ1_M_R4_ROW_META, IQ1_M_R4_ALIGNMENT,
 GGUF_VEC_ROWS_IQK(399, block_q8_k_r8_row, Q8_K_R8_ROW_META, Q8_K_R8_ALIGNMENT, vec_dot_q8_k_r8_q8_1);
 GGUF_VEC_ROWS_IQK(135, block_iq2_bn_x4, IQ2_BN_ROW_META, IQ2_BN_ALIGNMENT, vec_dot_iq2_bn_q8_1);
 GGUF_VEC_ROWS_IQK(134, block_iq1_bn_x4, IQ1_BN_ROW_META, IQ1_BN_ALIGNMENT, vec_dot_iq1_bn_q8_1);
+
+// IQ4_NT and IQ3_NT: rows of another layout (vec_row_layout.cuh), the kernel of vec_rows_nt.cuh.
+template <>
+struct VecRowsFormat<171> : VecRowsNtFormat<64> {};
+template <>
+struct VecRowsFormat<172> : VecRowsNtFormat<48> {};
 
 #undef GGUF_VEC_ROWS_Q
 #undef GGUF_VEC_ROWS_IQK

@@ -3,12 +3,16 @@ single-route vector kernel, bit for bit.
 
 ``gguf_moe_vec_multi`` (several routes of one expert per block, the weight rows read
 once per block) must give every route the row ``gguf_moe_a8_vec`` gives it: the same
-Q8_1 activations, the same dot product, the same order of the additions. Per type of
-``GGUF_MOE_VEC_MULTI_TYPES``, at DeepSeek-V4.1 expert shapes on random valid rows:
+Q8_1 activations, the same dot product, the same order of the additions. On random
+valid rows:
 
-* both projections (gate/up reads a token row per route, down a row per route), routes
-  with repeats, negative ids, none or all active, one expert on every route, blocks
-  with a hole (a padded column before a route), several lane counts;
+* every type of ``GGUF_MOE_VEC_MULTI_TYPES`` (the 41 of the vector kernel) at a small
+  expert shape, the types most used in published recipes first: both projections
+  (gate/up reads a token row per route, down a row per route), routes with repeats,
+  negative ids, none or all active, one expert on every route, blocks with a hole (a
+  padded column before a route), several lane counts;
+* the same at DeepSeek-V4.1 expert shapes for six types (IQ2_S, Q4_0, IQ3_K, IQ2_KT,
+  IQ3_KS, IQ1_KT);
 * blocks of 2, 4 and 8 routes, with and without the code built per route count, and
   fp16 and fp32 inputs, on one type (the kernel template is the same for all);
 * the experts in two weight tensors (``expert_range``) on one routing, of one type and
@@ -36,12 +40,16 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.ggml_quant_reference import TYPES, random_rows
+from sglang.test.kernels.gguf_kernel_rows import RECIPE_ORDER, kernel_rows
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=240, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, TOP_K, EXPERTS = 5120, 2304, 6, 12
 IQ2_S, Q4_0, IQ3_KS, IQ2_KT = 22, 2, 156, 153
+# the types compared at the full expert shapes; every type runs the small shape
+FULL_SHAPE_TYPES = (IQ2_S, Q4_0, 138, IQ2_KT, IQ3_KS, 158)
+SMALL_HIDDEN, SMALL_INTER = 1024, 512
 # the type that runs every build of the kernel template (routes, per-count code, dtype)
 MATRIX_TYPE = IQ3_KS
 SWIGLU_LIMIT = 10.0
@@ -131,10 +139,48 @@ class TestGgufMoeVecMultiTypes(CustomTestCase):
         yield "w2", _weights(qtype, HIDDEN, INTER, rng), INTER, HIDDEN, 1
 
     @torch.inference_mode()
+    def test_every_type_at_a_small_shape(self):
+        """All 41 types: the kernel template of a type calls the dot product of its row
+        of the vector kernels' table, which also launches the reference."""
+        self.assertEqual(set(RECIPE_ORDER), set(GGUF_MOE_VEC_MULTI_TYPES))
+        self.assertEqual(len(GGUF_MOE_VEC_MULTI_TYPES), 41)
+        hidden, inter = SMALL_HIDDEN, SMALL_INTER
+        for qtype in RECIPE_ORDER:
+            name = TYPES[qtype].name
+            gen = torch.Generator(device="cuda").manual_seed(3200 + qtype)
+            compared = 0
+            with self.subTest(type=name):
+                for proj, k, n, top_k in (
+                    ("w13", hidden, 2 * inter, TOP_K),
+                    ("w2", inter, hidden, 1),
+                ):
+                    w = kernel_rows(qtype, (EXPERTS, n), k, gen)
+                    for tokens in (1, 6, 54):
+                        for label, ids in _route_cases(tokens, gen).items():
+                            x, pids, rows = _inputs(top_k, ids, k, gen)
+                            ref = self._compare(
+                                qtype,
+                                w,
+                                x,
+                                pids,
+                                n,
+                                top_k,
+                                rows,
+                                f"{name} {proj} T={tokens} {label}",
+                            )
+                            compared += 1
+                            if label == "all active":
+                                self.assertTrue(bool(ref.isfinite().all()))
+                                self.assertGreater(
+                                    int(ref.count_nonzero()), ref.numel() // 2
+                                )
+                print(f"vecm {name} ({qtype}): {compared} cases equal", flush=True)
+
+    @torch.inference_mode()
     def test_every_type_equals_the_vector_kernel(self):
         gen = torch.Generator(device="cuda").manual_seed(3101)
         rng = np.random.default_rng(3101)
-        for qtype in GGUF_MOE_VEC_MULTI_TYPES:
+        for qtype in FULL_SHAPE_TYPES:
             name = TYPES[qtype].name
             for proj, w, k, n, top_k in self._projections(qtype, rng):
                 for tokens in (1, 6, 54):

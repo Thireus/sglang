@@ -52,6 +52,11 @@ void launch(
   static_assert(
       gguf_mma::mmq_staged_fused_shared_words<kWide, kTypes...>() * 4 <= gguf_mma::kStSharedMax,
       "the staged tiles of one of the types do not fit the shared memory of one CTA");
+  // one activation quantisation for every tensor: the D4 layout (a type whose product reads the
+  // block sums of the other layout keeps the launches of its own)
+  static_assert(
+      (!gguf_mma::mmq_act_sums<kTypes>::value && ...),
+      "the fused staged launch quantises its activations once, in the D4 layout");
   constexpr int kAlignment[] = {gguf_mma::MmqTraits<kTypes>::kAlignment...};
   constexpr int kRowMeta[] = {gguf_mma::MmqTraits<kTypes>::kRowMeta...};
   constexpr int kBlockBytes[] = {gguf_mma::MmqTraits<kTypes>::kBlockBytes...};

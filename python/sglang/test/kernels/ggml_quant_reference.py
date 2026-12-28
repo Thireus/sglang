@@ -10,9 +10,11 @@ order, so that each product rounds exactly where the C code rounds.
 
 Covered: every base type of the ik_llama.cpp quant collection (legacy Q4_0 to
 Q8_0 and Q6_0, Q8_KV, the K-quants, the IQ codebook types, ik's K / KS / KL /
-KSS non-linear types, the KT trellis types, the BN ternary types) and the three
-row-interleaved types that are not a base type regrouped: IQ1_S_R4 and IQ1_M_R4
-(quantisers of their own) and Q8_K_R8 (half scales where Q8_K has floats).
+KSS non-linear types, the KT trellis types, the BN ternary types, the NT nibble
+trellis types IQ4_NT and IQ3_NT, after iqk/iqk_nt4_codec.h and iqk_nt3_codec.h at
+789e8921) and the three row-interleaved types that are not a base type
+regrouped: IQ1_S_R4 and IQ1_M_R4 (quantisers of their own) and Q8_K_R8 (half
+scales where Q8_K has floats).
 The other _R4 / _R8 types are repacks of a base type and are not covered here.
 
 Three facts a reader of the C code needs:
@@ -63,11 +65,17 @@ class QType:
     header: int = 0  # bytes before the first block of a row (per row)
     rows: int = 1  # rows stored together as one group (IQ1_*_R4: 4, Q8_K_R8: 8)
     fused: bool = False  # has a multiply-add whose rounding depends on FMA contraction
+    # the NT types: a block's scale byte (counted in block_bytes) sits in the row
+    # header, which is padded to 4 bytes after two more bytes
+    scales_in_header: bool = False
 
     def row_bytes(self, k: int) -> int:
         if k % self.block:
             raise ValueError(f"{self.name}: k = {k} is not a multiple of {self.block}")
-        return self.header + k // self.block * self.block_bytes
+        nb = k // self.block
+        if self.scales_in_header:
+            return (self.header + nb + 2 + 3) // 4 * 4 + nb * (self.block_bytes - 1)
+        return self.header + nb * self.block_bytes
 
 
 _TYPE_LIST = (
@@ -109,6 +117,8 @@ _TYPE_LIST = (
     QType(156, "IQ3_KS", QK_K, 102, header=2),
     QType(157, "IQ2_KL", QK_K, 86, header=2),
     QType(158, "IQ1_KT", QK_K, 56, header=4),
+    QType(171, "IQ4_NT", 128, 65, header=4, scales_in_header=True),
+    QType(172, "IQ3_NT", 128, 49, header=4, scales_in_header=True),
     QType(219, "IQ1_S_R4", 32, 6, header=2, rows=4),
     QType(229, "IQ1_M_R4", 32, 7, header=2, rows=4),
     QType(399, "Q8_K_R8", QK_K, 258, rows=8),
@@ -885,6 +895,85 @@ def _q8_k_r8(g, k):
 
 _GROUP_FN: Dict[int, Callable] = {219: _iq1_s_r4, 229: _iq1_m_r4, 399: _q8_k_r8}
 
+
+# NT: a value is the sum of four table entries indexed by its symbol and the 3 (IQ4_NT) or
+# 4 (IQ3_NT) symbols before it in the row's stream (zeros before the row's start), times
+# the block scale d * (float)((double)q / 255). Stream position t of block c is column
+# 128 c + 64 (t % 2) + (t % 128) // 2.
+NT4_TABLES = np.array(
+    [[2, 7, -2, -13, -7, -31, 31, 13], [31, -7, 2, -13, 7, -2, -31, 13],
+     [2, -7, -13, -31, 31, -2, 7, 13], [13, 7, 2, 31, -2, -7, -13, -31]], np.int64
+)  # fmt: skip
+NT3_TABLES = np.array(
+    [[-14, 7, 14, -7, 2, 31, -31, -2], [-7, 7, -31, -2, 2, -14, 14, 31],
+     [2, 14, 7, -2, -31, -14, -7, 31], [-2, 7, 14, 31, -31, 2, -7, -14]], np.int64
+)  # fmt: skip
+
+
+def _nt_back(sym: np.ndarray, j: int) -> np.ndarray:
+    """The stream shifted by j: the symbol j positions before each one (0 before the start)."""
+    out = np.zeros_like(sym)
+    out[:, j:] = sym[:, : sym.shape[1] - j]
+    return out
+
+
+def _nt(t: QType, rows: np.ndarray, k: int) -> np.ndarray:
+    n, nb = rows.shape[0], k // 128
+    d = _f32(rows[:, 0:4])
+    q = rows[:, 4 : 4 + nb].astype(np.float64)
+    codes = rows[:, (4 + nb + 2 + 3) // 4 * 4 :]
+    tt = np.arange(k)
+    if t.type_id == 171:
+        b = codes[:, : k // 2].astype(np.int64)
+        s0 = np.where(tt % 2 == 0, b[:, tt // 2] & 15, b[:, tt // 2] >> 4)
+        s1, s2, s3 = (_nt_back(s0, j) for j in (1, 2, 3))
+        T = NT4_TABLES
+        lab = (
+            T[0][(s0 + s2) & 7] + T[1][(s0 + s3) & 7]
+            + T[2][((s0 + s1 + s3) & 15) >> 1] + T[3][((s0 + s2 + s3) & 15) >> 1]
+        )  # fmt: skip
+    else:
+        lo = codes[:, : k // 4].astype(np.int64)
+        hi = codes[:, k // 4 : k // 4 + k // 8].astype(np.int64)
+        c, p, f = tt // 128, (tt % 128) // 2, tt % 2
+        s0 = ((lo[:, 32 * c + p // 2] >> (4 * (p & 1))) >> (2 * f)) & 3
+        s0 = s0 | (((hi[:, 16 * c + 8 * f + p // 8] >> (p % 8)) & 1) << 2)
+        s1, s2, s3, s4 = (_nt_back(s0, j) for j in (1, 2, 3, 4))
+        T = NT3_TABLES
+        lab = (
+            T[0][(s0 + s1 + s2 + s4) & 7] + T[1][(s0 + s3 + s4) & 7]
+            + T[2][(s0 + s1 + s3 + s4) & 7] + T[3][(s0 + s1 + s2 + s3 + s4) & 7]
+        )  # fmt: skip
+    scale = d[:, None] * (q / 255).astype(F32)  # [n, nb], float32 products
+    y = np.empty((n, k), F32)
+    col = (tt // 128) * 128 + 64 * (tt % 2) + (tt % 128) // 2
+    y[:, col] = np.repeat(scale, 128, axis=1) * _fl(lab)
+    return y
+
+
+def nt_exact_trailer(cols: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    """The 16 bytes a row the loader appends to IQ4_NT / IQ3_NT rows: cols int [4] (one matrix),
+    vals bf16 bits uint16 [4, rows] -> uint8 [rows, 16]."""
+    cols = np.asarray(cols, np.int64)
+    vals = np.asarray(vals, np.uint16)
+    tr = np.zeros((vals.shape[1], 8), "<u2")
+    tr[:, : len(cols)] = cols
+    tr[:, 4 : 4 + len(cols)] = vals.T
+    return tr.view(np.uint8)
+
+
+def nt_add_exact(y: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    """Dequantised NT rows plus their exact-column values (bf16 bits), as the GPU dequantiser
+    adds them: each nonzero value added to its column in fp32."""
+    y = y.copy()
+    for j, c in enumerate(np.asarray(cols, np.int64)):
+        v = np.asarray(vals[j], np.uint16)
+        add = (v.astype(np.uint32) << 16).view(F32)
+        keep = (v & 0x7FFF) != 0
+        y[keep, c] = (y[keep, c] + add[keep]).astype(F32)
+    return y
+
+
 # --------------------------------------------------------------------------- dispatch
 _BLOCK_FN: Dict[int, Callable] = {
     2: _q4_0, 3: _q4_1, 6: _q5_0, 7: _q5_1, 8: _q8_0, 133: _q6_0,
@@ -929,6 +1018,8 @@ def dequantize(
     if t.rows > 1:
         groups = rows.reshape(n // t.rows, t.rows * rows.shape[1])
         return _GROUP_FN[t.type_id](groups, k).reshape(n, k)
+    if t.scales_in_header:
+        return _nt(t, rows, k)
     nb = k // t.block
     hdr = rows[:, : t.header]
     blk = rows[:, t.header :].reshape(n, nb, t.block_bytes)
@@ -983,6 +1074,9 @@ def random_rows(
         raise ValueError(f"{t.name}: rows come in groups of {t.rows}")
     a = rng.integers(0, 256, size=(nrows, rb), dtype=np.uint8)
     nb = k // t.block
+    if t.scales_in_header:  # NT: a float row scale; the block scale bytes stay random
+        _put_f32(a[:, 0:4], _scales(rng, (nrows,), 1e-4, 1e-2))
+        return a
     if t.type_id == 399:  # eight half scales at the start of every group block
         g = a.reshape(nrows // 8, nb, 16 + 8 * QK_K)
         d = _scales(rng, (nrows // 8, nb, 8), 1e-3, 1e-2)
