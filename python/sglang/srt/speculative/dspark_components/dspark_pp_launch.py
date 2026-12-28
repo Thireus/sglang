@@ -169,7 +169,7 @@ class _StageWithoutDraft:
     that holds no draft."""
 
     _hosts_draft = False
-    _draft_weight_update_error: Optional[str] = None
+    draft_weight_update_error: Optional[str] = None
 
     def __init__(self, model_runner: Any) -> None:
         self.model_runner = model_runner
@@ -194,4 +194,4 @@ def join_draft_weight_update_restriction(target_worker: Any) -> Optional[str]:
 
     stage = _StageWithoutDraft(target_worker.model_runner)
     DSparkWorkerV2._publish_draft_weight_update_restriction(stage)
-    return stage._draft_weight_update_error
+    return stage.draft_weight_update_error

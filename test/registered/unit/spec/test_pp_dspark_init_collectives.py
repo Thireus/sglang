@@ -78,7 +78,7 @@ def _stage(rank: int, store: str, join: bool, timeout_s: int, out) -> None:
                 dspark_worker_v2.DSparkWorkerV2._publish_draft_weight_update_restriction(
                     worker
                 )
-                error = worker._draft_weight_update_error
+                error = worker.draft_weight_update_error
             elif join:
                 error = launch.join_draft_weight_update_restriction(target)
         # KVCacheConfigurator._profile_available_bytes: free memory, MIN over the world.
