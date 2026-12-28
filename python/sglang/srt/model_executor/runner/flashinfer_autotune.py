@@ -596,6 +596,25 @@ def _moe_profile_count(tuner) -> int:
     return sum(count for op, count in tuned.items() if "fused_moe" in op)
 
 
+def _release_moe_profile_workspace(tuner, profiled_before: int) -> None:
+    """Hand the MoE profiler's workspace back after a tuning pass, whichever store
+    the pass tuned into; ``profiled_before`` is ``_moe_profile_count`` at its start."""
+    # Profiling leaves its workspace on the MoE runner; a pass that found
+    # every MoE tactic in the cache has none. The CUTLASS MoE module is
+    # loaded by the first model that uses it: without it no call was noted.
+    # Still on the forward stream: the caller leaves it after this returns.
+    cutlass_moe = sys.modules.get("sglang.srt.layers.moe.moe_runner.flashinfer_cutlass")
+    if cutlass_moe is not None:
+        released = cutlass_moe.release_flashinfer_cutlass_profile_workspace(
+            profiled=_moe_profile_count(tuner) != profiled_before
+        )
+        if released:
+            logger.info(
+                "FlashInfer MoE profiler workspace released (%d runner).",
+                released,
+            )
+
+
 @contextlib.contextmanager
 def _profile_captures_on_current_stream():
     """Profiles captured while tuning use the current stream, not a pool stream.
@@ -697,6 +716,10 @@ def _managed_cache_autotune(root: Path):
             "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
             root,
         )
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    profiled_before = _moe_profile_count(tuner)
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
@@ -706,6 +729,7 @@ def _managed_cache_autotune(root: Path):
         ),
     ):
         yield
+    _release_moe_profile_workspace(tuner, profiled_before)
 
 
 @contextlib.contextmanager
@@ -763,20 +787,7 @@ def _json_cache_autotune(model_runner: ModelRunner):
         yield
     if reuse_cache:
         tuner.save_configs(str(autotune_cache))
-    # Profiling leaves its workspace on the MoE runner; a pass that found
-    # every MoE tactic in the cache has none. The CUTLASS MoE module is
-    # loaded by the first model that uses it: without it no call was noted.
-    # Still on the forward stream: the caller leaves it after this returns.
-    cutlass_moe = sys.modules.get("sglang.srt.layers.moe.moe_runner.flashinfer_cutlass")
-    if cutlass_moe is not None:
-        released = cutlass_moe.release_flashinfer_cutlass_profile_workspace(
-            profiled=_moe_profile_count(tuner) != profiled_before
-        )
-        if released:
-            logger.info(
-                "FlashInfer MoE profiler workspace released (%d runner).",
-                released,
-            )
+    _release_moe_profile_workspace(tuner, profiled_before)
 
 
 def _post_capture_kv_view_ctx(model_runner: ModelRunner):
