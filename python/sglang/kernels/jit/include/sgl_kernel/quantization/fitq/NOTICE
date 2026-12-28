@@ -1,0 +1,34 @@
+SGLang's support for FITQ's 2-bit code (type 1020 of a hot/cold checkpoint) includes or is
+derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq, commit
+231bc88e20e3c3f49fb6e76bb116a91d6ab42cad), Apache-2.0 / CC-BY-4.0.
+
+What is used: the code "t2" (its circular streams, windows, multipliers, centre and value
+arithmetic), the two-sided Hadamard rotation of a matrix with its sign vectors, the integer
+product rule with one activation scale a vector (FORMAT.md, sections 6, 7 and 9), and one of
+the format's test vectors (section 6.8). What was changed: the packed layout, the kernels and
+the loader are SGLang's own; no file of FITQ is copied here.
+
+Files: this folder, csrc/moe/fitq_moe_*.cuh, kernels/ops/moe/fitq_moe.py,
+srt/model_loader/fitq.py, test/kernels/fitq_reference.py and the tests named *fitq*.
+
+The NOTICE file of FITQ:
+
+    FITQ (Fewest-Instruction Trellis Quantization)
+    Copyright 2026 Morrowmake
+
+    This product includes or is derived from FITQ trellis codebooks,
+    quantization methods, or encoder/decoder software developed by Morrowmake
+    (https://github.com/Morrowmake/fitq).
+
+    Licensed under the Apache License, Version 2.0 (see LICENSE).
+    The FITQ binary format specification (FORMAT.md) and conformance vectors are
+    separately licensed as noted in FORMAT.md and vectors/README.md.
+
+    Third-Party Attributions
+    ------------------------
+    - Upstream CUDA trellis encoder register-spill reductions, batched two-sided
+      LDLQ linear-algebra vectorizations, and packed MXFP4 GPU-LUT dequantization
+      patterns incorporate Apache-2.0 contributions adapted from mattbelli
+      (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
+    - Calibration and evaluation text provenance and third-party dataset notices
+      are recorded in fitq/text/NOTICE.md.
