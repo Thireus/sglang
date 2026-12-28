@@ -318,20 +318,30 @@ static __device__ __forceinline__ void codes_vec_other_rows(
   }
 }
 
+// The words a tile of the widest code of a list has.
+template <int... kTypes>
+constexpr int widest_words(TypeList<kTypes...>) {
+  int most = 0;
+  ((most = VecCode<kTypes>::kWords > most ? VecCode<kTypes>::kWords : most), ...);
+  return most;
+}
+
 // The registers a thread of the two kernels may have. One route a block: few blocks run at a time, and at
 // 56, fitq_vec.cuh's cap, the codes' loads come in smaller lots: 80 takes a fifth off fq1p5's projections
-// of one row. Several routes: 128 is the fastest of 80, 96 and 128 for the codes alone; the ggml types'
-// blocks beside them are many and want 80.
-constexpr int kCodesVecRegisters = 80;
-constexpr int codes_vec_multi_registers(const bool others) {
-  return others ? 80 : 128;
+// of one row. A list with a code of 3.5 bits or more, whose step is seven loads and more, wants 112 (3 to
+// 11 % off a cold call of one row), the narrow ones gain nothing by it and fq3 loses 3 %. Several routes:
+// 128 is the fastest of 80, 96 and 128 for the codes alone. The ggml types' blocks beside them are many
+// and want 80 in both.
+template <typename Codes, typename Others>
+constexpr int codes_vec_registers(const bool several) {
+  return Others::kCount > 0 ? 80 : several ? 128 : widest_words(Codes{}) >= 28 ? 112 : 80;
 }
 
 // Several routes of one expert a block (fitq_vec_multi_kernel's walk). grid (blocks of the ggml types +
 // of the codes, lanes), block (32, warps): a block of the ggml types owns `warps` rows, one of a code
 // 32 * warps / split.
 template <int kRoutes, typename Codes, typename Others>
-__global__ void __maxnreg__(codes_vec_multi_registers(Others::kCount > 0)) fitq_codes_vec_multi_kernel(
+__global__ void __maxnreg__((codes_vec_registers<Codes, Others>(true))) fitq_codes_vec_multi_kernel(
     const CodesVecCall f,
     const CodesVecTensors<Codes::kCount> tensors,
     const OtherWeights<Others::kCount> others,
@@ -370,7 +380,7 @@ __global__ void __maxnreg__(codes_vec_multi_registers(Others::kCount > 0)) fitq_
 // One route a block (fitq_vec_kernel's walk): grid (as above, 1, routes). A route that is not cold and
 // one of an expert in no tensor are not written.
 template <typename Codes, typename Others>
-__global__ void __maxnreg__(kCodesVecRegisters) fitq_codes_vec_kernel(
+__global__ void __maxnreg__((codes_vec_registers<Codes, Others>(false))) fitq_codes_vec_kernel(
     const CodesVecCall f,
     const CodesVecTensors<Codes::kCount> tensors,
     const OtherWeights<Others::kCount> others,
