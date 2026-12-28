@@ -1258,6 +1258,19 @@ def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, pin_tactic=True, **kwarg
     )
 
 
+def mxfp8_small_m_backend(k: int) -> Optional[str]:
+    """FlashInfer's mm_mxfp8 backend for a few rows of K = k on this device: CuTe DSL
+    where it exists (SM100, SM103, SM107), b12x with its slot refill fenced on SM12x.
+    None without either: CUTLASS alone is slower than a bf16 GEMV at these row counts."""
+    if not (get_platform().is_blackwell and is_flashinfer_available()):
+        return None
+    if _raw_flashinfer_mm_mxfp8.is_backend_supported("cute-dsl", get_device_sm()):
+        return "cute-dsl"
+    if k % 128 == 0 and _flashinfer_b12x_mxfp8_usable():
+        return "b12x"
+    return None
+
+
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
     if backend.is_flashinfer_cutlass() and _flashinfer_b12x_mxfp8_usable():
