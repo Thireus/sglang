@@ -31,6 +31,8 @@ GGUF_TYPE_FAMILIES: Dict[int, str] = {
     142: "q2",  # PQ2_0
     # tq: the trellis types over a codebook of points
     # fp: the 4-bit and 8-bit float types
+    39: "fp",  # MXFP4
+    168: "fp",  # NVFP4_KS
 }
 
 _TABLE_HEADERS: Dict[str, str] = {

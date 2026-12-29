@@ -234,6 +234,7 @@ class TestNativeSwitch(CustomTestCase):
             {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
+            | {"MXFP4", "NVFP4_KS"}
             | {"Q6_0", "Q8_KV"}
             | {"Q2_0", "PQ2_0"}
             | {"IQ1_S_R4", "IQ1_M_R4", "Q8_K_R8"}

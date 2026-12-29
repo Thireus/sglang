@@ -139,6 +139,8 @@ TOKENS = (1, 6, 18, 54, 2048)
 # the two projections of a DeepSeek-V4 cold expert
 SHAPES = ((256, 1), (256, 200), (HIDDEN, 2 * INTER), (INTER, HIDDEN))
 EXPERTS, TOP_K = 4, 3
+# MXFP4 and NVFP4_KS have a test of their own (test_gguf_fp4_kernels.py)
+FP4 = (39, 168)
 NMSE_BOUND = 5e-4  # the activation rounding (ik test-backend-ops MUL_MAT_ID)
 MAX_ERR_BOUND = 2e-2  # x max|ref|
 FLOAT_BOUND = 1e-6  # x sum of |terms|: fp32 rounding of the scales, products and sums
@@ -385,8 +387,8 @@ class TestGgufMoeIkNative(CustomTestCase):
 
         # the nibble trellis types have a test of their own (test_gguf_nt_kernels.py)
         nt = {171, 172}
-        self.assertEqual(set(TYPES) | nt, set(T.GGUF_NATIVE_IDS))
-        self.assertEqual(set(GGUF_ONLY), set(T.GGUF_ONLY_NATIVE_IDS))
+        self.assertEqual(set(TYPES + FP4) | nt, set(T.GGUF_NATIVE_IDS))
+        self.assertEqual(set(GGUF_ONLY + FP4), set(T.GGUF_ONLY_NATIVE_IDS))
         for qtype in TYPES:
             meta, block, _ = GGUF_MOE_VEC_IK_TYPES[qtype]
             self.assertEqual(GGUF_MOE_MMQ_TYPES[qtype], (meta, block))

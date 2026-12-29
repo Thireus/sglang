@@ -8,18 +8,15 @@ table holds +0, and NVFP4_KS is one fp32 ulp apart at most (ik rounds the scale
 product before the code, the native factors once). The block scales of an NVFP4_KS row
 are moved by a power of two into the range Marlin's bf16 decode reads; rows that do
 not fit, and rows the other native formats cannot hold, keep off the bridge. FP8
-experts ask the Marlin MoE kernel for its fp32 reduce and for blocks of 32 routes at
-most.
+experts ask the Marlin MoE kernel for its fp32 reduce.
 """
 
-import inspect
 import unittest
 from unittest import mock
 
 import numpy as np
 import torch
 
-from sglang.srt.layers.moe import fused_moe_triton
 from sglang.srt.layers.quantization import gguf_native_bridge as B
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kernels import ggml_quant_reference as ref
@@ -202,8 +199,8 @@ class TestBridgeRepacks(unittest.TestCase):
 
         old = os.environ.get(B.SWITCH)
         layers = [("dense", t) for t in B.FP_TYPES] + [("moe", t) for t in B.FP_TYPES]
-        auto = {("dense", 39), ("dense", 168), ("dense", 169), ("moe", 39)}
         more = {("dense", 170), ("moe", 169), ("moe", 170)}
+        auto = set(layers) - more
         try:
             os.environ.pop(B.SWITCH, None)
             for value, want in (
@@ -229,24 +226,12 @@ class TestBridgeRepacks(unittest.TestCase):
                 os.environ[B.SWITCH] = old
 
 
-class Launched(Exception):
-    """Ends a call of fused_marlin_moe at its first launch of the Marlin kernel."""
-
-
-def launch(*args, moe_block_size, use_atomic_add, **kwargs):
-    raise Launched(moe_block_size, use_atomic_add)
-
-
-def align(topk_ids, block_size, *args, **kwargs):
-    # stands in for the CUDA alignment: one block
-    return tuple(torch.zeros(n, dtype=torch.int32) for n in (block_size, 1, 2))
-
-
 class TestExpertReduce(unittest.TestCase):
     def test_fp8_experts_keep_the_fp32_reduce(self):
-        # left out, use_atomic_add lets fused_marlin_moe pick the atomic-add reduce
-        # for FP8 experts, which adds the K-split partial sums in bf16
-        from sglang.srt.layers.moe.fused_moe_triton import fused_marlin_moe as marlin
+        # Marlin's atomic-add reduce adds the K-split partial sums in bf16
+        from sglang.kernels.ops.moe import gguf_row_scale, moe_wna16_marlin
+        from sglang.srt.layers.quantization import marlin_utils, marlin_utils_fp8
+        from sglang.srt.layers.quantization.gguf_native_moe import NativeMoE
 
         rng = np.random.default_rng(29)
         experts, hidden, inter = 2, 256, 256
@@ -260,53 +245,31 @@ class TestExpertReduce(unittest.TestCase):
             e, n, k = weight.shape
             return torch.zeros((e, k // 16, 4 * n), dtype=torch.int32)
 
-        x = torch.zeros((3, hidden), dtype=torch.bfloat16)
-        ids = torch.zeros((3, 1), dtype=torch.int32)
+        x = torch.zeros((1, hidden), dtype=torch.bfloat16)
+        ids = torch.zeros((1, 1), dtype=torch.int32)
         for qtype in (169, 170):
             with (
                 self.subTest(qtype=qtype),
-                mock.patch(
-                    "sglang.srt.layers.quantization.marlin_utils_fp8."
+                mock.patch.object(
+                    marlin_utils_fp8,
                     "_repack_moe_fp8_weight_for_marlin",
                     side_effect=tiles,
                 ),
                 mock.patch.object(
-                    marlin, "fused_marlin_moe", autospec=True, return_value=x
+                    marlin_utils, "marlin_make_workspace", return_value=ids
+                ),
+                mock.patch.object(gguf_row_scale, "gguf_moe_swiglu_row_scale"),
+                mock.patch.object(gguf_row_scale, "gguf_moe_sum_row_scale"),
+                mock.patch.object(
+                    moe_wna16_marlin, "moe_wna16_marlin_gemm", autospec=True
                 ) as kernel,
             ):
                 w13, w2 = packed(qtype, 2 * inter, hidden), packed(qtype, hidden, inter)
-                layer = B.NativeMoE(qtype, w13, w2, torch.bfloat16)
-                layer.apply(x, torch.ones((3, 1)), ids)
-                kernel.assert_called_once()
-                self.assertIs(kernel.call_args.kwargs.get("use_atomic_add"), False)
-
-            # the kernel's blocks of 64 routes write past its shared memory with FP8
-            # weights: what the kernel is launched with at batches where
-            # fused_marlin_moe picks each of its sizes on its own (8, 16, 32, 48, 64,
-            # 64). The unwrapped function: the registered op has no CPU kernel.
-            launches = []
-            for tokens in (2, 16, 48, 80, 300, 2048):
-                with (
-                    mock.patch.object(
-                        marlin,
-                        "fused_marlin_moe",
-                        inspect.unwrap(marlin.fused_marlin_moe),
-                    ),
-                    mock.patch.object(fused_moe_triton, "moe_align_block_size", align),
-                    mock.patch.object(marlin, "_get_device_sm_count", return_value=1),
-                    mock.patch.object(
-                        marlin, "moe_wna16_marlin_gemm", launch, create=True
-                    ),
-                    self.assertRaises(Launched) as launched,
-                ):
-                    layer.apply(
-                        x[:1].repeat(tokens, 1),
-                        torch.ones((tokens, 1)),
-                        ids[:1].repeat(tokens, 1),
-                    )
-                launches.append(launched.exception.args)
-            self.assertEqual([m for m, _ in launches], [8, 16, 32, 32, 32, 32], qtype)
-            self.assertEqual({atomic for _, atomic in launches}, {False}, qtype)
+                layer = NativeMoE(qtype, w13, w2, torch.bfloat16)
+                layer.apply(x, torch.ones((1, 1)), ids)
+                self.assertEqual(kernel.call_count, 2)
+                for call in kernel.call_args_list:
+                    self.assertIs(call.kwargs.get("use_atomic_add"), False)
 
 
 if __name__ == "__main__":
