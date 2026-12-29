@@ -8,7 +8,8 @@ table holds +0, and NVFP4_KS is one fp32 ulp apart at most (ik rounds the scale
 product before the code, the native factors once). The block scales of an NVFP4_KS row
 are moved by a power of two into the range Marlin's bf16 decode reads; rows that do
 not fit, and rows the other native formats cannot hold, keep off the bridge. FP8
-experts ask the Marlin MoE kernel for its fp32 reduce.
+experts ask the Marlin MoE kernel for its fp32 reduce and for blocks of 32 routes at
+most.
 """
 
 import unittest
@@ -270,6 +271,25 @@ class TestExpertReduce(unittest.TestCase):
                 self.assertEqual(kernel.call_count, 2)
                 for call in kernel.call_args_list:
                     self.assertIs(call.kwargs.get("use_atomic_add"), False)
+
+                # Marlin's blocks of 64 routes write past its shared memory with FP8
+                # weights: the blocks of batches whose load alone would take 8, 16, 32,
+                # 48, 64 and 64 routes
+                blocks = []
+                for tokens in (2, 16, 48, 80, 300, 2048):
+                    kernel.reset_mock()
+                    with mock.patch.object(
+                        NativeMoE, "_align", return_value=(ids, ids, ids)
+                    ) as align:
+                        layer.apply(
+                            x.repeat(tokens, 1),
+                            torch.ones((tokens, 1)),
+                            ids.repeat(tokens, 1),
+                        )
+                    sizes = {c.kwargs["moe_block_size"] for c in kernel.call_args_list}
+                    self.assertEqual(sizes, {align.call_args.args[1]})
+                    blocks.append(align.call_args.args[1])
+                self.assertEqual(blocks, [8, 16, 32, 32, 32, 32])
 
 
 if __name__ == "__main__":
