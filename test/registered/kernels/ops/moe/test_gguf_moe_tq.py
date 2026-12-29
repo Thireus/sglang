@@ -89,6 +89,7 @@ class TestBuildsAtLoad(CustomTestCase):
                 w2_qweight=w2,
                 w2_qweight_type=kind,
                 top_k=TOP_K,
+                materialize_gguf_weights=lambda: None,
             )
             loads = []
             with ExitStack() as stack:
