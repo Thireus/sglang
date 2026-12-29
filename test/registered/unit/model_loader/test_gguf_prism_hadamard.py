@@ -565,6 +565,27 @@ class TestUnquantisedMatrices(CustomTestCase):
                 "cpu",
             )
 
+    def test_file_and_model_dtypes_may_differ(self):
+        rng = np.random.default_rng(144)
+        # eighths: exact in fp16 and bf16
+        w = rng.integers(-16, 17, (16, 64)).astype(np.float32) / 8
+        x = torch.from_numpy(rng.integers(-16, 17, (3, 64)).astype(np.float32) / 8)
+        signs = torch.from_numpy(rng.choice([-1.0, 1.0], 64).astype(np.float32))
+        for kind, stored in ((1, torch.float16), (30, torch.bfloat16)):
+            for model in (torch.float16, torch.bfloat16):
+                with self.subTest(stored=stored, model=model):
+                    layer = FakeLinear(w)
+                    layer.quant_method.params_dtype = model
+                    layer.qweight.data = layer.qweight.data.to(stored)
+                    layer.qweight_type.weight_type = kind
+                    layer.gguf_hadamard = R.HadamardRotation(64, signs)
+                    out = layer.quant_method.apply(layer, x.to(model))
+                    self.assertEqual(out.dtype, model)
+                    rotated = layer.gguf_hadamard.rotate_input(x.to(model))
+                    want = rotated.float() @ torch.from_numpy(w).T
+                    err = (out.float() - want).abs().max() / want.abs().max()
+                    self.assertLess(float(err), 2.0**-7)
+
 
 class TestPrepareReadsAFile(CustomTestCase):
     """The loader's first hook on a real GGUF file (gguf-py writes it)."""

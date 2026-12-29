@@ -690,9 +690,10 @@ def fused_mul_mat_gguf(
     # so input to logits generator is empty which causes invalid parameter
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
-    # there is no need to call any kernel for fp16/bf16
+    # there is no need to call any kernel for fp16/bf16; the file's dtype may not be
+    # the model's (an F16 matrix in a BF16 model)
     if qweight_type in UNQUANTIZED_TYPES:
-        return x @ qweight.T
+        return x @ qweight.T.to(x.dtype)
     if x.dim() != 2:
         # the kernels take a batch of rows: a 3-D input is multiplied as its rows
         y = fused_mul_mat_gguf(x.reshape(-1, x.shape[-1]), qweight, qweight_type)
