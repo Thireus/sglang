@@ -78,6 +78,7 @@ def _select_marlin_block_size_m(
     topk: int,
     local_num_experts: int,
     global_num_experts: int = -1,
+    max_block_size_m: int = 64,
 ) -> int:
     """Select Marlin M-tile size from average tokens per global expert."""
     effective_num_experts = (
@@ -86,7 +87,7 @@ def _select_marlin_block_size_m(
     for block_size_m in (8, 16, 32, 48, 64):
         if num_tokens * topk / effective_num_experts / block_size_m < 0.9:
             break
-    return block_size_m
+    return min(block_size_m, max_block_size_m)
 
 
 def _should_skip_inactive_ep(
@@ -339,6 +340,7 @@ def _fake_fused_marlin_moe(
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
     use_atomic_add: Optional[bool] = None,
+    max_block_size_m: int = 64,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
@@ -384,6 +386,7 @@ def fused_marlin_moe(
     apply_router_weight_on_input: bool = False,
     paged_expert_info: Optional[torch.Tensor] = None,
     use_atomic_add: Optional[bool] = None,
+    max_block_size_m: int = 64,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -422,6 +425,8 @@ def fused_marlin_moe(
     - use_atomic_add (Optional[bool]): None picks the reduce by dtype and GPU;
         False keeps the fp32 reduce, where the atomic-add reduce adds the
         K-split partial sums in the activation dtype.
+    - max_block_size_m (int): The largest M tile the call may take, one of
+        8, 16, 32, 48 and 64 routes.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -541,6 +546,7 @@ def fused_marlin_moe(
         topk,
         E,
         global_num_experts if use_global_experts_for_tile else -1,
+        max_block_size_m,
     )
 
     if global_num_experts == -1:

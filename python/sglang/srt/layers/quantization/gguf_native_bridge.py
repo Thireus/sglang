@@ -67,6 +67,10 @@ MXFP4_MIN_EXPONENT = 1
 # The block scales the NVFP4 kernel reads right with bf16 activations: zero, and
 # 2^-6 .. 480 (E4M3's normal range, with ik's 480 for 0x7f).
 NVFP4_MIN_SCALE = 2.0**-6
+# The most routes a block of the FP8 experts takes. With 64 the Marlin MoE kernel needs
+# 102,400 bytes of shared memory for FP8 weights, counts 100,608, and a thread block has
+# 101,376: it passes its own check and writes past the end.
+FP8_MAX_BLOCK_M = 32
 
 
 def mode() -> str:
@@ -386,6 +390,7 @@ class NativeMoE:
             topk_weights=topk_weights, topk_ids=topk_ids,
             workspace=None, num_bits=self.num_bits, quant_type_id=self.quant_type_id,
             use_atomic_add=False,  # the fp32 reduce, as the dense layers
+            max_block_size_m=64 if self.num_bits == 4 else FP8_MAX_BLOCK_M,
         )  # fmt: skip
         return out[..., : self.hidden] if out.shape[-1] != self.hidden else out
 
