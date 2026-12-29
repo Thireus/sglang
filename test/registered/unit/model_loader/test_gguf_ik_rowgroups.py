@@ -233,6 +233,7 @@ class TestNativeSwitch(CustomTestCase):
             {T.BY_ID[i].name for i in T.GGUF_NATIVE_IDS},
             {"IQ2_K", "IQ3_KS", "IQ2_KL", "IQ1_KT", "IQ2_KT", "IQ3_KT"}
             | {"IQ3_K", "IQ4_K", "IQ5_K", "IQ6_K"}
+            | {"TQK6", "TQK7", "TQ2_T", "TQP5", "TQP6", "TQP7"}
             | {"IQ4_KS", "IQ2_KS", "IQ4_KSS", "IQ5_KS", "IQ4_KT"}
             | {"MXFP4", "NVFP4_KS"}
             | {"Q6_0", "Q8_KV"}

@@ -57,6 +57,50 @@ def codebook_sha256() -> str:
     return hashlib.sha256(codebook().tobytes()).hexdigest()
 
 
+# ik's int8 copy of the codebook, which its GPU matmul kernels read (tq_lut_i8 and
+# TQ_LUT_I8_SCALE, ggml/src/tq-lut-i8.h): 2048 little-endian words, first value low.
+CODEBOOK_I8_SHA256 = "9a702390687bfdeac811ecc649a17ece332d09cd11c8f64f30ad8e124f1fee5a"
+CODEBOOK_I8_SCALE = F32(3.984375) / F32(127.0)
+HEADER_I8 = "jit/include/sgl_kernel/quantization/gguf/tq_types.cuh"
+
+
+def codebook_i8() -> np.ndarray:
+    """tq_lut_i8 as int8 [4096], from the header of the matmul kernels."""
+    import sglang.kernels
+
+    path = os.path.join(os.path.dirname(sglang.kernels.__file__), HEADER_I8)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("tq_codebook_i8[dequant::kTqPoints] = {") :]
+    body = body[: body.index("};")]
+    points = np.array(
+        [int(v, 16) for v in re.findall(r"0x([0-9a-f]{4})u", body)], "<u2"
+    )
+    return points.view(np.int8)
+
+
+def gyro_int8_weights(rows, type_id: int):
+    """The weights the matmul kernels multiply, float64 of the shape of the values:
+    a block's scale times the codebook's scale times the int8 value. ``rows``: packed
+    rows, a uint8 tensor [..., row bytes] on the GPU. The int8 value is the dequantised
+    one over both scales, rounded: the two codebooks are the same points."""
+    import torch
+
+    from sglang.kernels.ops.quantization.gguf_dequantize import gguf_dequantize
+
+    flat = rows.reshape(-1, rows.shape[-1]).contiguous()
+    k, steps = STREAMS[type_id]
+    blocks = flat.view(flat.shape[0], -1, 2 + steps * k // 8).clone()
+    d = blocks[..., :2].contiguous().view(torch.float16).double()
+    one = torch.ones(1, dtype=torch.float16, device=rows.device).view(torch.uint8)
+    blocks[..., :2] = one
+    halves = gguf_dequantize(blocks.view(flat.shape), type_id, torch.float32).double()
+    scale = float(CODEBOOK_I8_SCALE)
+    values = torch.round(halves / scale) * scale
+    values = values.view(flat.shape[0], -1, 128) * d
+    return values.view(*rows.shape[:-1], -1)
+
+
 def states(type_id: int, qs: np.ndarray) -> np.ndarray:
     """Code bytes uint8 [..., bytes] -> the 16 bits of every step, int64 [..., steps]."""
     k, steps = STREAMS[type_id]

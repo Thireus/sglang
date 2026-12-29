@@ -30,6 +30,7 @@ from test_gguf_moe_ik_native import (
     EXACT_ACTIVE,
     EXACT_WEIGHT_SCALE,
     FLOAT_BOUND,
+    GYRO,
     HIDDEN,
     INTER,
     K_EXACT_ACTIVE,
@@ -144,7 +145,7 @@ class TestGgufVecRows(CustomTestCase):
         """Any launch shape gives the exact product on exact inputs, bit for bit."""
         gen = torch.Generator(device="cuda").manual_seed(162)
         unit = EXACT_WEIGHT_SCALE * EXACT_ACT_SCALE
-        for qtype in TYPES:
+        for qtype in (t for t in TYPES if t not in GYRO):  # no exact products
             checked = exact = 0
             for k, n in ((256, 3), (HIDDEN, 37), (INTER, 64)):
                 w = packed_rows(qtype, (n,), k, gen, exact=True)
