@@ -204,33 +204,50 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 * mix[:, expert, None]
             )
 
-        native_mmq = gguf_runtime.ggml_moe_a8
+        dp4a, staged = gguf_runtime.ggml_moe_a8, gguf_runtime.gguf_moe_mmq_staged
 
-        def checked_mmq(inp, weight, *args):
+        def checked_dp4a(inp, weight, *args):
             if args[3] == q2:
                 self.assertEqual(inp.size(1), 512)
                 self.assertEqual(weight.size(-1), 2 * 84)
-            return native_mmq(inp, weight, *args)
+            return dp4a(inp, weight, *args)
 
-        combined = torch.zeros_like(reference)
-        for first, last in ((0, 1), (1, 3)):
-            rows = slice(first * 256, last * 256)
-            w13 = torch.cat((gate[:, rows], up[:, rows]), dim=1)
-            w2 = down[:, :, first:last].flatten(-2).contiguous()
-            with patch.object(
-                gguf_runtime, "ggml_moe_a8", side_effect=checked_mmq
-            ) as mmq:
-                combined += fused_moe_gguf(x, w13, w2, mix, ids, q8, q2, "silu").float()
-                self.assertEqual(mmq.call_count, 2)
-                passed_w2 = mmq.call_args.args[1]
-                if first == 0:
-                    torch.testing.assert_close(passed_w2[:, :, :84], w2)
-                    self.assertEqual(passed_w2[:, :, 84:].count_nonzero().item(), 0)
-                else:
-                    self.assertIs(passed_w2, w2)
-        self.assertLess(
-            ((combined - reference).norm() / reference.norm()).item(), 0.035
-        )
+        # The staged tensor-core kernel serves this batch and takes rows of any whole
+        # number of blocks: no rank is padded. The dp4a kernel (the switch at legacy, a
+        # GPU older than sm_80) reads two blocks a tile: the rank with one is padded.
+        for classic in ("mma", "legacy"):
+            combined = torch.zeros_like(reference)
+            for first, last in ((0, 1), (1, 3)):
+                rows = slice(first * 256, last * 256)
+                w13 = torch.cat((gate[:, rows], up[:, rows]), dim=1)
+                w2 = down[:, :, first:last].flatten(-2).contiguous()
+                with (
+                    self.subTest(classic=classic, blocks=last - first),
+                    envs.SGLANG_GGUF_CLASSIC_MMQ.override(classic),
+                    envs.SGLANG_GGUF_NATIVE_TYPES.override(""),
+                    patch.object(
+                        gguf_runtime, "ggml_moe_a8", side_effect=checked_dp4a
+                    ) as dp4a_calls,
+                    patch.object(
+                        gguf_runtime, "gguf_moe_mmq_staged", side_effect=staged
+                    ) as staged_calls,
+                ):
+                    out = fused_moe_gguf(x, w13, w2, mix, ids, q8, q2, "silu")
+                    combined += out.float()
+                    served, idle = staged_calls, dp4a_calls
+                    if classic == "legacy":
+                        served, idle = idle, served
+                    self.assertEqual((served.call_count, idle.call_count), (2, 0))
+                    passed_w2 = served.call_args.args[1]
+                    if classic == "legacy" and first == 0:
+                        torch.testing.assert_close(passed_w2[:, :, :84], w2)
+                        self.assertEqual(passed_w2[:, :, 84:].count_nonzero().item(), 0)
+                    else:
+                        self.assertIs(passed_w2, w2)
+            with self.subTest(classic=classic):
+                self.assertLess(
+                    ((combined - reference).norm() / reference.norm()).item(), 0.035
+                )
 
     def test_mmq_expert_byte_offset_boundary(self):
         """The last expert's byte offset, including gaps between experts, determines the required kernel."""
