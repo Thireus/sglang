@@ -316,6 +316,7 @@ class TestGgufMoeR16Kernels(CustomTestCase):
                     w2_qweight=w2,
                     w2_qweight_type=SimpleNamespace(weight_type=qtype),
                     top_k=top_k,
+                    materialize_gguf_weights=lambda: None,
                 )
             )
             lin = ReplicatedLinear(
