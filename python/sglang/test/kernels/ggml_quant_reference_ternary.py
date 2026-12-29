@@ -52,11 +52,12 @@ def _scales(rng: np.random.Generator, shape, lo: float, hi: float) -> np.ndarray
 
 # --------------------------------------------------------------------------- Q2_0
 def q2_0(b: np.ndarray, fused: bool) -> np.ndarray:
-    """block_q2_0 uint8 [..., 18] -> float32 [..., 64]: (q - 1) * d."""
+    """block_q2_0 uint8 [..., 18] -> float32 [..., 64]: (q - 1) * d. A block_pq2_0 [..., 34]
+    has the same fields for 128 values."""
     del fused
     d = _f16(b[..., 0:2])[..., None]
-    q = (b[..., 2:18, None].astype(np.int64) >> (2 * np.arange(4))) & 3
-    q = q.reshape(*b.shape[:-1], 64)
+    q = (b[..., 2:, None].astype(np.int64) >> (2 * np.arange(4))) & 3
+    q = q.reshape(*b.shape[:-1], -1)
     return (q - 1).astype(F32) * d
 
 
@@ -119,7 +120,9 @@ def iq3_ks_r16_row_bytes(k: int) -> int:
 def random_rows(
     type_id: int, nrows: int, k: int, rng: np.random.Generator
 ) -> np.ndarray:
-    """Valid packed rows uint8 [nrows, row_bytes] of 42, 397 or 346: random bytes, finite scales."""
+    """Valid packed rows uint8 [nrows, row_bytes] of 42, 142, 397 or 346: random bytes, finite scales."""
+    if type_id == 142:
+        return random_source("PQ2_0", nrows, k, rng, False)
     if type_id == 42:
         nb = k // 64
         a = rng.integers(0, 256, size=(nrows, nb, 18), dtype=np.uint8)

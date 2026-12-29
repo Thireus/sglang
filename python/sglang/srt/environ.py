@@ -2518,6 +2518,7 @@ class Envs:
     # The row-group formats IQ1_S_R4, IQ1_M_R4 and Q8_K_R8 are such types in a dense layer
     # and an all-GGUF MoE layer (on the rows the loader regroups), not in a cold tier.
     # The ternary types IQ1_BN and IQ2_BN are such types in those two layer kinds too.
+    # So are the 2-bit types Q2_0 and PQ2_0.
     # The nibble trellis types IQ4_NT and IQ3_NT are such types in all three (in a cold
     # tier their rows are stored with their exact columns: hotcold_manifest.py).
     SGLANG_GGUF_NATIVE_TYPES = EnvStr("all")

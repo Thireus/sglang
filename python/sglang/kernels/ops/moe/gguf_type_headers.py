@@ -27,6 +27,8 @@ GGUF_TYPE_FAMILIES: Dict[int, str] = {
     346: "r16",  # IQ3_KS_R16
     397: "r16",  # Q8_K_R16
     # q2: the 2-bit and ternary types
+    42: "q2",  # Q2_0
+    142: "q2",  # PQ2_0
     # tq: the trellis types over a codebook of points
     # fp: the 4-bit and 8-bit float types
 }

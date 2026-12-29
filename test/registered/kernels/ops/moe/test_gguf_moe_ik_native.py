@@ -58,7 +58,9 @@ Two more are stored sixteen rows together and regrouped the same way: Q8_K_R16 (
 scale and an unsigned code a value (the weight is the scale times the code minus 128), and
 IQ3_KS_R16 (346), IQ3_KS's blocks behind a float row scale.
 The ternary types IQ2_BN (135) and IQ1_BN (134), a row scale times -1, 0 or 1 in blocks of 64
-values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too.
+values (two bits a value, or five base-3 digits a byte), run them in the GGUF model path too,
+and so do Q2_0 (42) and PQ2_0 (142): two bits a value and a half scale in front of every block
+of 64 or 128.
 """
 
 import math
@@ -126,7 +128,7 @@ GGUF_ONLY = (219, 229, 399)  # IQ1_S_R4, IQ1_M_R4, Q8_K_R8
 # and the ternary types IQ2_BN and IQ1_BN. A weight is its row scale times -1, 0 or 1, so the
 # random rows take scales of the size of a weight: with the scales of the other types the layer
 # case's intermediate activations fall below what a Q8_1 block's half scale can carry.
-TERNARY = (135, 134)
+TERNARY = (135, 134, 42, 142)  # and Q2_0, PQ2_0: a half scale a block, no row header
 GGUF_ONLY += TERNARY
 R16 = (397, 346)  # Q8_K_R16, IQ3_KS_R16
 GGUF_ONLY += R16

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 # types jit/csrc/gemm/gguf_dequantize.cuh has a Format for.
 GGUF_DEQUANTIZE_TYPES: Dict[int, Tuple[str, int, int, int]] = {
     42: ("Q2_0", 64, 18, 0),
+    142: ("PQ2_0", 128, 34, 0),
     346: ("IQ3_KS_R16", 32, 13, 4),
     397: ("Q8_K_R16", 256, 260, 0),
     133: ("Q6_0", 32, 26, 0),

@@ -59,6 +59,8 @@ GGUF_MOE_MMQ_TYPES = {
     397: (0, 260),  # Q8_K_R16 (a float scale and 256 unsigned codes)
     346: (4, 102),  # IQ3_KS_R16 (IQ3_KS's blocks behind a float row scale)
     134: (2, 52),  # IQ1_BN (four blocks of 64 values)
+    42: (0, 72),  # Q2_0 (the same, a half scale each)
+    142: (0, 68),  # PQ2_0 (two blocks of 128 values)
     135: (4, 64),  # IQ2_BN (the same)
 }
 # ggml's classic types on the same kernel (sgl_kernel/quantization/gguf_mma/mmq_classic.cuh):
