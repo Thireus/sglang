@@ -2559,7 +2559,7 @@ class ColdGGUFExperts(nn.Module):
             _jit_gguf_moe_cold_rows_module()
             _jit_gguf_moe_cold_swiglu_module(torch.bfloat16)
             # the routed top-k is not known here: built for DeepSeek-V4's six; another top-k builds at its first call
-            _jit_gguf_moe_cold_sum_module(torch.bfloat16, 6)
+            _jit_gguf_moe_cold_sum_module(torch.bfloat16, 6, False, False)
         if half_float:
             from sglang.kernels.ops.moe.gguf_moe_f16_staged import (
                 _jit_gguf_moe_f16_staged_module,
