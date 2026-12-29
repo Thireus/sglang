@@ -91,6 +91,18 @@ def read_gguf_architecture(gguf_path: str) -> Optional[str]:
         return None
 
 
+def check_gguf_is_readable(gguf_path: str) -> None:
+    """Raise the GGUF model path's own reason to refuse a file gguf-py cannot open.
+
+    gguf-py stops at the first ik_llama.cpp type id it does not know, whatever else
+    the file says about itself.
+    """
+    if read_gguf_architecture(gguf_path) is None:
+        from sglang.srt.model_loader.gguf_ik import open_gguf
+
+        open_gguf(gguf_path)
+
+
 def has_native_gguf_support(gguf_path: str) -> bool:
     try:
         arch, _, is_lilicorr = _read_gguf_metadata(gguf_path)

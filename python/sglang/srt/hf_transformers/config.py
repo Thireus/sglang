@@ -61,6 +61,7 @@ from .common import (
 )
 from .gguf_native import (
     build_gguf_config,
+    check_gguf_is_readable,
     has_native_gguf_support,
     read_gguf_rope_scaling,
 )
@@ -458,6 +459,7 @@ def get_config(
                 config.update(model_override_args)
             return config
         if not gguf_has_sidecar_config:
+            check_gguf_is_readable(model)
             kwargs["gguf_file"] = model
         model = Path(model).parent
         # Skip auto-resolution for GGUF: the name-based Mistral heuristic
