@@ -31,8 +31,9 @@ from sglang.srt.model_loader.gguf_ik.types import (
 )
 
 # Ids gguf-py knows keep gguf-py's meaning, whatever ik's table says; every
-# other id is read through the ik table (types.py) or refused by it.
-_GGUF_IDS = frozenset(int(m) for m in gguf.GGMLQuantizationType)
+# other id is read through the ik table (types.py) or refused by it. MXFP4 and NVFP4
+# (39, 40) are the ik table's whether gguf-py knows them or not (gguf_ik/fp.py).
+_GGUF_IDS = frozenset(int(m) for m in gguf.GGMLQuantizationType) - {39, 40}
 
 
 class TensorInfo(NamedTuple):
