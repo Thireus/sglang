@@ -258,6 +258,7 @@ class _MoeLayer:
             w2_qweight=self.w2,
             w2_qweight_type=SimpleNamespace(weight_type=self.qtype),
             top_k=TOP_K,
+            materialize_gguf_weights=lambda: None,
         )
         layer.GGUFMoEMethod(layer.GGUFConfig()).process_weights_after_loading(moe)
         loads, kernels = [], set()
