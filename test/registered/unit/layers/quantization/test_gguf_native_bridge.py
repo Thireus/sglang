@@ -12,6 +12,7 @@ experts ask the Marlin MoE kernel for its fp32 reduce and for blocks of 32 route
 most.
 """
 
+import inspect
 import unittest
 from unittest import mock
 
@@ -228,12 +229,17 @@ class TestBridgeRepacks(unittest.TestCase):
                 os.environ[B.SWITCH] = old
 
 
-class Chosen(Exception):
-    """Ends a call of fused_marlin_moe where the block size is first used."""
+class Launched(Exception):
+    """Ends a call of fused_marlin_moe at its first launch of the Marlin kernel."""
+
+
+def launch(*args, moe_block_size, use_atomic_add, **kwargs):
+    raise Launched(moe_block_size, use_atomic_add)
 
 
 def align(topk_ids, block_size, *args, **kwargs):
-    raise Chosen(block_size)
+    # stands in for the CUDA alignment: one block
+    return tuple(torch.zeros(n, dtype=torch.int32) for n in (block_size, 1, 2))
 
 
 class TestExpertReduce(unittest.TestCase):
@@ -275,23 +281,32 @@ class TestExpertReduce(unittest.TestCase):
                 self.assertIs(kernel.call_args.kwargs.get("use_atomic_add"), False)
 
             # the kernel's blocks of 64 routes write past its shared memory with FP8
-            # weights: the block size at batches where fused_marlin_moe picks each of
-            # its sizes on its own (8, 16, 32, 48, 64, 64)
-            blocks = []
+            # weights: what the kernel is launched with at batches where
+            # fused_marlin_moe picks each of its sizes on its own (8, 16, 32, 48, 64,
+            # 64). The unwrapped function: the registered op has no CPU kernel.
+            launches = []
             for tokens in (2, 16, 48, 80, 300, 2048):
                 with (
                     mock.patch.object(
-                        fused_moe_triton, "moe_align_block_size", side_effect=align
+                        marlin,
+                        "fused_marlin_moe",
+                        inspect.unwrap(marlin.fused_marlin_moe),
                     ),
-                    self.assertRaises(Chosen) as chosen,
+                    mock.patch.object(fused_moe_triton, "moe_align_block_size", align),
+                    mock.patch.object(marlin, "_get_device_sm_count", return_value=1),
+                    mock.patch.object(
+                        marlin, "moe_wna16_marlin_gemm", launch, create=True
+                    ),
+                    self.assertRaises(Launched) as launched,
                 ):
                     layer.apply(
                         x[:1].repeat(tokens, 1),
                         torch.ones((tokens, 1)),
                         ids[:1].repeat(tokens, 1),
                     )
-                blocks.append(chosen.exception.args[0])
-            self.assertEqual(blocks, [8, 16, 32, 32, 32, 32], qtype)
+                launches.append(launched.exception.args)
+            self.assertEqual([m for m, _ in launches], [8, 16, 32, 32, 32, 32], qtype)
+            self.assertEqual({atomic for _, atomic in launches}, {False}, qtype)
 
 
 if __name__ == "__main__":
