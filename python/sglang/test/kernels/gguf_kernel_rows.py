@@ -27,6 +27,8 @@ from sglang.test.kernels.gguf_classic_reference import packed_rows as classic_ro
 # values (the K family and Q8_K_R8: 256; Q6_0: 32). The other ik types carry one scale
 # a row, in the row header: a half (2 bytes) or a float (4 or 8 bytes of header).
 _BLOCK_SCALE_VALUES = {133: 32, 137: 256, 138: 256, 139: 256, 140: 256, 141: 256, 399: 256}  # fmt: skip
+# Q8_K_R16 has no row header either: a float scale at the start of every 256 values
+_BLOCK_FLOAT_VALUES = {397: 256}
 # a ternary weight is its row scale times -1, 0 or 1: scales of the size of a weight
 _TERNARY = (134, 135)
 
@@ -59,7 +61,7 @@ def kernel_rows(qtype: int, shape: tuple, k: int, gen: torch.Generator) -> torch
     raw = torch.randint(
         0, 256, (n, rb), dtype=torch.uint8, device="cuda", generator=gen
     )
-    values = _BLOCK_SCALE_VALUES.get(qtype)
+    values = _BLOCK_SCALE_VALUES.get(qtype, _BLOCK_FLOAT_VALUES.get(qtype))
     blocks = k // values if values else 1
     if qtype in _TERNARY:
         lo, hi = 1e-2, 1e-1
@@ -72,7 +74,10 @@ def kernel_rows(qtype: int, shape: tuple, k: int, gen: torch.Generator) -> torch
     d = d * (
         1 - 2 * (torch.rand(n * blocks, generator=gen, device="cuda") < 0.5).float()
     )
-    if values:
+    if qtype in _BLOCK_FLOAT_VALUES:
+        scales = d.float().view(torch.uint8).view(n, blocks, 4)
+        raw.view(n, blocks, rb // blocks)[..., 0:4] = scales
+    elif values:
         half = d.to(torch.float16).view(torch.uint8).view(n, blocks, 2)
         raw.view(n, blocks, rb // blocks)[..., 0:2] = half
     elif meta >= 4:

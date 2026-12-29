@@ -56,6 +56,7 @@ from sglang.kernels.ops.moe.gguf_moe_mmq import (
     GGUF_MOE_MMQ_NT_TYPES,
     GGUF_MOE_MMQ_TYPES,
 )
+from sglang.kernels.ops.moe.gguf_type_headers import gguf_kernel_sources
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -107,13 +108,13 @@ def gguf_moe_mmq_staged_runs(quant_type: int, wide: int) -> Tuple[int, ...]:
 def _load_gguf_moe_mmq_staged_module(
     dtype: torch.dtype, quant_type: int, wide: int, template: bool
 ) -> Module:
-    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
-
     args = make_cpp_args(dtype, quant_type, wide, template)
     return load_jit(
         "gguf_moe_mmq_staged",
         *args,
-        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq_staged.cuh"),
+        cuda_files=gguf_kernel_sources(
+            "mmq", quant_type, "moe/gguf_moe_mmq_staged.cuh"
+        ),
         cuda_wrappers=[
             ("project", f"gguf_moe_mmq_staged<{args}>"),
             ("project_rows", f"gguf_moe_mmq_staged_rows<{args}>"),
@@ -148,13 +149,13 @@ def _jit_gguf_moe_mmq_staged_module(
 def _load_gguf_moe_mmq_staged_run_module(
     dtype: torch.dtype, quant_type: int, wide: int, run: int
 ) -> Module:
-    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
-
     args = make_cpp_args(dtype, quant_type, wide, run)
     return load_jit(
         "gguf_moe_mmq_staged_run",
         *args,
-        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq_staged_run.cuh"),
+        cuda_files=gguf_kernel_sources(
+            "mmq", quant_type, "moe/gguf_moe_mmq_staged_run.cuh"
+        ),
         cuda_wrappers=[
             ("project", f"gguf_moe_mmq_staged_run<{args}>"),
             ("project_rows", f"gguf_moe_mmq_staged_run_rows<{args}>"),

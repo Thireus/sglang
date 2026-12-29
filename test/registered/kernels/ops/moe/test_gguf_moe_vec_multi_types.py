@@ -6,7 +6,7 @@ once per block) must give every route the row ``gguf_moe_a8_vec`` gives it: the 
 Q8_1 activations, the same dot product, the same order of the additions. On random
 valid rows:
 
-* every type of ``GGUF_MOE_VEC_MULTI_TYPES`` (the 41 of the vector kernel) at a small
+* every type of ``GGUF_MOE_VEC_MULTI_TYPES`` (those of the vector kernel) at a small
   expert shape, the types most used in published recipes first: both projections
   (gate/up reads a token row per route, down a row per route), routes with repeats,
   negative ids, none or all active, one expert on every route, blocks with a hole (a
@@ -140,10 +140,10 @@ class TestGgufMoeVecMultiTypes(CustomTestCase):
 
     @torch.inference_mode()
     def test_every_type_at_a_small_shape(self):
-        """All 41 types: the kernel template of a type calls the dot product of its row
+        """Every type: the kernel template of a type calls the dot product of its row
         of the vector kernels' table, which also launches the reference."""
         self.assertEqual(set(RECIPE_ORDER), set(GGUF_MOE_VEC_MULTI_TYPES))
-        self.assertEqual(len(GGUF_MOE_VEC_MULTI_TYPES), 41)
+        self.assertEqual(len(GGUF_MOE_VEC_MULTI_TYPES), len(RECIPE_ORDER))
         hidden, inter = SMALL_HIDDEN, SMALL_INTER
         for qtype in RECIPE_ORDER:
             name = TYPES[qtype].name

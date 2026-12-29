@@ -27,6 +27,7 @@ from sglang.kernels.ops.moe.gguf_moe_vec import (
     gguf_moe_vec_columns,
     gguf_moe_vec_nt_row_bytes,
 )
+from sglang.kernels.ops.moe.gguf_type_headers import gguf_kernel_sources
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -55,6 +56,8 @@ GGUF_MOE_MMQ_TYPES = {
     219: (2, 48),  # IQ1_S_R4 (rows as the loader regroups them, eight blocks of 32)
     229: (2, 56),  # IQ1_M_R4 (the same)
     399: (0, 258),  # Q8_K_R8 (the same)
+    397: (0, 260),  # Q8_K_R16 (a float scale and 256 unsigned codes)
+    346: (4, 102),  # IQ3_KS_R16 (IQ3_KS's blocks behind a float row scale)
     134: (2, 52),  # IQ1_BN (four blocks of 64 values)
     135: (4, 64),  # IQ2_BN (the same)
 }
@@ -137,13 +140,11 @@ def _jit_gguf_moe_mmq_module(dtype: torch.dtype, quant_type: int, block: int) ->
     _mmq_row_layout(quant_type)
     if block not in GGUF_MOE_MMQ_BLOCKS:
         raise ValueError(f"Unsupported GGUF MMQ block size: {block}")
-    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
-
     args = make_cpp_args(dtype, quant_type, block)
     return load_jit(
         "gguf_moe_mmq",
         *args,
-        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq.cuh"),
+        cuda_files=gguf_kernel_sources("mmq", quant_type, "moe/gguf_moe_mmq.cuh"),
         cuda_wrappers=[("project", f"gguf_moe_mmq<{args}>")],
     )
 
@@ -271,13 +272,11 @@ def _jit_gguf_mmq_dense_module(
     _mmq_row_layout(quant_type)
     if tile not in GGUF_MMQ_DENSE_TILES:
         raise ValueError(f"Unsupported GGUF dense MMQ tile: {tile}")
-    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
-
     args = make_cpp_args(dtype, quant_type, tile)
     return load_jit(
         "gguf_mmq_dense",
         *args,
-        cuda_files=gguf_mmq_sources(quant_type, "gemm/gguf_mmq_dense.cuh"),
+        cuda_files=gguf_kernel_sources("mmq", quant_type, "gemm/gguf_mmq_dense.cuh"),
         cuda_wrappers=[("run", f"gguf_mmq_dense<{args}>")],
     )
 

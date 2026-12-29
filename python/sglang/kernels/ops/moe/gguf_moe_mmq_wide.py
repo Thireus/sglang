@@ -24,6 +24,7 @@ from sglang.kernels.ops.moe.gguf_moe_mmq import (
     GGUF_MOE_MMQ_CLASSIC_TYPES,
     GGUF_MOE_MMQ_TYPES,
 )
+from sglang.kernels.ops.moe.gguf_type_headers import gguf_kernel_sources
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -44,13 +45,11 @@ def _jit_gguf_moe_mmq_wide_module(
         raise ValueError(f"Unsupported GGUF wide MMQ quantization type: {quant_type}")
     if wide not in GGUF_MOE_MMQ_WIDE_BLOCKS:
         raise ValueError(f"Unsupported GGUF wide MMQ block size: {wide}")
-    from sglang.kernels.ops.moe.gguf_value_cubic import gguf_mmq_sources
-
     args = make_cpp_args(dtype, quant_type, wide, bool(skip))
     return load_jit(
         "gguf_moe_mmq_wide",
         *args,
-        cuda_files=gguf_mmq_sources(quant_type, "moe/gguf_moe_mmq_wide.cuh"),
+        cuda_files=gguf_kernel_sources("mmq", quant_type, "moe/gguf_moe_mmq_wide.cuh"),
         cuda_wrappers=[
             ("project", f"gguf_moe_mmq_wide<{args}>"),
             ("project_rows", f"gguf_moe_mmq_wide_rows<{args}>"),
