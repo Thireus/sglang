@@ -109,6 +109,14 @@ def pp_dspark_refusal(cfg: Any, hf_config: Any) -> Optional[str]:
             "SGLANG_PP_DSPARK_VERIFY_SURVIVAL does not run with "
             "SGLANG_DSPARK_USE_ONLINE_ESTIMATOR"
         )
+    if envs.SGLANG_PP_DSPARK_FORCED_TEXT.get():
+        from sglang.srt.speculative.dspark_components.dspark_pp_forced import (
+            forced_text_refusal,
+        )
+
+        refusal = forced_text_refusal(cfg)
+        if refusal is not None:
+            return refusal
     if envs.SGLANG_PP_DSPARK_SPLIT_ROUND.get():
         return split_round_refusal(cfg)
     return None
