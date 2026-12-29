@@ -15,6 +15,7 @@
 
 #include <sgl_kernel/quantization/gguf/moe_vec_types.cuh>
 #include <sgl_kernel/quantization/gguf/quantize_q8_1.cuh>
+#include <sgl_kernel/quantization/gguf/vec_row_layout.cuh>
 #include <sgl_kernel/quantization/gguf/vecdotq.cuh>
 
 #include <algorithm>

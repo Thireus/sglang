@@ -5,6 +5,7 @@
 #pragma once
 
 #include <sgl_kernel/quantization/gguf/moe_vec_multi_gen.cuh>
+#include <sgl_kernel/quantization/gguf/moe_vec_multi_kt.cuh>
 
 #include "gguf_moe_vec_even.cuh"
 
