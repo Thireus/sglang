@@ -275,6 +275,7 @@ class TestGGUFFp4Kernels(CustomTestCase):
             w13_qweight_type=kind(),
             w2_qweight_type=kind(),
             top_k=MOE_TOP_K,
+            materialize_gguf_weights=lambda: None,
         )
         method = layer.GGUFMoEMethod(layer.GGUFConfig())
         method.process_weights_after_loading(obj)
