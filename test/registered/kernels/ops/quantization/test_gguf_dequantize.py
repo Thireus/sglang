@@ -242,7 +242,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(158)
         for tid in TYPE_IDS:
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
-                n, k = 8, 768
+                n, k = 16, 768  # the 16-row types come in whole groups
                 rows = ref.random_rows(tid, n, k, rng)
                 want = rounded(ref.dequantize(tid, rows, k), torch.float32)
                 w = kernel_rows(tid, rows)
@@ -274,7 +274,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(160)
         for tid in TYPE_IDS:
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
-                n, k = 8, 1024
+                n, k = 16, 1024
                 first = ref.random_rows(tid, n, k, rng)
                 second = ref.random_rows(tid, n, k, rng)
                 w = kernel_rows(tid, first)
