@@ -6,6 +6,10 @@ the reference dequantiser's matrix rounded to bf16: exactly for MXFP4 and F8_E4M
 to one bf16 step for NVFP4_KS, whose row scale is applied to the output. The rows hold
 every scale byte and every code, NVFP4's block scales below 2^-6 (which Marlin's bf16
 decode does not read) and MXFP4's smallest exponents among them.
+
+And whole layers of experts on the Marlin MoE kernel against the product with the
+reference weights, at batches that take the smallest, a middle and the largest M tile
+of the kernel, with inactive routes.
 """
 
 import os
@@ -15,9 +19,14 @@ import numpy as np
 import torch
 
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import gguf as gguf_layer
 from sglang.srt.layers.quantization import gguf_native_bridge as B
 from sglang.srt.model_loader.gguf_ik import types as T
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels import ggml_quant_reference as ref
 from sglang.test.test_utils import CustomTestCase
@@ -111,6 +120,124 @@ class TestBridgeWeights(CustomTestCase):
         on, d = self.weights(170, rows, "auto")
         self.assertFalse(on)
         self.assertEqual(int(d.max()), 0)
+
+
+class TestBridgeExperts(CustomTestCase):
+    E, HIDDEN, INTER, TOP_K = 8, 1024, 512, 2
+
+    def setUp(self):
+        old = os.environ.get(B.SWITCH)
+
+        def restore():
+            os.environ.pop(B.SWITCH, None)
+            if old is not None:
+                os.environ[B.SWITCH] = old
+
+        self.addCleanup(restore)
+        self.enterContext(
+            get_context().override_server_args(model_path="dummy", device="cuda")
+        )
+        self.enterContext(
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.AUTO, a2a_backend=MoeA2ABackend.NONE
+            )
+        )
+        self.enterContext(
+            get_parallel().override(
+                tp_size=1,
+                tp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_dp_size=1,
+                attn_cp_size=1,
+                tp_group=None,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+            )
+        )
+
+    def experts(self, tid, switch, rng):
+        """A layer of random experts, and its w1, w3 and w2 [E, rows, k] in fp64."""
+        os.environ[B.SWITCH] = switch
+        with torch.device("cuda"):
+            layer = FusedMoE(
+                num_experts=self.E,
+                top_k=self.TOP_K,
+                hidden_size=self.HIDDEN,
+                intermediate_size=self.INTER,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=gguf_layer.GGUFConfig(),
+            )
+        layer.weight_loader(
+            layer.w2_qweight_type, torch.tensor(tid), "qweight_type", "w2", 0
+        )
+        layer.weight_loader(
+            layer.w13_qweight_type, torch.tensor(tid), "qweight_type", "w1", 0
+        )
+        dense = {}
+        for shard, param, n, k in (
+            ("w1", layer.w13_qweight, self.INTER, self.HIDDEN),
+            ("w3", layer.w13_qweight, self.INTER, self.HIDDEN),
+            ("w2", layer.w2_qweight, self.HIDDEN, self.INTER),
+        ):
+            rows = ref.random_rows(tid, self.E * n, k, rng)
+            if tid == 39:  # scales a weight has, not random_rows' 2^-28 .. 2^21
+                b = rows.reshape(-1, k // 32, 17)
+                b[..., 0] = rng.integers(120, 124, b.shape[:-1], dtype=np.uint8)
+            dense[shard] = (
+                torch.from_numpy(ref.dequantize(tid, rows, k))
+                .cuda()
+                .double()
+                .view(self.E, n, k)
+            )
+            rows = rows.reshape(self.E, n, -1)
+            for e in range(self.E):
+                layer.weight_loader(
+                    param, torch.from_numpy(rows[e].copy()), "qweight", shard, e
+                )
+        layer.quant_method.process_weights_after_loading(layer)
+        return layer, dense
+
+    @torch.inference_mode()
+    def test_experts_with_inactive_routes(self):
+        rng = np.random.default_rng(149)
+        gen = torch.Generator(device="cuda").manual_seed(149)
+
+        def rand(*shape):
+            return torch.rand(*shape, generator=gen, device="cuda")
+
+        for tid, switch in ((39, "auto"), (169, "all"), (170, "all")):
+            layer, dense = self.experts(tid, switch, rng)
+            for tokens in (1, 48, 300, 2048):
+                with self.subTest(T.by_id(tid).name, tokens=tokens):
+                    native = getattr(layer, "gguf_native_moe", None) is not None
+                    self.assertEqual(native, B.serves("moe", tid))
+                    x = (rand(tokens, self.HIDDEN) * 0.2 - 0.1).bfloat16()
+                    ids = rand(tokens, self.E).argsort(1)[:, : self.TOP_K].int()
+                    ids = ids.contiguous()
+                    if tokens > 1:
+                        ids[rand(tokens, self.TOP_K) < 0.125] = -1
+                        ids[5] = -1  # a token without a route
+                    weights = rand(tokens, self.TOP_K) + 0.05
+                    want = torch.zeros(
+                        tokens, self.HIDDEN, dtype=torch.float64, device="cuda"
+                    )
+                    for e in range(self.E):
+                        gate = x.double() @ dense["w1"][e].T
+                        up = x.double() @ dense["w3"][e].T
+                        out = torch.nn.functional.silu(gate) * up @ dense["w2"][e].T
+                        want += out * ((ids == e) * weights).sum(1, True).double()
+                    routes = StandardTopKOutput(weights, ids, None)
+                    got = layer.quant_method.apply(
+                        layer, StandardDispatchOutput(x, None, routes)
+                    ).hidden_states
+                    err = (got.double() - want).abs().max() / want.abs().max()
+                    self.assertLessEqual(float(err), 2.0**-5)
+                    if tokens > 1:
+                        self.assertEqual(int(got[5].count_nonzero()), 0)
 
 
 if __name__ == "__main__":
