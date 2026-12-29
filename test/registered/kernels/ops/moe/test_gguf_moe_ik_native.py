@@ -789,11 +789,18 @@ class TestGgufMoeIkNative(CustomTestCase):
             self.assertIn(limit, range(2, 7))
             self.assertEqual(layer.native_vec_max_rows(qtype, 17408, HIDDEN), limit)
             # a small matrix: the larger of that and its size's rows (12 up to 96 x
-            # 5120, 8 up to 1024 x 5120); a larger one: the type's own
-            for n, small in ((96, 12), (97, 8), (1024, 8), (1025, limit)):
+            # 5120, 8 up to 1024 x 5120, 6 up to 2048 x 6144 for the 2-bit types); a
+            # larger one: the type's own, which Q2_0 lowers to 3 rows on a wide matrix
+            two_bit = qtype in (42, 135, 142)
+            sizes = [(96, 12), (97, 8), (1024, 8)]
+            sizes += [(1025, 6), (2457, 6)] if two_bit else [(1025, limit)]
+            for n, small in sizes:
                 self.assertEqual(
                     layer.native_vec_max_rows(qtype, n, HIDDEN), max(limit, small)
                 )
+            wide = 3 if qtype == 42 else limit
+            for n, k in ((2458, HIDDEN), (HIDDEN, 17408)):
+                self.assertEqual(layer.native_vec_max_rows(qtype, n, k), wide)
             limit = layer.native_vec_max_rows(qtype, 256, HIDDEN)
             earlier = 8 if qtype in (140, 141, 152) else common
             with envs.SGLANG_GGUF_NATIVE_VEC_MAX_ROWS.override(12):
