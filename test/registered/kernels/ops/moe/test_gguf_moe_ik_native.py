@@ -1138,8 +1138,8 @@ class TestGgufMoeIkNative(CustomTestCase):
 
     @torch.inference_mode()
     def test_cold_tier(self):
-        """cold_moe: the vector and MMQ kernels against its dequantise path, and the
-        switch that selects it; the cold module's load-time builds on both."""
+        """cold_moe: the vector, multi-route and MMQ kernels against its dequantise path,
+        and the switch that selects it; the cold module's load-time builds on both."""
         from sglang.srt.layers.quantization import hotcold as hc
 
         gen = torch.Generator(device="cuda").manual_seed(162)
@@ -1164,7 +1164,9 @@ class TestGgufMoeIkNative(CustomTestCase):
             module.check_kernels()  # the vector and MMQ builds of the type
             with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
                 module.check_kernels()  # the dequantise kernel and its scratch
-            for tokens in (5, 80):
+            # from 3 tokens a type of the multi-route vector kernel takes it
+            few = "vecm" if hc.cold_path_serves("vecm", qtype, qtype) else "vec"
+            for tokens, kernel in ((2, "vec"), (5, few), (80, "mmq")):
                 x = torch.randn(tokens, hidden, generator=gen, device="cuda").bfloat16()
                 ids = routes(tokens, cold, top_k, gen)
                 weights = torch.rand(
@@ -1172,7 +1174,7 @@ class TestGgufMoeIkNative(CustomTestCase):
                 ).bfloat16()
                 args = (x, w13, w2, weights, ids, qtype, qtype, 10.0)
                 chosen = hc.select_cold_kernel(tokens, qtype, qtype)
-                self.assertEqual(chosen, "mmq" if tokens > 64 else "vec")
+                self.assertEqual(chosen, kernel, f"{name} T={tokens}")
                 native = hc.cold_moe(*args)
                 with envs.SGLANG_GGUF_NATIVE_TYPES.override("none"):
                     self.assertEqual(
