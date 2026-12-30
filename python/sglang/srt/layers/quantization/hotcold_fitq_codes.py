@@ -477,7 +477,7 @@ def call_modules(groups: Sequence, shapes: Tuple[int, int], limit: Optional[floa
 
         bf16 = torch.bfloat16
         need(gguf_moe_cold_rows._jit_gguf_moe_cold_rows_module)
-        need(gguf_moe_cold_sum._jit_gguf_moe_cold_sum_module, bf16, 6)
+        need(gguf_moe_cold_sum._jit_gguf_moe_cold_sum_module, bf16, 6, False, False)
         if rest:
             need(gguf_moe_cold_swiglu._jit_gguf_moe_cold_swiglu_module, bf16)
     if apart and limit is not None:

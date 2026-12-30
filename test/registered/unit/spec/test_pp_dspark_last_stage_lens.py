@@ -164,7 +164,7 @@ def _stage(batch: _Batch, block: _Block) -> SimpleNamespace:
         running_mbs=[batch],
         forward_stream=stream,
         _forward_isolation=isolation,
-        model_worker=SimpleNamespace(pp_last_stage=_LastStage(block, stream)),
+        spec_worker=SimpleNamespace(pp_last_stage=_LastStage(block, stream)),
         update_cache_from_scheduler=lambda batch, result: None,
     )
 

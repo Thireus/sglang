@@ -25,6 +25,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -120,7 +123,7 @@ def _adder(running_batch):
         _tree_cache(),
         _allocator(),
         running_batch,
-        1.0,
+        DecodeTokenEstimator.fixed(1.0),
         16384,
         CHUNK,
     )
@@ -264,7 +267,7 @@ class TestScheduler(CustomTestCase):
         s.page_size = PAGE
         s.tree_cache = _tree_cache()
         s.token_to_kv_pool_allocator = _allocator()
-        s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        s.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
         s.max_prefill_tokens = 16384
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0

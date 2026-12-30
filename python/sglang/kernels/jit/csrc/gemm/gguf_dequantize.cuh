@@ -19,11 +19,16 @@
 
 #include <sgl_kernel/quantization/gguf/dequant/bn.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/common.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/f8.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/fp4.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/iq1_r4.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/iqk.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/kt.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/nt.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/q2.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/r16.cuh>
 #include <sgl_kernel/quantization/gguf/dequant/scalar.cuh>
+#include <sgl_kernel/quantization/gguf/dequant/tq.cuh>
 
 #include <cstdint>
 #include <limits>

@@ -32,7 +32,10 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import get_device_capability, is_cuda, is_hip, is_musa, is_npu
 
@@ -172,6 +175,9 @@ class GGUFConfig(QuantizationConfig):
                 f"Only CUDA, MUSA and NPU support GGUF quantization currently."
             )
         self.modules_to_not_convert = modules_to_not_convert or []
+        # what the file stores (gguf_dense.GGUFFileMatrices), set by the loader
+        # before it builds the model; None: every layer holds packed rows
+        self.file_matrices = None
 
     def __repr__(self) -> str:
         return "GGUFConfig()"
@@ -206,13 +212,21 @@ class GGUFConfig(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
+        # the matrices of this layer are unquantised in the file
+        dense = (
+            self.file_matrices is not None
+            and isinstance(layer, (LinearBase, VocabParallelEmbedding))
+            and self.file_matrices.build_dense(prefix)
+        )
         if isinstance(layer, LinearBase):
-            if is_layer_skipped_gguf(prefix, self.modules_to_not_convert):
+            if dense or is_layer_skipped_gguf(prefix, self.modules_to_not_convert):
                 return UnquantizedLinearMethod()
             if _is_npu:
                 return GGUFLinearAscendMethod(self)
             return GGUFLinearMethod(self)
         elif isinstance(layer, VocabParallelEmbedding):
+            if dense:
+                return UnquantizedEmbeddingMethod()
             if _is_npu:
                 return GGUFEmbeddingAscendMethod(self)
             return GGUFEmbeddingMethod(self)
@@ -702,9 +716,10 @@ def fused_mul_mat_gguf(
     # so input to logits generator is empty which causes invalid parameter
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
-    # there is no need to call any kernel for fp16/bf16
+    # there is no need to call any kernel for fp16/bf16; the file's dtype may not be
+    # the model's (an F16 matrix in a BF16 model)
     if qweight_type in UNQUANTIZED_TYPES:
-        return x @ qweight.T
+        return x @ qweight.T.to(x.dtype)
     if x.dim() != 2:
         # the kernels take a batch of rows: a 3-D input is multiplied as its rows
         y = fused_mul_mat_gguf(x.reshape(-1, x.shape[-1]), qweight, qweight_type)
@@ -1488,6 +1503,24 @@ def apply_gguf_embedding(
         raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
 
 
+def _type_name(qweight_type: int) -> str:
+    # imported here: the loader package imports this one
+    from sglang.srt.model_loader.gguf_ik import resolve_type
+
+    return resolve_type(int(qweight_type)).name
+
+
+def _part_types(layer: torch.nn.Module) -> list:
+    """The types of the parts of a merged layer (none for another layer)."""
+    types = getattr(layer.qweight_type, "shard_weight_type", None) or {}
+    return [types[idx] for idx in _ordered_gguf_shard_ids(list(types))]
+
+
+def _stored_parts(layer: torch.nn.Module) -> str:
+    types = ", ".join(_type_name(t) for t in _part_types(layer))
+    return f"the parts of {getattr(layer, 'prefix', None) or layer} are {types}"
+
+
 def _merged_ik_type(layer: torch.nn.Module) -> Optional[int]:
     """The ik type of a merged layer (QKV, gate and up, ...) whose shards can be
     multiplied as one matrix, else None.
@@ -1604,10 +1637,26 @@ class GGUFLinearMethod(LinearMethodBase):
             raise ValueError(
                 f"Unsupported GGUF quantization type {qweight_type} in layer {layer}."
             )
+        for part_type in _part_types(layer):
+            if not (
+                part_type in UNQUANTIZED_TYPES
+                or part_type in DEQUANT_TYPES
+                or part_type in JIT_DEQUANT_TYPES
+            ):
+                raise ValueError(
+                    f"GGUF: {_stored_parts(layer)}, and there is no kernel for "
+                    f"{_type_name(part_type)}."
+                )
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
         layer.gguf_merged_type = _merged_ik_type(layer)
+        # FP4 / FP8 layers on the native Marlin kernels (gguf_native_bridge)
+        from sglang.srt.layers.quantization.gguf_native_bridge import attach_dense
+
+        dtype = getattr(self, "params_dtype", None) or torch.get_default_dtype()
+        if not isinstance(self, GGUFEmbeddingMethod) and attach_dense(layer, dtype):
+            return
         self._prepare_jit_dequant(layer)
 
     def _prepare_jit_dequant(self, layer: torch.nn.Module):
@@ -1705,9 +1754,11 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
-            assert len(dtype) == 1, ValueError(
-                f"Data container has mixed dtypes: {dtype}"
-            )
+            if len(dtype) != 1:
+                raise ValueError(
+                    f"GGUF: {_stored_parts(layer)}: a merged layer holds packed "
+                    "rows or one unquantised type, not a mix."
+                )
             dtype = next(iter(dtype))
             # concat dim0 and pad dim1
             padded_side = max(x.size(1) for x in data_container)
@@ -1749,8 +1800,15 @@ class GGUFLinearMethod(LinearMethodBase):
             # the input is gathered into that order instead.
             x = x.index_select(-1, input_index)
         shard_id = layer.qweight.shard_id
+        rotation = getattr(layer, "gguf_hadamard", None)
+        if rotation is not None:
+            # weights stored Hadamard-rotated (prism.hadamard): rotate the input
+            x = rotation.rotate_input(x)
 
         merged_type = getattr(layer, "gguf_merged_type", None)
+        native = getattr(layer, "gguf_native", None)
+        if native is not None:  # an FP4 / FP8 layer on Marlin (gguf_native_bridge)
+            return native.apply(x, bias)
         if merged_type is not None:
             # shards of one ik type, each the padded width: the packed matrix is
             # one matrix of that type, and one call gives the concatenated output
@@ -1890,6 +1948,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         if not qweight.is_cuda:
             return
         dtype = torch.bfloat16
+        # experts all MXFP4 or FP8: the Marlin MoE kernel (gguf_native_bridge)
+        from sglang.srt.layers.quantization.gguf_native_bridge import attach_moe
+
+        if attach_moe(layer, dtype):
+            return
         for qweight_type in sorted(types & native_vec_types()):
             # the op's own spelling of the call (rows per CTA by the switch): one
             # cached module for the build here and the first forward
@@ -2022,6 +2085,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
+        native = getattr(layer, "gguf_native_moe", None)
+        if native is not None:  # FP4 / FP8 experts on Marlin (gguf_native_bridge)
+            out = native.apply(x, topk_weights, topk_ids)
+            return StandardCombineInput(hidden_states=out)
         output = self._run_experts(
             x=x,
             w1=layer.w13_qweight,
@@ -2046,6 +2113,12 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
         qweight = layer.qweight
         qweight_type = layer.qweight_type.weight_type
         hidden_size = qweight.tensor_shape[1]
+        rotation = getattr(layer, "gguf_hadamard", None)
+        if rotation is not None:
+            # rows stored Hadamard-rotated (prism.hadamard): looked up in fp32
+            # and turned back
+            rows = rotation.lookup(x, qweight, qweight_type, hidden_size)
+            return rotation.unrotate_rows(rows).to(self.params_dtype)
 
         return apply_gguf_embedding(
             x, qweight, qweight_type, hidden_size, dtype=self.params_dtype

@@ -78,6 +78,7 @@ def rounded(want32: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
 
 def heavy_tailed(rng: np.random.Generator, n: int, k: int) -> np.ndarray:
     """Student-t rows with per-row scales, 10 % exact zeros (half of them -0.0)."""
+    n = -(-n // 16) * 16  # whole groups of 16 rows (Q8_K_R16, IQ3_KS_R16)
     x = rng.standard_t(3, size=(n, k)) * np.exp(rng.normal(-4.0, 0.5, size=(n, 1)))
     z = rng.random((n, k)) < 0.10
     x[z] = 0.0
@@ -149,6 +150,8 @@ class TestGgufDequantize(CustomTestCase):
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
                 k = 2304
                 x = heavy_tailed(rng, 8, k)
+                if not lib.can_quantize(tid):
+                    continue  # written only by a converter
                 rows = lib.quantize(tid, x, np.ones(k, np.float32))
                 self._check(tid, rows, k, "quantiser rows")
 
@@ -241,7 +244,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(158)
         for tid in TYPE_IDS:
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
-                n, k = 8, 768
+                n, k = 16, 768  # the 16-row types come in whole groups
                 rows = ref.random_rows(tid, n, k, rng)
                 want = rounded(ref.dequantize(tid, rows, k), torch.float32)
                 w = kernel_rows(tid, rows)
@@ -273,7 +276,7 @@ class TestGgufDequantize(CustomTestCase):
         rng = np.random.default_rng(160)
         for tid in TYPE_IDS:
             with self.subTest(GGUF_DEQUANTIZE_TYPES[tid][0]):
-                n, k = 8, 1024
+                n, k = 16, 1024
                 first = ref.random_rows(tid, n, k, rng)
                 second = ref.random_rows(tid, n, k, rng)
                 w = kernel_rows(tid, first)
@@ -307,7 +310,13 @@ class TestGgufDequantize(CustomTestCase):
                 self.assertEqual(int(back), tid)
                 self._check(tid, restored, k, f"restored from {name}")
                 seen += 1
-        self.assertEqual(seen, 11)
+        served = [
+            b
+            for b, _ in T.REPACKS.values()
+            if int(T.BY_NAME[b]) in GGUF_DEQUANTIZE_TYPES
+        ]
+        self.assertEqual(seen, len(served))
+        self.assertGreaterEqual(seen, 11)
 
     def test_wrong_row_size_is_refused(self):
         for tid in TYPE_IDS:

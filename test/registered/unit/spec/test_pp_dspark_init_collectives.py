@@ -173,7 +173,7 @@ class TestSchedulerBranch(CustomTestCase):
             ),
             patch.object(launch, "join_draft_weight_update_restriction", join),
         ):
-            Scheduler.maybe_init_draft_worker(scheduler)
+            Scheduler.maybe_init_spec_worker(scheduler)
 
     def test_a_non_last_stage_joins_and_builds_no_worker(self):
         for pp_rank in range(_STAGES - 1):
@@ -181,19 +181,19 @@ class TestSchedulerBranch(CustomTestCase):
                 scheduler, join = self._scheduler(dspark=True), MagicMock()
                 self._init(scheduler, pp_rank, join)
                 join.assert_called_once_with(scheduler.tp_worker)
-                self.assertIsNone(scheduler.draft_worker)
+                self.assertIsNone(scheduler.spec_worker)
 
     def test_the_last_stage_builds_the_worker_itself(self):
         scheduler, join = self._scheduler(dspark=True), MagicMock()
         self._init(scheduler, _STAGES - 1, join)
         join.assert_not_called()
-        self.assertIs(scheduler.draft_worker.target_worker, scheduler.tp_worker)
+        self.assertIs(scheduler.spec_worker.target_worker, scheduler.tp_worker)
 
     def test_other_algorithms_keep_their_branch(self):
         scheduler, join = self._scheduler(dspark=False), MagicMock()
         self._init(scheduler, 0, join)
         join.assert_not_called()
-        self.assertIsNone(scheduler.draft_worker)
+        self.assertIsNone(scheduler.spec_worker)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@
   row groups that are not repacks, regrouped into self-contained rows.
 * ``nt`` - ``with_exact_columns``: the rows of IQ4_NT / IQ3_NT with their
   exact-column companions appended.
+* ``tq`` - the Gyro trellis types: the renumbering of their files' type ids.
 
 ``served_type`` / ``served_tensor`` are what the GGUF model loader calls: a
 classic tensor passes through untouched, a repack is restored to its base
@@ -67,6 +68,18 @@ __all__ = [
 ]
 
 _TRELLIS = ("IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT")
+# Ids that newer gguf-py releases know (MXFP4, NVFP4, Q1_0) but whose tensors the
+# GGUF model path serves through the ik table, as ik_llama.cpp reads them: such a
+# tensor is handled like the ik type of the same id and layout.
+_IK_READ_IDS = frozenset({39, 40, 41})
+
+
+def _as_ik(t):
+    if not is_ik_type(t) and int(t) in _IK_READ_IDS:
+        from sglang.srt.model_loader.gguf_ik.types import by_id
+
+        return by_id(int(t))
+    return t
 
 
 def _refuse(name: str, t: GGMLType) -> GGMLTypeError:
@@ -84,10 +97,23 @@ def served_type(tensor):
     ik base type). An ik type that is served is returned as it is. Anything
     else raises.
     """
-    t = tensor.tensor_type
+    t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t
+    from sglang.srt.model_loader.gguf_ik.ternary import is_source, served_type_of
+
+    if is_source(t):
+        # the 2-bit, 1-bit and base-3 types: written again at load in a served type
+        return served_type_of(t, tensor)
     st = resolve_type(int(t.repack_of[0])) if t.name in REPACKS else t
+    if t.name in ("NVFP4", "F8_E4M3"):
+        from sglang.srt.model_loader.gguf_ik.types import BY_NAME, FP_LOAD_AS
+
+        st = BY_NAME[FP_LOAD_AS[t.name]]
+    if int(st) in (39, 169):
+        from sglang.srt.model_loader.gguf_ik import fp
+
+        fp.check_shape(t, tensor)
     if not served_today(st):
         raise _refuse(tensor.name, t)
     ne0 = int(tensor.shape[0])
@@ -98,19 +124,33 @@ def served_type(tensor):
             f"blocks of the trellis types, which SGLang's dequantiser does not "
             f"read (it reads whole blocks of {QK_K})."
         )
+    if t.name in ROW_GROUPS:
+        from sglang.srt.model_loader.gguf_ik.rowgroups import check_row_groups
+
+        check_row_groups(t, tensor.name, tensor.shape)
     return st
 
 
 def served_tensor(tensor, exact: Optional[Tuple] = None) -> Tuple[object, np.ndarray]:
     """(type, data) of a ReaderTensor as the GGUF model path loads it.
 
-    ``exact`` is the (cols, vals) pair of companion ReaderTensors of an IQ4_NT /
-    IQ3_NT tensor (``companion_names``), or None when the file has none.
+    ``exact`` is the pair of companion ReaderTensors of the tensor, or None when
+    the file has none: (cols, vals) of an IQ4_NT / IQ3_NT tensor
+    (``companion_names``), (scale, input_scale) of an FP4 / FP8 tensor
+    (``fp.companions_of``; either may be None).
     """
-    t = tensor.tensor_type
+    t = _as_ik(tensor.tensor_type)
     if not is_ik_type(t):
         return t, tensor.data
+    from sglang.srt.model_loader.gguf_ik.ternary import is_source, recode
+
+    if is_source(t):
+        return recode(t, tensor)
     st = served_type(tensor)
+    if int(st) in (39, 168, 169, 170):
+        from sglang.srt.model_loader.gguf_ik import fp
+
+        return st, fp.served_rows(t, tensor.name, tensor.data, exact)
     if t.name in NT_TYPES:
         return st, with_exact_columns(
             t, tensor.name, tensor.data, *(exact or (None, None))

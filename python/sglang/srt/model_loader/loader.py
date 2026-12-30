@@ -52,9 +52,13 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
 )
 from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
@@ -66,6 +70,7 @@ from sglang.srt.runtime_context import (
     is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.network import NetworkAddress
 
 # Try to import accelerate (optional dependency)
 try:
@@ -97,6 +102,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
     resolve_shared_experts_config,
@@ -190,7 +196,9 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
         return
 
-    data_ptrs_before = _registered_data_ptrs(module)
+    # On NPU, flushing between weight repacks can increase fragmentation
+    # and leave less memory for the KV cache.
+    data_ptrs_before = None if _is_npu else _registered_data_ptrs(module)
     with stage_module_for_post_load(
         module,
         target_device,
@@ -199,7 +207,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
     # The staging context held every tensor the hook dropped until this point;
     # return their memory before the next module's tensors land in it and pin it.
-    if data_ptrs_before - _registered_data_ptrs(module):
+    if data_ptrs_before and data_ptrs_before - _registered_data_ptrs(module):
         current_platform.empty_cache()
 
 
@@ -324,6 +332,9 @@ def _get_quantization_config(
         # pass mappings by reference to quant_config
         if hf_to_sglang_mapper is not None and quant_config is not None:
             quant_config.apply_weight_name_mapper(hf_to_sglang_mapper)
+        quant_config.model_quantize_while_loading = getattr(
+            model_class, "quantize_while_loading", False
+        )
         return quant_config
     return None
 
@@ -398,6 +409,27 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    # Mark the model, not its layers: another model, such as a draft, may
+    # register some of those layers as its own. Ask the configs the layers were
+    # built with, not the one passed in: a model may drop it (LongCat NextN with
+    # `mtp` unquantized) or build from a copy (Hunyuan V4 NextN).
+    for module in model.modules():
+        # A linear layer in `ignored_layers` has an unquantized method without a
+        # config, so read the layer's own: a dense pipeline stage may have no
+        # other kind. Not every other module has a method, nor every method a config.
+        layer_config = getattr(
+            module
+            if isinstance(module, LinearBase)
+            else getattr(module, "quant_method", None),
+            "quant_config",
+            None,
+        )
+        if (
+            isinstance(layer_config, QuantizationConfig)
+            and layer_config.derived_weight_cache_error is not None
+        ):
+            model._derived_weight_cache_error = layer_config.derived_weight_cache_error
+            break
     return model
 
 
@@ -2287,6 +2319,13 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        if (
+            model_config.quantization == "w4afp8"
+            and runner_backend.is_flashinfer_cutlass()
+        ):
+            # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
+            # signature only sees the pre-load shapes, which match native.
+            shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
         return shard_config
 
     @staticmethod
@@ -3560,6 +3599,10 @@ class GGUFModelLoader(BaseModelLoader):
                 arch = key
                 break
         if arch is None:
+            from sglang.srt.model_loader.gguf_ik import open_gguf
+
+            # refuses a file of a known, unserved architecture with the reason
+            open_gguf(model_config.model_path)
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
@@ -3587,6 +3630,7 @@ class GGUFModelLoader(BaseModelLoader):
         gguf_to_hf_name_map: Dict[str, str],
         model_config: Optional[ModelConfig] = None,
         transform=None,
+        matrices=None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         from sglang.srt.model_loader.gguf_name_maps import (
             apply_gguf_weight_transform,
@@ -3594,6 +3638,8 @@ class GGUFModelLoader(BaseModelLoader):
         )
 
         weights = gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map)
+        if matrices is not None:
+            weights = matrices.hand_over(weights)
         # Some architectures need the *values* converted, not just renamed:
         # llama.cpp may store a tensor in a different head order or a different
         # value domain from the HF checkpoint it was converted from.
@@ -3617,6 +3663,9 @@ class GGUFModelLoader(BaseModelLoader):
             is_plain_dflash_gguf,
             plain_dflash_gguf_weights,
         )
+        from sglang.srt.layers.quantization.gguf import GGUFConfig
+        from sglang.srt.layers.quantization.gguf_dense import GGUFFileMatrices
+        from sglang.srt.model_loader.gguf_ik import open_gguf
 
         local_model_path = self._prepare_weights(model_config.model_path)
         plain_dflash = model_config.hf_config.architectures == [
@@ -3624,12 +3673,27 @@ class GGUFModelLoader(BaseModelLoader):
         ] and is_plain_dflash_gguf(local_model_path)
         if not plain_dflash:
             gguf_weights_map = self._get_gguf_weights_map(model_config)
+            gguf_file = open_gguf(local_model_path)
+            tensor_infos = gguf_file.tensor_infos()
             # we can only know if tie word embeddings after mapping weights
             if "lm_head.weight" in get_gguf_extra_tensor_names(
-                local_model_path, gguf_weights_map
+                local_model_path, gguf_weights_map, tensor_infos
             ):
                 model_config.hf_config.update({"tie_word_embeddings": True})
             quant_config = self.model_quant_config(model_config)
+            # the layers of the file's unquantised matrices are built dense
+            matrices = None
+            if isinstance(quant_config, GGUFConfig):
+                model_class, _ = get_model_architecture(model_config)
+                matrices = quant_config.file_matrices = GGUFFileMatrices(
+                    tensor_infos,
+                    gguf_weights_map,
+                    getattr(model_class, "packed_modules_mapping", None),
+                )
+                # the packed method is the one that rotates its input
+                from sglang.srt.model_loader.gguf_hadamard import rotated_tensors
+
+                matrices.keep_packed(rotated_tensors(gguf_file.fields))
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
@@ -3649,10 +3713,24 @@ class GGUFModelLoader(BaseModelLoader):
                 )
 
                 transform = get_gguf_weight_transform(model_config.hf_config)
+                # weights stored Hadamard-rotated (prism.hadamard.*): read and
+                # checked before any weight moves
+                from sglang.srt.model_loader import gguf_hadamard
+
+                prism = gguf_hadamard.prepare(
+                    local_model_path,
+                    model_config.hf_config,
+                    gguf_weights_map,
+                    transform,
+                )
                 _load_validated_weights(
                     model,
                     self._get_weights_iterator(
-                        local_model_path, gguf_weights_map, model_config, transform
+                        local_model_path,
+                        gguf_weights_map,
+                        model_config,
+                        transform,
+                        matrices,
                     ),
                 )
             # A transform may leave work for the loaded layers (e.g. an input
@@ -3660,6 +3738,9 @@ class GGUFModelLoader(BaseModelLoader):
             finish_loading = getattr(transform, "finish_loading", None)
             if finish_loading is not None:
                 finish_loading(model)
+            if not plain_dflash and prism is not None:
+                # the layers of rotated weights rotate their input
+                prism.attach(model, target_device)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3799,15 +3880,59 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         return model.eval()
 
+    def _verify_nccl_param_names_digest(self, model: nn.Module) -> None:
+        cfg = self.load_config
+        tp_rank = cfg.tp_rank or 0
+        try:
+            parallel = get_parallel()
+        except ValueError:
+            parallel = None
+        mp = parallel is not None and model_parallel_is_initialized()
+        pp_w = parallel.pp_group.world_size if mp else 1
+        pp_size = max(parallel.pp_size if parallel else 1, pp_w)
+        if pp_size > 1:
+            raise RuntimeError(f"NCCL unsupported with {pp_size=} on {tp_rank=}.")
+        if parallel is not None and (dp_size := parallel.num_dp_ranks) > 1:
+            raise RuntimeError(f"NCCL unsupported with {dp_size=} on {tp_rank=}.")
+        seed_ip = cfg.remote_instance_weight_loader_seed_instance_ip
+        seed_port = cfg.remote_instance_weight_loader_seed_instance_service_port
+        if seed_ip is None or seed_port is None:
+            return
+        tp_grp = parallel.tp_group if mp and parallel.tp_group.world_size > 1 else None
+        is_r0 = tp_grp is None or tp_grp.rank_in_group == 0
+        res = (
+            get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+            if is_r0
+            else None
+        )
+        pair = (res, compute_nccl_param_names_digest(model))
+        gathered = tp_grp.all_gather_object(pair) if tp_grp else [pair]
+        cds = tuple(d for _, d in gathered)
+        seed_url = NetworkAddress(seed_ip, seed_port).to_url()
+        verify_nccl_param_names_digest(cds, gathered[0][0], seed_url, tp_rank)
+
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        load_config = self.load_config
-        instance_ip = socket.gethostbyname(socket.gethostname())
+        cfg = self.load_config
+        self._verify_nccl_param_names_digest(model)
+
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_args = (
+            cfg.remote_instance_weight_loader_seed_instance_ip,
+            cfg.remote_instance_weight_loader_seed_instance_service_port,
+            cfg.remote_instance_weight_loader_send_weights_group_ports,
+            instance_ip,
+        )
+        can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
+        if can_trigger:
+            init_fn = trigger_init_weights_send_group_for_remote_instance_request
+            threading.Thread(target=init_fn, args=seed_args).start()
+
         start_build_group_tic = time.time()
         client.build_group(
             gpu_id=device_config.gpu_id,
-            tp_rank=load_config.tp_rank,
+            tp_rank=cfg.tp_rank,
             instance_ip=instance_ip,
         )
         current_platform.synchronize()
@@ -3816,17 +3941,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
-        if load_config.tp_rank == 0:
-            t = threading.Thread(
-                target=trigger_transferring_weights_request,
-                args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
+        if can_trigger:
+            threading.Thread(
+                target=trigger_transferring_weights_request, args=seed_args
+            ).start()
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
@@ -4892,14 +5010,11 @@ def get_model_loader(
         return RunaiModelStreamerLoader(load_config)
 
     if load_config.load_format == LoadFormat.IPC_CACHE:
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 
-        return WeightCacheModelLoader(
-            load_config=load_config,
-            socket_path=load_config.weight_cache_socket,
-            weight_cache_mode=load_config.weight_cache_mode,
-            fallback_load_format=load_config.fallback_load_format,
-            weight_cache_transport=load_config.weight_cache_transport,
+        return WeightSnapshotLoader(
+            load_config, sources=(LocalDaemonSource(load_config),)
         )
 
     return DefaultModelLoader(load_config)

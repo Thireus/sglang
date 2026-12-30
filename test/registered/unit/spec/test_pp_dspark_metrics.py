@@ -39,7 +39,7 @@ def _settle(reqs, tokens, accept, stride):
         metrics_reporter=SimpleNamespace(
             snapshot_spec_decode_metrics=lambda b, r: None
         ),
-        model_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
+        spec_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
         advance_grammar_fsm=lambda r, b: None,
     )
     result = GenerationBatchResult(

@@ -91,6 +91,18 @@ def read_gguf_architecture(gguf_path: str) -> Optional[str]:
         return None
 
 
+def check_gguf_is_readable(gguf_path: str) -> None:
+    """Raise the GGUF model path's own reason to refuse a file gguf-py cannot open.
+
+    gguf-py stops at the first ik_llama.cpp type id it does not know, whatever else
+    the file says about itself.
+    """
+    if read_gguf_architecture(gguf_path) is None:
+        from sglang.srt.model_loader.gguf_ik import open_gguf
+
+        open_gguf(gguf_path)
+
+
 def has_native_gguf_support(gguf_path: str) -> bool:
     try:
         arch, _, is_lilicorr = _read_gguf_metadata(gguf_path)
@@ -108,6 +120,39 @@ def build_gguf_config(gguf_path: str) -> PretrainedConfig:
     if arch == "dflash" and is_plain_dflash_gguf(gguf_path):
         return build_plain_dflash_gguf_config(gguf_path)
     return GGUF_NATIVE_CONFIG_BUILDERS[arch](gguf_path)
+
+
+def read_gguf_rope_scaling(gguf_path: str) -> Optional[Dict[str, Any]]:
+    """The ``<arch>.rope.scaling.*`` keys of a file in ``rope_parameters`` names.
+
+    None when the file asks for no scaling. A model served without the scaling its
+    file asks for answers from the wrong positions, so a type or a key that is not
+    read here is refused by name.
+    """
+    from transformers.integrations.gguf import read_gguf_metadata
+
+    metadata, _ = read_gguf_metadata(os.fspath(gguf_path))
+    prefix = f"{metadata['general.architecture']}.rope.scaling."
+    keys = {k: v for k, v in metadata.items() if k.startswith(prefix)}
+    # says how the model was trained; llama.cpp computes nothing with it
+    keys.pop(f"{prefix}finetuned", None)
+    kind = keys.pop(f"{prefix}type", "none" if not keys else None)
+    if kind == "none":
+        return None
+    factor = keys.pop(f"{prefix}factor", None)
+    original = keys.pop(f"{prefix}original_context_length", None)
+    if kind != "yarn" or factor is None or original is None or keys:
+        asked = {k: v for k, v in metadata.items() if k.startswith(prefix)}
+        raise ValueError(
+            f"{gguf_path} asks for a RoPE scaling this path does not read: {asked}. "
+            "Only type 'yarn' with a factor and an original_context_length is. Place "
+            "a config.json with the model's rope_parameters next to the .gguf file."
+        )
+    return {
+        "rope_type": "yarn",
+        "factor": float(factor),
+        "original_max_position_embeddings": int(original),
+    }
 
 
 _GPT4O_SPLIT_REGEX = (

@@ -437,10 +437,10 @@ class ToyStage(SchedulerPPMixin):
         self.attn_tp_group = None
         self.engram = ToyEngram()
         self.tp_worker = ToyTargetWorker(self)
-        self.model_worker = (
-            SimpleNamespace(pp_last_stage=None) if rank == PP - 1 else self.tp_worker
+        # upstream #62378: the last stage's worker, None on a stage without a draft
+        self.spec_worker = (
+            SimpleNamespace(pp_last_stage=None) if rank == PP - 1 else None
         )
-        self.draft_worker = None
         self.update_cache_from_scheduler = lambda batch, result: None
         self.device_module = SimpleNamespace(
             Event=lambda: SimpleNamespace(
@@ -739,9 +739,7 @@ class ToyStage(SchedulerPPMixin):
             self.finished_rids[req.rid] = list(req.output_ids)
             self.finished_commits[req.rid] = req.tokens[: req.kv_committed_len]
             self.spec_verify_cts[req.rid] = req.spec_verify_ct
-            last_stage = (
-                self.model_worker.pp_last_stage if self.rank == PP - 1 else None
-            )
+            last_stage = self.spec_worker.pp_last_stage if self.rank == PP - 1 else None
             if last_stage is not None:
                 last_stage.note_request_finished(req.rid)
             self.ring.note_finished(self.rank)
@@ -828,7 +826,7 @@ class ToyRing:
         self.last_stage = DSparkPPLastStage(
             worker, stash=DsparkPPStash(capacity=27), switch=self.switch
         )
-        last.model_worker.pp_last_stage = self.last_stage
+        last.spec_worker.pp_last_stage = self.last_stage
         self.errors: List[BaseException] = []
 
     def requests_for(self, rank: int, iteration: int) -> List[ToyReq]:

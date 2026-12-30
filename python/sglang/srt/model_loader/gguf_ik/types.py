@@ -154,13 +154,16 @@ _ROWS: Tuple[Tuple[int, str, int, int, int], ...] = (
 # get_repack_info; BF16 and F16 both give BF16_R16), with ik's row counts, plus IQ4_KS_R16 and IQ5_KS_R16, which
 # ik's quantiser writes as the base rows repacked (quantize_iq4_ks_r16): the ones
 # whose inverse is written and proven bit for bit. Of the other six,
-# Q8_K_R8 is no regrouping (NOT_REPACKS below) and five wait for their base
-# type to be served: Q2_0_R8, MXFP4_R8, PQ2_0_R8, Q1_0_G128_R8 and PTQ1_0_R8.
-# IQ3_KS_R16 is a quantiser of its own (an fp32 scale a row and blocks of 32,
-# not IQ3_KS regrouped); Q8_0_R16 and Q8_K_R16 are activation-side types that
-# no file holds. All of these are refused like any type without a kernel.
+# Q8_K_R8 is no regrouping (NOT_REPACKS below), MXFP4_R8 goes with MXFP4, and
+# the four repacks of the 2-bit, 1-bit and base-3 types (Q2_0_R8, PQ2_0_R8,
+# Q1_0_G128_R8, PTQ1_0_R8) are decoded with their base types and written again
+# in a served type (ternary.py). IQ3_KS_R16 (an fp32 scale a row and blocks of
+# 32, not IQ3_KS regrouped) and Q8_K_R16 (written by llama-quantize since ik's
+# request 2765) are quantisers of their own stored as groups of 16 rows
+# (ROW_GROUPS); Q8_0_R16 is an activation-side type that no file holds.
 REPACKS: Dict[str, Tuple[str, int]] = {
     "Q4_0_R8": ("Q4_0", 8),
+    "MXFP4_R8": ("MXFP4", 8),
     "Q5_0_R4": ("Q5_0", 4),
     "Q6_0_R4": ("Q6_0", 4),
     "Q8_0_R8": ("Q8_0", 8),
@@ -207,10 +210,8 @@ ROW_GROUPS: Dict[str, int] = {"IQ1_S_R4": 4, "IQ1_M_R4": 4, "Q8_K_R8": 8}
 
 # Ids a reader cannot size without knowing which ik_llama.cpp a file came from.
 AMBIGUOUS_IDS: Dict[int, str] = {
-    142: "PQ2_0 in ik_llama.cpp since 7c1deaf3 but IQ2_TN in older trees (a0f1047e)",
-    143: "PTQ1_0 in ik_llama.cpp since 7c1deaf3 but IQ1_TN in older trees (a0f1047e)",
-    36: "I2_S keeps one scale for the whole tensor after its data, which a "
-    "per-row reader cannot place",
+    # none at present: ids 142 and 143, which meant IQ2_TN and IQ1_TN before ik
+    # 5c42877a, are told apart by the bytes their tensors take (ternary.py)
 }
 
 # Ids ggml and ik_llama.cpp retired (commented out of ik's enum ggml_type): no
@@ -221,9 +222,13 @@ RETIRED_IDS: Dict[int, str] = {
     33: "Q4_0_8_8",
 }
 
-# A GGUF metadata key whose presence means ids 144-149 are the trellis TQ*
-# types, renumbered by ik at load (ggml.c gguf_init); SGLang refuses the file.
+# A GGUF metadata key whose presence means ids 144-149 are the Gyro trellis types:
+# ik renumbers them at load (ggml.c gguf_init_from_file) and refuses states of any
+# other width than TRELLIS_STATE_BITS; the reader does the same (tq.py).
 TRELLIS_REMAP_KEY = "agention.trellis.state_bits"
+TRELLIS_STATE_BITS = 15
+# id in such a file -> TQ2_T, TQK6, TQK7, TQP5, TQP6, TQP7
+TRELLIS_REMAP = {144: 164, 145: 162, 146: 163, 147: 165, 148: 166, 149: 167}
 
 # Types the GGUF model path serves today (layers/quantization/gguf.py:
 # UNQUANTIZED_TYPES | STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES).
@@ -254,6 +259,8 @@ DEQUANT_SWITCH = "SGLANG_GGUF_DEQUANT_TYPES"
 # ones in use.
 GGUF_NATIVE_IDS = frozenset({137, 144, 145, 146, 152, 153, 154, 155, 156, 157, 158})
 NATIVE_SWITCH = "SGLANG_GGUF_NATIVE_TYPES"
+# The Gyro trellis types TQK6, TQK7, TQ2_T, TQP5, TQP6 and TQP7 (dequant/tq.cuh).
+GGUF_DEQUANT_IDS |= frozenset({162, 163, 164, 165, 166, 167})
 # The wider members of the K family (IQ3_K, IQ4_K, IQ5_K, IQ6_K) have the kernels
 # of IQ2_K and are cold types as it is.
 _K_FAMILY_NATIVE_IDS = frozenset({138, 139, 140, 141})
@@ -282,6 +289,22 @@ GGUF_NATIVE_IDS |= _NT_NATIVE_IDS
 # trained ternary is served whole, no cold tier is made of them.
 GGUF_ONLY_NATIVE_IDS = frozenset({134, 135, 219, 229, 399})
 GGUF_NATIVE_IDS |= GGUF_ONLY_NATIVE_IDS
+# The 2-bit, 1-bit and base-3 types (Q2_0, PQ2_0, Q1_0_G128, PTQ1_0, their 8-row
+# repacks, I2_S) are written again at load as IQ2_BN or IQ1_BN where every row has
+# one scale, else as Q2_0 (ternary.py; ids 142 and 143 after a size check, as they
+# meant IQ2_TN and IQ1_TN before 2024-10-24): Q2_0 is served by dequantising.
+# Q8_K_R16 and IQ3_KS_R16 are regrouped at load into self-contained rows
+# (rowgroups.py) and served by dequantising.
+GGUF_DEQUANT_IDS |= frozenset({42, 346, 397})
+ROW_GROUPS.update({"Q8_K_R16": 16, "IQ3_KS_R16": 16})
+NOT_REPACKS.update(
+    {
+        "Q8_K_R16": "stores each block scale as a float and the codes unsigned, "
+        "without Q8_K's block sums, so no Q8_K bytes can be restored from it",
+        "IQ3_KS_R16": "is a quantiser of its own (a float scale a row, blocks of "
+        "32), not IQ3_KS regrouped by rows",
+    }
+)
 
 _KT_TAIL = {"IQ1_KT", "IQ2_KT", "IQ3_KT", "IQ4_KT"}
 
@@ -297,6 +320,13 @@ NT_TYPES = {"IQ4_NT": 64, "IQ3_NT": 48}  # name -> code bytes a block
 # row splits. The dequantiser adds the corrections to their columns.
 NT_EXACT_BYTES = 16
 NT_EXACT_COLUMNS = 4
+
+# The FP4 and FP8 types (gguf_ik/fp.py). MXFP4, NVFP4_KS, F8_E4M3_KS and
+# F8_E4M3_B128 are served by dequantising; NVFP4 and F8_E4M3 are converted at load
+# into NVFP4_KS and F8_E4M3_KS rows with their ``.scale`` companions, as ik_llama.cpp
+# converts them; MXFP4_R8 is restored to MXFP4 (REPACKS).
+GGUF_DEQUANT_IDS |= frozenset({39, 168, 169, 170})
+FP_LOAD_AS = {"NVFP4": "NVFP4_KS", "F8_E4M3": "F8_E4M3_KS"}
 
 
 class GGMLType(int):

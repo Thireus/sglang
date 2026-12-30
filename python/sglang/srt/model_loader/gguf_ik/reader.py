@@ -22,8 +22,8 @@ from gguf.constants import GGML_QUANT_SIZES
 from gguf.gguf_reader import ReaderTensor
 from gguf.quants import quant_shape_to_byte_shape
 
+from sglang.srt.model_loader.gguf_ik import tq
 from sglang.srt.model_loader.gguf_ik.types import (
-    TRELLIS_REMAP_KEY,
     GGMLType,
     GGMLTypeError,
     by_id,
@@ -31,8 +31,9 @@ from sglang.srt.model_loader.gguf_ik.types import (
 )
 
 # Ids gguf-py knows keep gguf-py's meaning, whatever ik's table says; every
-# other id is read through the ik table (types.py) or refused by it.
-_GGUF_IDS = frozenset(int(m) for m in gguf.GGMLQuantizationType)
+# other id is read through the ik table (types.py) or refused by it. MXFP4 and NVFP4
+# (39, 40) are the ik table's whether gguf-py knows them or not (gguf_ik/fp.py).
+_GGUF_IDS = frozenset(int(m) for m in gguf.GGMLQuantizationType) - {39, 40}
 
 
 class TensorInfo(NamedTuple):
@@ -61,16 +62,22 @@ def is_ik_type(t) -> bool:
 
 
 class IkGGUFReader(gguf.GGUFReader):
-    """``gguf.GGUFReader`` plus the ik types (see the module docstring)."""
+    """``gguf.GGUFReader`` plus the ik types (see the module docstring).
+
+    ``first`` is the reader of the first shard when ``path`` is a later shard of a
+    split set: the metadata that says how to read the tensors is there only.
+    """
+
+    def __init__(self, path, mode="r", first: Optional[IkGGUFReader] = None):
+        self._first = first
+        super().__init__(path, mode)
 
     def _build_tensors(self, start_offs: int, fields) -> None:
-        if self.fields.get(TRELLIS_REMAP_KEY) is not None:
-            raise GGMLTypeError(
-                f"this GGUF carries {TRELLIS_REMAP_KEY}: its type ids 144-149 "
-                f"are trellis TQ* types renumbered at load by the tool that "
-                f"wrote it, not IQ4_KS / IQ2_KS / IQ4_KSS; SGLang does not "
-                f"read such files"
-            )
+        tq.check_architecture(self)
+        # a file of the Gyro trellis types: its ids 144-149 are renumbered here, before
+        # anything is sized
+        remap = tq.renumbering(self, self._first)
+        tq.check_sizes(self, start_offs, fields, remap)
         if all(int(f.parts[4][0]) in _GGUF_IDS for f in fields):
             return super()._build_tensors(start_offs, fields)
         tensors: List[ReaderTensor] = []
@@ -81,7 +88,7 @@ class IkGGUFReader(gguf.GGUFReader):
             if name in names:
                 raise ValueError(f"Found duplicated tensor with name {name}")
             names.add(name)
-            raw = int(raw_dtype[0])
+            raw = remap.get(int(raw_dtype[0]), int(raw_dtype[0]))
             data_offs = int(start_offs + offset_tensor[0])
             if raw in _GGUF_IDS:
                 tensors.append(self._classic_tensor(field, name, dims, raw, data_offs))
@@ -92,6 +99,13 @@ class IkGGUFReader(gguf.GGUFReader):
                 raise GGMLTypeError(f"{name}: {e}") from None
             tensors.append(self._ik_tensor(field, name, dims, t, data_offs))
         self.tensors = tensors
+        from sglang.srt.model_loader.gguf_ik.ternary import (
+            check_ids_by_size,
+            check_prism,
+        )
+
+        check_ids_by_size(self, tensors)
+        check_prism(self)
 
     def _classic_tensor(self, field, name, dims, raw, data_offs):
         # The same steps as gguf.GGUFReader._build_tensors, for one tensor.
@@ -134,12 +148,18 @@ class IkGGUFReader(gguf.GGUFReader):
         except GGMLTypeError as e:
             raise GGMLTypeError(f"{name}: {e}") from None
         n_bytes = n_elems // ne[0] * rb
+        from sglang.srt.model_loader.gguf_ik.ternary import i2s_tensor_bytes
+
+        # I2_S: the codes of the whole tensor, then one float scale (ggml_nbytes)
+        n_bytes = i2s_tensor_bytes(t, ne) or n_bytes
         if data_offs + n_bytes > len(self.data):
             raise GGMLTypeError(
                 f"{name}: {t.name} {ne} needs {n_bytes} bytes at offset "
                 f"{data_offs}, past the end of the file ({len(self.data)} bytes)"
             )
         np_dims = tuple(reversed(ne[1:])) + (rb,)
+        if i2s_tensor_bytes(t, ne):
+            np_dims = (n_bytes,)
         return ReaderTensor(
             name=name,
             tensor_type=t,

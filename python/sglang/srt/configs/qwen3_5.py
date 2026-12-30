@@ -1,5 +1,6 @@
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig, init_qwen3_vl_sub_configs
 
@@ -23,6 +24,9 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         # HF Qwen3.5 checkpoints may provide RoPE settings under rope_parameters.
         # Normalize it before parent init so downstream code sees the expected values.
         rope_parameters = kwargs.pop("rope_parameters", None)
+        if rope_parameters and not {"rope_type", "type"} & rope_parameters.keys():
+            # Named as transformers' own class does (a GGUF states no type).
+            rope_parameters = {**rope_parameters, "rope_type": "default"}
         if kwargs.get("rope_scaling") is None and rope_parameters is not None:
             kwargs["rope_scaling"] = rope_parameters
 
@@ -128,3 +132,18 @@ class Qwen3_5MoeConfig(Qwen3_5Config):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+
+
+def configure_qwen3_5_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "Qwen3_5ForCausalLMMTP"
+    model_config.hf_config.num_nextn_predict_layers = 1
+    model_config.hf_text_config.num_nextn_predict_layers = 1
+
+
+for _arch in (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForCausalLM",
+):
+    register_draft_model_config(_arch, configure_qwen3_5_draft)
