@@ -22,7 +22,9 @@ from sglang.srt.managers.scheduler_components.decode_turns import (
 )
 from sglang.srt.managers.scheduler_components.even_seating import (
     even_seating_refusal,
+    seat_chunk_sharers_refusal,
     set_even_seating,
+    set_seat_chunk_sharers,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
@@ -234,6 +236,9 @@ class SchedulerInternalStateController:
             "pp_even_seating": _UpdateHandler(
                 self._validate_even_seating, self._apply_even_seating
             ),
+            "pp_seat_chunk_sharers": _UpdateHandler(
+                self._validate_seat_chunk_sharers, self._apply_seat_chunk_sharers
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -350,6 +355,17 @@ class SchedulerInternalStateController:
     def _apply_even_seating(self, key: str, value: Any) -> None:
         # Scheduler state, not a server arg: keep it out of the override.
         set_even_seating(self.scheduler, bool(value))
+
+    def _validate_seat_chunk_sharers(self, key: str, value: Any) -> None:
+        if value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value}.")
+        refusal = seat_chunk_sharers_refusal(self.scheduler) if value else None
+        if refusal is not None:
+            raise UpdateRejected(f"Updating {key} is rejected: {refusal}.")
+
+    def _apply_seat_chunk_sharers(self, key: str, value: Any) -> None:
+        # Scheduler state, not a server arg: keep it out of the override.
+        set_seat_chunk_sharers(self.scheduler, bool(value))
 
     # ------------------------------------------------------------------ shared
 

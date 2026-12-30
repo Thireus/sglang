@@ -14,16 +14,23 @@ what the stages share by construction: which requests sit in which micro-batch,
 how many wait, the rounds. It never reads ``batch_is_full``, free memory or a
 clock. Each stage logs a digest of its decisions: equal lines mean equal
 decisions.
+
+A request between two chunks is handed its seat before the waiting ones, whatever
+chunk comes next. With --prefill-chunk-share-min-tokens that keeps a short prompt
+out of the chunks it could share: one that waits alone gets no seat until the long
+prompt is read. With SGLANG_PP_SEAT_CHUNK_SHARERS a chunk that cannot be the last
+one reserves no seat, and the waiting requests are handed theirs.
 """
 
 from __future__ import annotations
 
 import logging
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, List, Optional, Sequence
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.runtime_context import get_parallel
 
@@ -35,6 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 EVEN_SEATING_ENV = "SGLANG_PP_EVEN_SEATING"
+SEAT_CHUNK_SHARERS_ENV = "SGLANG_PP_SEAT_CHUNK_SHARERS"
 
 # A request refused its seat waits at most this many passes over the
 # micro-batches; the next round then admits as without the switch.
@@ -143,6 +151,54 @@ def set_even_seating(scheduler: Scheduler, enabled: bool) -> None:
         f"fewest ({EVEN_SEATING_ENV})"
     )
     scheduler.even_seating = EvenSeating()
+    set_seat_chunk_sharers(scheduler, envs.SGLANG_PP_SEAT_CHUNK_SHARERS.get())
+
+
+def seat_chunk_sharers_refusal(scheduler: Scheduler) -> Optional[str]:
+    """Why no waiting request can be seated beside a chunk here, or None."""
+    if scheduler.even_seating is None:
+        return f"it changes {EVEN_SEATING_ENV}, which is off"
+    if not scheduler.schedule_planner.shares_chunks:
+        return "without --prefill-chunk-share-min-tokens a chunk is not shared"
+    return None
+
+
+def set_seat_chunk_sharers(scheduler: Scheduler, enabled: bool) -> None:
+    """Switch the seats beside a chunk on or off, at launch or in a running engine.
+    Switching the even seating on again takes the launch's value."""
+    refusal = seat_chunk_sharers_refusal(scheduler) if enabled else None
+    if scheduler.even_seating is not None:
+        scheduler.even_seating.seat_chunk_sharers = enabled and refusal is None
+    if refusal is not None:
+        logger.warning(
+            f"Seats beside a chunk: off, {SEAT_CHUNK_SHARERS_ENV} ignored ({refusal})"
+        )
+    elif enabled:
+        logger.info(
+            "Seats beside a chunk: on, a chunk that is not a prompt's last one "
+            f"reserves no seat ({SEAT_CHUNK_SHARERS_ENV})"
+        )
+    else:
+        logger.info("Seats beside a chunk: off")
+
+
+def next_chunk_may_be_last(scheduler: Scheduler) -> bool:
+    """Whether the request between two chunks may end its prompt this round.
+
+    Memory and the requests that share the chunk only shorten it, so a prompt with
+    more than a whole chunk left cannot end. What is left of the prompt is the same
+    on every stage: the stages run the same chunks.
+    """
+    req = scheduler.chunked_req
+    chunk = scheduler.chunked_prefill_size
+    if (
+        chunk is None
+        or scheduler.dynamic_chunk_sizer is not None
+        # prefix_len is behind until the verdict of an external load.
+        or req.pp_linker_verdict_pending
+    ):
+        return True
+    return len(req.full_untruncated_fill_ids) - req.prefix_len <= chunk
 
 
 @dataclass(frozen=True)
@@ -158,6 +214,8 @@ class EvenSeating:
     """The decisions of one stage while the switch is on."""
 
     def __init__(self) -> None:
+        # SGLANG_PP_SEAT_CHUNK_SHARERS (set_seat_chunk_sharers).
+        self.seat_chunk_sharers = False
         self._round = 0
         # Whether this round refused a seat, and the rounds that did since the
         # last prefill was launched.
@@ -194,6 +252,11 @@ class EvenSeating:
             chunk_pending=chunk_pending,
             cap=scheduler.get_admission_cap(),
             hold=1 if delayer is None else delayer.min_free_slots,
+            chunk_needs_seat=(
+                not self.seat_chunk_sharers
+                or not chunk_pending
+                or next_chunk_may_be_last(scheduler)
+            ),
         )
 
     def decide(
@@ -205,11 +268,14 @@ class EvenSeating:
         chunk_pending: bool,
         cap: int,
         hold: int,
+        chunk_needs_seat: bool = True,
     ) -> Seating:
         """The seating of this round. Called once a round that may prefill.
 
         ``chunk_pending``: a request is between two chunks. It is handed its seat
         before the waiting ones, and needs it only if its last chunk is next.
+        ``chunk_needs_seat`` False: it is not, and the waiting ones are seated as if
+        nobody were between two chunks.
         """
         self._round += 1
         self._refused = False
@@ -231,6 +297,12 @@ class EvenSeating:
             self._refused = not (last_chunk if chunk_pending else seating.waiting)
             self._refused_in_a_row += self._refused
             self.num_refused += self._refused
+        if not chunk_needs_seat:
+            # The pass does not ask the admission hold while a chunk is pending.
+            held = counts[slot] > 0 and cap - counts[slot] < hold
+            seating = replace(
+                seating, waiting=0 if held else seats(counts, slot, waiting, cap, hold)
+            )
         self._note(slot, counts, waiting, chunk_pending, seating)
         return seating
 
