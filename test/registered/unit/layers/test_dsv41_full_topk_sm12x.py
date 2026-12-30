@@ -118,6 +118,7 @@ class TestSm12xPagedSchedule(CustomTestCase):
             page_size=256,
             token_to_kv_pool=SimpleNamespace(get_index_k_page_size=lambda ratio: 64),
             dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False),
+            low_ratio_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False),
             enable_deepseek_v4_fp4_indexer=fp4,
             full_topk_indexer=SimpleNamespace(use_deep_gemm_decode=deep_gemm_decode),
         )

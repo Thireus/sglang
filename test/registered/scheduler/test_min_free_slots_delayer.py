@@ -2,8 +2,10 @@ import itertools
 import unittest
 
 from sglang.srt.managers.min_free_slots_delayer import (
+    MAX_FITTING_HOLD_ROUNDS,
     MinFreeSlotsDelayer,
     read_pp_min_free_slots,
+    resolve_fitting_hold_rounds,
     resolve_min_free_slots,
     resolve_min_free_slots_rule,
 )
@@ -184,17 +186,50 @@ class TestReadPpMinFreeSlots(unittest.TestCase):
 class TestMinFreeSlotsDelayer(unittest.TestCase):
     def test_delays_below_threshold(self):
         delayer = MinFreeSlotsDelayer(min_free_slots=4)
-        self.assertTrue(delayer.should_delay(running_bs=100, num_allocatable_reqs=2))
+        self.assertTrue(
+            delayer.should_delay(
+                running_bs=100, num_allocatable_reqs=2, num_waiting_reqs=3
+            )
+        )
 
     def test_no_delay_at_or_above_threshold(self):
         delayer = MinFreeSlotsDelayer(min_free_slots=4)
-        self.assertFalse(delayer.should_delay(running_bs=100, num_allocatable_reqs=4))
-        self.assertFalse(delayer.should_delay(running_bs=100, num_allocatable_reqs=8))
+        self.assertFalse(
+            delayer.should_delay(
+                running_bs=100, num_allocatable_reqs=4, num_waiting_reqs=3
+            )
+        )
+        self.assertFalse(
+            delayer.should_delay(
+                running_bs=100, num_allocatable_reqs=8, num_waiting_reqs=3
+            )
+        )
+
+    def test_pipeline_holds_fitting_requests_until_the_slots_are_free(self):
+        for pp_rounds, held in ((-1, 50), (0, 0), (5, 5)):
+            delayer = MinFreeSlotsDelayer(
+                min_free_slots=4,
+                max_fitting_hold_rounds=resolve_fitting_hold_rounds(True, 3, pp_rounds),
+            )
+            rounds = 0
+            while rounds < 50 and delayer.should_delay(
+                running_bs=7, num_allocatable_reqs=2, num_waiting_reqs=1
+            ):
+                rounds += 1
+            self.assertEqual(rounds, held)
+        for dflash, pp in ((True, 1), (False, 3)):
+            self.assertEqual(
+                resolve_fitting_hold_rounds(dflash, pp, -1), MAX_FITTING_HOLD_ROUNDS
+            )
 
     def test_no_delay_when_idle(self):
         # Nothing running: no decode batch to protect, prefill at once.
         delayer = MinFreeSlotsDelayer(min_free_slots=4)
-        self.assertFalse(delayer.should_delay(running_bs=0, num_allocatable_reqs=0))
+        self.assertFalse(
+            delayer.should_delay(
+                running_bs=0, num_allocatable_reqs=0, num_waiting_reqs=3
+            )
+        )
 
 
 if __name__ == "__main__":

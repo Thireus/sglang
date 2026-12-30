@@ -241,7 +241,7 @@ class TestMoeProfileCount(CustomTestCase):
 class TestTuningContextReleasesTheWorkspace(CustomTestCase):
     """The tuning context asks for the release when its pass profiled the MoE."""
 
-    def _run_pass(self, profile, loaded=True):
+    def _run_pass(self, profile, loaded=True, managed=False):
         stats = SimpleNamespace(tuned_op_successful_configs={GEMM1: 16, GEMM2: 16})
         tuner = SimpleNamespace(stats=stats, load_configs=Mock(), save_configs=Mock())
         modules = {
@@ -269,10 +269,11 @@ class TestTuningContextReleasesTheWorkspace(CustomTestCase):
             patch.multiple(
                 autotune,
                 flashinfer_autotune_cache_path=lambda _: Path(directory) / "rank.json",
-                # Upstream's managed store serves SM90 and SM100 on one rank; every
-                # other launch, this estate's included, tunes with the JSON cache,
-                # where the release sits. The skip-ops helper takes no runner now.
-                uses_flashinfer_managed_autotune_cache=lambda: False,
+                # The managed store serves SM12x too since upstream's #58848; elastic
+                # EP keeps the JSON cache. The release sits behind both.
+                _process_managed_cache_root=lambda _: (
+                    Path(directory) if managed else None
+                ),
                 get_flashinfer_autotune_skip_ops=lambda: set(),
                 get_exec=lambda: SimpleNamespace(
                     moe=SimpleNamespace(moe_runner_backend="flashinfer_mxfp4")
@@ -297,8 +298,9 @@ class TestTuningContextReleasesTheWorkspace(CustomTestCase):
                     stats.tuned_op_successful_configs[op] = (
                         stats.tuned_op_successful_configs.get(op, 0) + buckets
                     )
-            # The tactics are saved before the workspace goes.
-            tuner.save_configs.assert_called_once()
+            # The tactics are saved before the workspace goes (the managed store
+            # writes each winner itself).
+            self.assertEqual(tuner.save_configs.call_count, 0 if managed else 1)
         self.assertIs(sys.modules[cutlass.__name__], cutlass)
         if not loaded:
             release.assert_not_called()
@@ -307,10 +309,14 @@ class TestTuningContextReleasesTheWorkspace(CustomTestCase):
         return release.call_args.kwargs["profiled"]
 
     def test_a_pass_that_profiled_the_moe(self):
-        self.assertTrue(self._run_pass({GEMM1: 16, GEMM2: 16}))
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                self.assertTrue(self._run_pass({GEMM1: 16, GEMM2: 16}, managed=managed))
 
     def test_a_pass_served_from_the_cache(self):
-        self.assertFalse(self._run_pass({}))
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                self.assertFalse(self._run_pass({}, managed=managed))
 
     def test_a_pass_that_profiled_another_operation_only(self):
         self.assertFalse(self._run_pass({"flashinfer::mm_mxfp8": 12}))

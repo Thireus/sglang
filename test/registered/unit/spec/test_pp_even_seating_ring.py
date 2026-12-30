@@ -123,7 +123,7 @@ def run_ring(
     def init(self):
         real_init(self)
         self.even_seating = None
-        self.min_free_slots_delayer = MinFreeSlotsDelayer(HOLD)
+        self.min_free_slots_delayer = MinFreeSlotsDelayer(HOLD, None)
         self.batches = []
         # A skipped output's done event waits on a side stream of its own.
         self.device_module.Stream = lambda: SimpleNamespace(
@@ -150,7 +150,9 @@ def run_ring(
         size = running_batch.batch_size()
         if chunked is None:
             if self.min_free_slots_delayer.should_delay(
-                running_bs=size, num_allocatable_reqs=CAP - size
+                running_bs=size,
+                num_allocatable_reqs=CAP - size,
+                num_waiting_reqs=len(self.waiting),
             ):
                 return None
         elif len(chunked.prompt) - chunked.prompt_done <= CHUNK:

@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

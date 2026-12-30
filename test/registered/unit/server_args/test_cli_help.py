@@ -22,7 +22,7 @@ class TestCliHelp(CustomTestCase):
         text = " ".join(parser.format_help().split())
 
         self.assertIn("--mm-attention-backend", text)
-        self.assertIn("at least 5% faster back to back", text)
+        self.assertIn("at least 5 percent faster back to back", text)
 
 
 if __name__ == "__main__":

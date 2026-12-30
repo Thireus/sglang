@@ -169,7 +169,7 @@ def _kernels_take_flashinfer_tactics(
         resolve_mxfp8_dense_gemm_backend,
     )
 
-    if model_quantization == "mxfp8" or model_quantization == "minimax_m3_nvfp4":
+    if model_quantization in ("mxfp8", "minimax_m3_nvfp4", "mistral5_mx"):
         fp8_gemm_needs_autotune = resolve_mxfp8_dense_gemm_backend().is_flashinfer()
     elif model_quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
         fp8_gemm_needs_autotune = flashinfer_per_tensor_fp8_supported()
@@ -221,9 +221,21 @@ def flashinfer_tactics_cache_for_persistence(
     """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
     None without persistence or tuned kernels."""
     mr = model_runner
-    if not get_foundry_adapter().enabled or not should_run_flashinfer_autotune(
+    foundry = get_foundry_adapter()
+    if not foundry.enabled or not should_run_flashinfer_autotune(
         mr, for_speculative_draft=mr.is_draft_worker
     ):
+        return None
+    if foundry.mode == "save" and not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # SAVE never tunes: it captures with tactics an earlier start stored, and
+        # with reuse off every start has a store of its own. LOAD restores graphs
+        # that already hold their kernels, so it stays as it is.
+        foundry.deactivate(
+            step="FlashInfer tactics",
+            reason="SAVE needs the FlashInfer tactics an earlier start stored, and "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 gives every start a fresh store; "
+            "set SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+        )
         return None
     root = _process_managed_cache_root(mr)
     return str(flashinfer_autotune_cache_path(mr) if root is None else root)
@@ -294,8 +306,9 @@ def _rank_key() -> str:
 
 
 # FlashInfer's managed store is selected only where its lifecycle was validated
-# end to end: SM90 and SM100-family GPUs.
-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
+# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:
@@ -583,6 +596,25 @@ def _moe_profile_count(tuner) -> int:
     return sum(count for op, count in tuned.items() if "fused_moe" in op)
 
 
+def _release_moe_profile_workspace(tuner, profiled_before: int) -> None:
+    """Hand the MoE profiler's workspace back after a tuning pass, whichever store
+    the pass tuned into; ``profiled_before`` is ``_moe_profile_count`` at its start."""
+    # Profiling leaves its workspace on the MoE runner; a pass that found
+    # every MoE tactic in the cache has none. The CUTLASS MoE module is
+    # loaded by the first model that uses it: without it no call was noted.
+    # Still on the forward stream: the caller leaves it after this returns.
+    cutlass_moe = sys.modules.get("sglang.srt.layers.moe.moe_runner.flashinfer_cutlass")
+    if cutlass_moe is not None:
+        released = cutlass_moe.release_flashinfer_cutlass_profile_workspace(
+            profiled=_moe_profile_count(tuner) != profiled_before
+        )
+        if released:
+            logger.info(
+                "FlashInfer MoE profiler workspace released (%d runner).",
+                released,
+            )
+
+
 @contextlib.contextmanager
 def _profile_captures_on_current_stream():
     """Profiles captured while tuning use the current stream, not a pool stream.
@@ -684,6 +716,10 @@ def _managed_cache_autotune(root: Path):
             "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
             root,
         )
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    profiled_before = _moe_profile_count(tuner)
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
@@ -693,6 +729,7 @@ def _managed_cache_autotune(root: Path):
         ),
     ):
         yield
+    _release_moe_profile_workspace(tuner, profiled_before)
 
 
 @contextlib.contextmanager
@@ -750,20 +787,7 @@ def _json_cache_autotune(model_runner: ModelRunner):
         yield
     if reuse_cache:
         tuner.save_configs(str(autotune_cache))
-    # Profiling leaves its workspace on the MoE runner; a pass that found
-    # every MoE tactic in the cache has none. The CUTLASS MoE module is
-    # loaded by the first model that uses it: without it no call was noted.
-    # Still on the forward stream: the caller leaves it after this returns.
-    cutlass_moe = sys.modules.get("sglang.srt.layers.moe.moe_runner.flashinfer_cutlass")
-    if cutlass_moe is not None:
-        released = cutlass_moe.release_flashinfer_cutlass_profile_workspace(
-            profiled=_moe_profile_count(tuner) != profiled_before
-        )
-        if released:
-            logger.info(
-                "FlashInfer MoE profiler workspace released (%d runner).",
-                released,
-            )
+    _release_moe_profile_workspace(tuner, profiled_before)
 
 
 def _post_capture_kv_view_ctx(model_runner: ModelRunner):

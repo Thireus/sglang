@@ -48,6 +48,7 @@ def _scheduler(spec_algorithm=None):
     scheduler.spec_algorithm = spec_algorithm or SimpleNamespace(
         is_dflash_family=lambda: False,
         is_uno=lambda: False,
+        is_clover=lambda: False,
         is_none=lambda: True,
         # upstream: the block-verify admission check reads this
         uses_block_verify=lambda: False,

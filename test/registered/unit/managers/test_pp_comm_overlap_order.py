@@ -116,6 +116,7 @@ class _Stage(SchedulerPPMixin):
         return self.device_module.stream(self.forward_stream)
 
     _apply_war_barrier = Scheduler._apply_war_barrier
+    _fwd_to_sched_event = None
 
 
 def _stage(overlap=True, last=False):

@@ -193,6 +193,7 @@ class DynamicChunkSizer:
                 self.tree_cache,
                 self.model_config,
                 self.spec_algorithm,
+                device=self.device,
             )
 
             current_seq_len = req.extend_end

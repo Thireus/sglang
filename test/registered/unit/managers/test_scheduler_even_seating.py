@@ -261,7 +261,7 @@ class _PassCase(CustomTestCase):
             ],
         )
         if chunked is None:
-            s.get_prefill_adder_class = lambda: chunked_cap._AdmitAdder
+            s._create_prefill_adder = lambda **kwargs: chunked_cap._AdmitAdder()
         s.enable_unified_cache_external_linker = False
         s.req_to_token_pool = SimpleNamespace(available_size=lambda: 64)
         s.min_free_slots_delayer = MinFreeSlotsDelayer(hold) if hold else None
