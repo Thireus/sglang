@@ -335,6 +335,7 @@ from sglang.srt.managers.scheduler_components.even_seating import (
     EvenSeating,
     Seating,
     set_even_seating,
+    set_seat_chunk_sharers,
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
@@ -832,6 +833,8 @@ class Scheduler(
         self.init_priority_preemption()
         if envs.SGLANG_PP_EVEN_SEATING.get():
             set_even_seating(self, True)
+        elif envs.SGLANG_PP_SEAT_CHUNK_SHARERS.get():
+            set_seat_chunk_sharers(self, True)  # says why it is ignored
         self.init_decode_token_estimator()
 
         # Init watchdog, memory saver, input blocker and recv skipper

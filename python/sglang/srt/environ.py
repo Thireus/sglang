@@ -799,6 +799,12 @@ class Envs:
     # Not exercised: HiSparse, LoRA, dynamic chunking, the unified cache's
     # external linker.
     SGLANG_PP_EVEN_SEATING = EnvBool(False)
+    # With the even seating and --prefill-chunk-share-min-tokens: while a long prompt
+    # is read, a chunk that cannot be its last one reserves no seat, so a short prompt
+    # that waits alone shares it instead of waiting for the whole read. A micro-batch
+    # under the admission hold still takes nobody. /set_internal_state flips it
+    # (pp_seat_chunk_sharers).
+    SGLANG_PP_SEAT_CHUNK_SHARERS = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 

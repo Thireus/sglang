@@ -562,6 +562,11 @@ class SchedulePlanner:
     def needs_consensus_clock(self) -> bool:
         return self.ranker.uses_consensus_clock
 
+    @property
+    def shares_chunks(self) -> bool:
+        """Whether waiting requests may join the chunk of a resumed request."""
+        return self.ranker.ranks_by_prefill_work or bool(self._chunk_share_min_tokens)
+
     def plan_chunked_req(
         self,
         chunked_req: Req,
@@ -578,7 +583,7 @@ class SchedulePlanner:
         ``allows(req, rem_chunk_tokens)`` join before expanding."""
         if self._forced_skip.skips():
             return 0, None
-        if not self.ranker.ranks_by_prefill_work and not self._chunk_share_min_tokens:
+        if not self.shares_chunks:
             return budget, None
         candidates = list(waiting_queue)
         if not candidates:
