@@ -14,13 +14,13 @@ with and without the decode pack's alignment from the route split, folded and pl
   IQ1_KT; IQ3_KS + Q4_0; IQ2_S after IQ3_KS), also when a group has no route;
 * one CUDA graph captured and replayed on new inputs gives the eager output;
 * the 16-route MMQ's activations in two layouts in one call (Q4_K and Q5_K share the
-  layout with the block sums, IQ4_KS has the other), and the kernel's refusal of a
+  layout with the block sums, Q4_0 has the other), and the kernel's refusal of a
   shared scratch whose layout is not its type's.
 
 TestColdCallCasesGPU adds the cases each docstring names: the call's buffers filled with
 NaN before it runs, the default prefill plan (staged kernel, compact rows), two block
-sizes in one call, a multi-route and a single-route group with the route split's
-alignment, graph replays at the decode batch sizes a server captures, IQ3_K and a group
+sizes in one call, a staged and a wide-block group on one alignment, a multi-route and a
+single-route group with the route split's alignment, graph replays at the decode batch sizes a server captures, IQ3_K and a group
 of two types, the multi-route kernel with an expert range and the fused SwiGLU-Q8's rows,
 and the multi-route template at a width off 256 values.
 
@@ -66,7 +66,8 @@ register_cuda_ci(est_time=300, stage="nightly", runner_config="1-gpu-large")
 
 HIDDEN, INTER, TOP_K = 5120, 2304, 6
 LIMIT = 10.0
-Q4_0, Q4_K, Q5_K, IQ2_S, IQ3_K, IQ4_KS = 2, 12, 13, 22, 138, 144
+Q4_0, Q4_K, Q5_K, IQ2_S, Q6_0, IQ3_K = 2, 12, 13, 22, 133, 138
+IQ4_KS, IQ2_KS, Q8_KV = 144, 145, 151
 IQ2_KT, IQ3_KS, IQ1_KT = 153, 156, 158
 TOKENS = (1, 6, 18, 54, 150, 2048)
 # ggml type -> (row header bytes, values a block, bytes a block, offsets of a block's half scales)
@@ -75,8 +76,10 @@ LAYOUT = {
     Q4_K: (0, 256, 144, (0, 2)),
     Q5_K: (0, 256, 176, (0, 2)),
     IQ2_S: (0, 256, 82, (0,)),
+    Q6_0: (0, 32, 26, (0,)),
     IQ3_K: (0, 256, 110, (0,)),
-    IQ4_KS: (4, 256, 136, ()),
+    IQ2_KS: (2, 256, 70, ()),
+    Q8_KV: (8, 256, 256, ()),
     IQ3_KS: (2, 256, 102, ()),
     IQ2_KT: (4, 256, 68, ()),
     IQ1_KT: (4, 256, 56, ()),
@@ -99,7 +102,7 @@ def packed_rows(qtype, shape, k, gen):
         u = torch.rand(count, generator=gen, device="cuda")
         return torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
 
-    if meta == 4:
+    if meta >= 4:
         flat[:, 0:4] = scales(n, 1e-5, 1e-4).float().view(torch.uint8).view(n, 4)
     elif meta == 2:
         flat[:, 0:2] = scales(n, 1e-4, 1e-3).half().view(torch.uint8).view(n, 2)
@@ -287,14 +290,14 @@ class TestColdCallGPU(CustomTestCase):
 
     def test_two_activation_layouts(self):
         layer = self._check(
-            (("q4k", Q4_K, 8), ("iq4ks", IQ4_KS, 6), ("q5k", Q5_K, 6)),
+            (("q4k", Q4_K, 8), ("q40", Q4_0, 6), ("q5k", Q5_K, 6)),
             tokens_list=(65, 150, 2048),
         )
         for tokens in (65, 150, 2048):
             plans = hc.select_cold_group_paths(tokens, layer.groups)
             self.assertEqual([p for p, _ in plans], ["mmq", "mmq", "mmq"])
         self.assertEqual(
-            [mmq_op.gguf_moe_mmq_layout(t) for t in (Q4_K, IQ4_KS, Q5_K)],
+            [mmq_op.gguf_moe_mmq_layout(t) for t in (Q4_K, Q4_0, Q5_K)],
             ["ds4", "d4", "ds4"],
         )
 
@@ -454,10 +457,13 @@ class TestColdCallCasesGPU(TestColdCallGPU):
     test_expert_range = test_graph_replay = None
 
     POISON_SPECS = (
-        (("iq2s", IQ2_S, 10), ("iq3ks", IQ3_KS, 6), ("iq4ks", IQ4_KS, 6)),
+        # Q4_K: the vector kernel beside the multi-route one, the 16-route MMQ beside
+        # the staged kernel
+        (("iq2s", IQ2_S, 10), ("iq3ks", IQ3_KS, 6), ("q4k", Q4_K, 6)),
         (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
     )
-    GRAPH_SPECS = ((("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8), ("iq4ks", IQ4_KS, 6)),)
+    # IQ2_KS: the ik types' vector kernel at every decode size
+    GRAPH_SPECS = ((("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8), ("iq2ks", IQ2_KS, 6)),)
     PREFILL_SPECS = (
         (("iq2s", IQ2_S, 12), ("iq3ks", IQ3_KS, 8)),
         (("iq3ks", IQ3_KS, 8), ("iq2kt", IQ2_KT, 8)),
@@ -549,20 +555,34 @@ class TestColdCallCasesGPU(TestColdCallGPU):
 
     def test_two_block_sizes_in_one_call(self):
         """Two alignments of different block sizes in one call: IQ2_S on the staged
-        kernel at 64 routes a block, IQ4_KS on the 16-route MMQ."""
+        kernel at 64 routes a block, Q4_K on the 16-route MMQ."""
         layer = self._check(
-            (("iq2s", IQ2_S, 12), ("iq4ks", IQ4_KS, 8)), tokens_list=(65, 150, 2048)
+            (("iq2s", IQ2_S, 12), ("q4k", Q4_K, 8)), tokens_list=(65, 150, 2048)
         )
         for tokens in (65, 150, 2048):
             (p0, b0), (p1, b1) = hc.select_cold_group_paths(tokens, layer.groups)
             self.assertEqual((p0, b0, p1), ("staged", 64, "mmq"))
             self.assertNotEqual(b1, b0)
 
+    def test_staged_and_wide_groups_on_one_alignment(self):
+        """The staged and the wide-block kernel in one call, on the one alignment of
+        their 64 routes a block: IQ2_S beside Q6_0 and Q8_KV, which are off the staged
+        table."""
+        layer = self._check(
+            (("iq2s", IQ2_S, 8), ("q60", Q6_0, 6), ("q8kv", Q8_KV, 6)),
+            tokens_list=(6, 65, 150, 2048),
+        )
+        for tokens in (65, 150, 2048):
+            self.assertEqual(
+                hc.select_cold_group_paths(tokens, layer.groups),
+                (("staged", 64), ("wide", 64), ("wide", 64)),
+            )
+
     def test_multi_and_single_route_groups_aligned_by_the_split(self):
         """A multi-route group and a single-route group in one layer with the route
-        split's alignment (IQ4_KS is not in the multi-route table)."""
+        split's alignment (IQ2_KS is not in the multi-route table)."""
         layer = self._check(
-            (("iq2s", IQ2_S, 10), ("iq4ks", IQ4_KS, 8)), tokens_list=(3, 6, 18, 54)
+            (("iq2s", IQ2_S, 10), ("iq2ks", IQ2_KS, 8)), tokens_list=(3, 6, 18, 54)
         )
         for tokens in (3, 6, 18, 54):
             self.assertEqual(
@@ -708,6 +728,7 @@ class TestColdCallOneLaunchGPU(TestColdCallCasesGPU):
     for."""
 
     test_two_block_sizes_in_one_call = None
+    test_staged_and_wide_groups_on_one_alignment = None
     test_multi_and_single_route_groups_aligned_by_the_split = None
     test_iq3_k_and_a_group_of_two_types = None
     test_multi_route_range_with_the_fused_q8_rows = None
