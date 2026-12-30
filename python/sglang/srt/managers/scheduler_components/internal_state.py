@@ -16,6 +16,10 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReq,
     SetInternalStateReqOutput,
 )
+from sglang.srt.managers.scheduler_components.decode_turns import (
+    decode_turns_update_refusal,
+    set_decode_turns,
+)
 from sglang.srt.managers.scheduler_components.even_seating import (
     even_seating_refusal,
     set_even_seating,
@@ -226,6 +230,9 @@ class SchedulerInternalStateController:
             "max_running_requests_cap": _UpdateHandler(
                 self._validate_max_running_requests_cap, _override, accepts_none=True
             ),
+            "prefill_decode_turn_tokens": _UpdateHandler(
+                self._validate_decode_turn_tokens, self._apply_decode_turn_tokens
+            ),
             "speculative_accept_threshold_single": _UpdateHandler(
                 self._validate_accept_threshold, self._apply_accept_threshold
             ),
@@ -275,6 +282,15 @@ class SchedulerInternalStateController:
                 f"Updating {key} to {value} is rejected because it is out of "
                 f"the valid range [1, {upper}]."
             )
+
+    def _validate_decode_turn_tokens(self, key: str, value: Any) -> None:
+        refusal = decode_turns_update_refusal(self.scheduler, value)
+        if refusal is not None:
+            raise UpdateRejected(f"Updating {key} is rejected: {refusal}.")
+
+    def _apply_decode_turn_tokens(self, key: str, value: Any) -> None:
+        # Scheduler state, not a server arg: keep it out of the override.
+        set_decode_turns(self.scheduler, value)
 
     def _validate_accept_threshold(self, key: str, value: Any) -> None:
         from sglang.srt.sampling.watermarking.runtime import (
