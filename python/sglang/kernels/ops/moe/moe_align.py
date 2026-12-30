@@ -103,7 +103,10 @@ def moe_align_prepare(
     )
     if select_single_cta_threads(1, num_buckets, device_index=device_index) is not None:
         _jit_moe_align_module(*options, single_cta=True)
-    _jit_moe_align_module(*options)
+    # Spelled as moe_align_block_size spells it: cache_once keys on the arguments as
+    # given, and another spelling loads the module a second time at the first forward.
+    ignore_invalid_expert = False
+    _jit_moe_align_module(*options, ignore_invalid_expert)
 
 
 def moe_align_single_cta(
