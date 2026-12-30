@@ -29,6 +29,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import hotcold as hc
 from sglang.srt.model_loader.fitq import FITQ_2BIT, FITQ_TYPES
+from sglang.srt.model_loader.fitq_codes import FITQ_CODES
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +375,8 @@ class _Call:
 
 
 def _plan(tokens: int, top_k: int, kernel: Optional[str]) -> Tuple[str, int]:
-    """(path, block) of the 2-bit group, alone in its layer or in a loop over groups."""
+    """(path, block) of a FITQ group, the same for every code, alone in its layer or in a
+    loop over groups."""
     path, block = hc._group_path(tokens, FITQ_2BIT, FITQ_2BIT, kernel)
     if path == "vec" and tokens * top_k > hc.VEC_MAX_ROWS:
         # past the one-route kernel's grid: the same rows from the multi-route one
@@ -399,9 +401,15 @@ def fitq_cold_moe(
     rows_only: bool = False,
 ) -> torch.Tensor:
     """``cold_moe`` (one group) or ``cold_moe_groups``' one call (``plans``:
-    select_cold_group_paths) for a layer with a group of the 2-bit code; the arguments
-    are theirs. Nothing is read on the host unless the imatrix collector asks for it, so
-    the call can be captured in a CUDA graph."""
+    select_cold_group_paths) for a layer with a group of the 2-bit code, or with groups in
+    codes of FITQ 2.0 (hotcold_fitq_codes.py makes that call); the arguments are theirs.
+    Nothing is read on the host unless the imatrix collector asks for it, so the call can
+    be captured in a CUDA graph."""
+    call_of = _Call
+    if any(g.w13_type in FITQ_CODES for g in groups):
+        from sglang.srt.layers.quantization.hotcold_fitq_codes import CodesCall
+
+        call_of = CodesCall
     if x.dtype != torch.bfloat16:
         raise ValueError(f"FITQ cold experts take bf16 activations, got {x.dtype}")
     tokens, top_k = cold_ids.shape
@@ -415,18 +423,27 @@ def fitq_cold_moe(
     ids = ids.contiguous()
     if plans is None:
         plans = (_plan(tokens, top_k, kernel),)
-    call = _Call(x.contiguous(), groups, weights, ids, plans, swiglu_limit, aligned)
+    call = call_of(x.contiguous(), groups, weights, ids, plans, swiglu_limit, aligned)
     call.collector, call.layer_id = collector, layer_id
     run = call.decode if call.path in ("vec", "vecm") else call.prompt
     return run(topk_weights, fold_into, rows_only)
 
 
 def build_kernels(
-    groups: Sequence, shapes: Tuple[int, int], swiglu_limit: Optional[float]
+    groups: Sequence,
+    shapes: Tuple[int, int],
+    swiglu_limit: Optional[float],
+    weights: Sequence = (),
 ) -> None:
     """At load: every module the 2-bit group's part of a call runs, and the launches it
     shares with the other groups, at every token count that changes the answer.
-    ``shapes``: the output rows of an expert's gate/up and down projections."""
+    ``shapes``: the output rows of an expert's gate/up and down projections; ``weights``:
+    each group's (w13, w2), which a layer with a code of FITQ 2.0 has to give."""
+    if any(g.w13_type in FITQ_CODES for g in groups):
+        from sglang.srt.layers.quantization import hotcold_fitq_codes
+
+        hotcold_fitq_codes.build_kernels(groups, shapes, swiglu_limit, weights)
+        return
     from sglang.kernels.ops.moe import fitq_moe as op
     from sglang.kernels.ops.moe.gguf_moe_mmq_staged import (
         _jit_gguf_moe_mmq_staged_fused_module,

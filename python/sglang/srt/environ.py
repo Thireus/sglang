@@ -2695,6 +2695,9 @@ class Envs:
     # quantisation, and only for the rows of the cold routes (two launches over
     # every route's row become one over the cold rows). Not with the imatrix
     # collector, nor in a layer without a SwiGLU limit.
+    # DECODE_SPLIT_ROWS: a layer with cold experts in FITQ 2.0's codes: the split's
+    # launch also makes the activations their gate/up projection reads (the rotated
+    # rows and the other cold types' Q8_1 rows), on a decode batch: one launch fewer.
     # DECODE_SUM_FOLD: on the vector kernels' paths one kernel applies the route
     # weights, sums over top-k and adds the sum into the hot tier's output, in the
     # rounding and order of the three launches it replaces (the weighted value
@@ -2711,6 +2714,7 @@ class Envs:
     # fewer a call (the two fills and that projection's quantisation).
     SGLANG_HOTCOLD_SPLIT_KERNEL = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_ALIGN = EnvBool(True)
+    SGLANG_HOTCOLD_DECODE_SPLIT_ROWS = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SWIGLU_Q8 = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_SUM_FOLD = EnvBool(True)
     SGLANG_HOTCOLD_DECODE_VEC_PACK = EnvBool(True)
