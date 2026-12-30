@@ -506,7 +506,7 @@ def build_kernels(
                 )
 
                 _jit_gguf_moe_cold_rows_module()
-                _jit_gguf_moe_cold_sum_module(torch.bfloat16, 6)
+                _jit_gguf_moe_cold_sum_module(torch.bfloat16, 6, False, False)
     if envs.SGLANG_HOTCOLD_SPLIT_KERNEL.get():
         from sglang.kernels.ops.moe.gguf_moe_split import _jit_gguf_moe_split_module
 
