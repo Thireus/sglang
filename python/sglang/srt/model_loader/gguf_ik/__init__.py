@@ -9,6 +9,7 @@
   row groups that are not repacks, regrouped into self-contained rows.
 * ``nt`` - ``with_exact_columns``: the rows of IQ4_NT / IQ3_NT with their
   exact-column companions appended.
+* ``tq`` - the Gyro trellis types: the renumbering of their files' type ids.
 
 ``served_type`` / ``served_tensor`` are what the GGUF model loader calls: a
 classic tensor passes through untouched, a repack is restored to its base
