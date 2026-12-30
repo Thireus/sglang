@@ -88,6 +88,8 @@ class TestFlashinferEnvironmentKey(CustomTestCase):
                     moe=SimpleNamespace(moe_runner_backend="flashinfer_mxfp4")
                 ),
                 get_parallel=lambda: parallel,
+                # upstream #62647: a prefill or decode server has a key of its own
+                get_disagg=lambda: SimpleNamespace(disaggregation_mode="null"),
                 # no runner argument since upstream's managed tactic store
                 get_flashinfer_autotune_skip_ops=lambda: set(),
                 # upstream #55787: the served model's quantization method, per model scope

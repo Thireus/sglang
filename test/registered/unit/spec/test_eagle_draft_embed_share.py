@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.environ import envs
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -22,24 +22,26 @@ def _run(replicate: bool) -> list:
     """The order of the draft worker's calls from the end of ``__init__`` through
     ``alloc_memory_pool``."""
     calls = []
-    worker = EagleDraftWorker.__new__(EagleDraftWorker)
-    worker.draft_worker = MagicMock()
-    worker.draft_worker.alloc_memory_pool.side_effect = lambda **_: calls.append(
-        "draft_pool"
-    )
+    worker = EAGLEWorkerV2.__new__(EAGLEWorkerV2)
     # alloc_memory_pool checks the draft pool's branch tail copy, a no-op at topk 1
-    worker.draft_runner = worker.draft_worker.model_runner
+    worker.draft_runner = MagicMock()
+    worker.speculative_algorithm = None
     worker.topk = 1
     with (
         envs.SGLANG_ENABLE_EMBED_REPLICATION.override(replicate),
-        patch.object(
-            EagleDraftWorker, "init_token_map", lambda self: calls.append("token_map")
+        patch(
+            "sglang.srt.speculative.eagle_worker_v2.init_draft_token_map",
+            lambda algorithm: calls.append("token_map"),
+        ),
+        patch(
+            "sglang.srt.speculative.eagle_worker_v2.alloc_draft_runner_memory_pool",
+            lambda runner, **_: calls.append("draft_pool"),
         ),
         patch.object(
-            EagleDraftWorker, "init_lm_head", lambda self: calls.append("lm_head")
+            EAGLEWorkerV2, "init_lm_head", lambda self: calls.append("lm_head")
         ),
         patch.object(
-            EagleDraftWorker, "_init_draft_probs_vocab_scatter", lambda self: None
+            EAGLEWorkerV2, "_init_draft_probs_vocab_scatter", lambda self: None
         ),
         patch(
             "sglang.srt.speculative.eagle_worker_v2.get_spec",
@@ -72,14 +74,23 @@ class TestEagleDraftEmbedShare(CustomTestCase):
         # The tests above call the early share directly, since running __init__ needs
         # a GPU and a model. This guards the call site: __init__ must still make the
         # call, once, after the draft model is built. Its exact position is free.
-        tree = ast.parse(textwrap.dedent(inspect.getsource(EagleDraftWorker.__init__)))
-        body = [ast.unparse(stmt) for stmt in tree.body[0].body]
+        tree = ast.parse(textwrap.dedent(inspect.getsource(EAGLEWorkerV2.__init__)))
+        # the draft is built inside the branch of the stage that hosts it
+        order = sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.stmt)),
+            key=lambda n: n.lineno,
+        )
+        body = [ast.unparse(n) for n in order]
         share = [
             i
             for i, s in enumerate(body)
             if s == "self._maybe_share_embed_before_pool_sizing()"
         ]
-        runner = [i for i, s in enumerate(body) if s.startswith("self.draft_runner =")]
+        runner = [
+            i
+            for i, s in enumerate(body)
+            if s.startswith("self.draft_runner = build_draft_model_runner(")
+        ]
         self.assertEqual(len(share), 1, "__init__ must call the early share once")
         self.assertEqual(len(runner), 1, "__init__ must set self.draft_runner once")
         self.assertGreater(share[0], runner[0])

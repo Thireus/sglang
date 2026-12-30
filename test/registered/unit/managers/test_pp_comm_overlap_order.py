@@ -342,7 +342,7 @@ def _split_stage(overlap=True, reads_end_early=False):
         send_output_work=[],
         pp_outputs=None,
         _war_barrier_enabled=True,
-        model_worker=SimpleNamespace(last_shared_read_runner=runner),
+        active_worker=SimpleNamespace(last_shared_read_runner=runner),
         _pp_dspark_run_batch_begin=begin,
         _pp_dspark_run_batch_finish=finish,
         _pp_prepare_tensor_dict=lambda result, cur_batch: {

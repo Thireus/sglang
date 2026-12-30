@@ -94,8 +94,16 @@ class TestPoolAt141412(CustomTestCase):
                 sliding_window_size=128,
                 page_size=256,
                 spec_algorithm=algorithm,
-                spec_aux_config=SimpleNamespace(
-                    dflash_draft_num_layers=40, dspark_num_stages=3
+                # upstream #62390 sizes a draft from its live runner; only the stage
+                # that drafts holds one
+                draft_runners=(
+                    (
+                        SimpleNamespace(
+                            layer_info=SimpleNamespace(num_effective_layers=3)
+                        ),
+                    )
+                    if spec is not None and (rank == 2 or not relay)
+                    else ()
                 ),
             )
             with envs.SGLANG_ENABLE_PP_SPEC.override(relay):

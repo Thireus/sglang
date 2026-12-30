@@ -181,7 +181,7 @@ def _stage(batch: _Batch, *, last: bool) -> SimpleNamespace:
         _forward_isolation=isolation,
         _pp_round_trace=None,
         tp_worker=target,
-        model_worker=SimpleNamespace(pp_last_stage=_Round()),
+        spec_worker=SimpleNamespace(pp_last_stage=_Round()),
         update_cache_from_scheduler=lambda batch, result: None,
     )
 

@@ -67,8 +67,12 @@ class TestPipelineBudget(CustomTestCase):
             sliding_window_size=128,
             page_size=256,
             spec_algorithm=algorithm,
-            spec_aux_config=SimpleNamespace(
-                dflash_draft_num_layers=40, dspark_num_stages=3
+            # upstream #62390 sizes a draft from its live runner; only the stage
+            # that drafts holds one
+            draft_runners=(
+                (SimpleNamespace(layer_info=SimpleNamespace(num_effective_layers=3)),)
+                if spec is not None and (rank == 2 or not relay)
+                else ()
             ),
         )
         with envs.SGLANG_ENABLE_PP_SPEC.override(relay):
@@ -98,7 +102,7 @@ class TestPipelineBudget(CustomTestCase):
 
     def test_flag_off_keeps_the_stock_inflation(self):
         planner = self._planner(rank=1, relay=False)
-        self.assertEqual(planner._spec_infl, (13 + 1) / 13)
+        self.assertEqual(planner._spec_infl, (13 + 3) / 13)
 
     def test_the_pool_cap_fits_at_fraction_955(self):
         """The pool rule's one budget for all stages, at the chosen row (GPU 0 binds, at

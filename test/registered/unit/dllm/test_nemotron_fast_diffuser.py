@@ -651,6 +651,8 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             req.set_finish_with_abort("Insufficient KV capacity")
 
                     sched_stub = SimpleNamespace(
+                        # no steering alpha on these requests (glp_alpha.py)
+                        _glp_alpha_refusal=noop,
                         enable_session_radix_cache=False,
                         session_controller={"s-sched": sched_session},
                         tokenizer=None,

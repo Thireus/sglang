@@ -401,7 +401,9 @@ class TestPPDsparkVerifySampling(CustomTestCase):
             positions_2d=batch.seq_lens[:, None] + torch.arange(WIDTH)
         )
         executor.run_non_compact = lambda **kw: TargetVerifyResult(
-            logits_output=_logits_output(logits_box[0]), can_run_cuda_graph=False
+            logits_output=_logits_output(logits_box[0]),
+            can_run_cuda_graph=False,
+            expert_distribution_metrics=None,
         )
         executor.commit_hidden = lambda **kw: None
         return stage, engram
