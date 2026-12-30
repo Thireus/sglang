@@ -1317,7 +1317,7 @@ class SchedulerPPMixin:
                     split_round=self._pp_dspark_split_round,
                 ),
             )
-            last_stage = getattr(self.model_worker, "pp_last_stage", None)
+            last_stage = getattr(self.spec_worker, "pp_last_stage", None)
             if last_stage is not None:
                 last_stage.trace = self._pp_round_trace
         self._pp_prefill_result_async_d2h = (

@@ -178,7 +178,7 @@ def _run_last_stage(
     decoding_requests = sum(mb.batch_size() for mb in self.running_mbs)
     _forward_reads_lengths(self, batch)
     with self._forward_isolation(batch, overlap=False):
-        result = self.model_worker.pp_last_stage.forward_round(
+        result = self.spec_worker.pp_last_stage.forward_round(
             batch,
             relay,
             plain=plain,
@@ -257,7 +257,7 @@ def begin_last_stage_round(
     decoding_requests = sum(mb.batch_size() for mb in self.running_mbs)
     _forward_reads_lengths(self, batch)
     with self._forward_isolation(batch, overlap=False):
-        half = self.model_worker.pp_last_stage.begin_round(
+        half = self.spec_worker.pp_last_stage.begin_round(
             batch,
             relay,
             pp_proxy_tensors=pp_proxy_tensors,
@@ -279,7 +279,7 @@ def finish_last_stage_round(
     scheduler_state = _field_values(batch)
     batch.__dict__.update(pending.batch_state)
     try:
-        result, new_seq_lens_cpu = self.model_worker.pp_last_stage.finish_round(
+        result, new_seq_lens_cpu = self.spec_worker.pp_last_stage.finish_round(
             batch, pending.round, on_accept=pending.on_accept
         )
     finally:
