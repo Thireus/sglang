@@ -15,7 +15,9 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -32,6 +34,7 @@ from sglang.srt.speculative.dspark_components.dspark_pp_verify_schedule import (
     scheduled_verify_lens,
     verify_survival_threshold,
 )
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import DsparkVpShard
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -52,6 +55,7 @@ class DsparkDraftSampler:
 
     verify_ids = None
     verify_lens_out = None
+    vp_size: int = 1
 
     def __init__(
         self,
@@ -137,10 +141,23 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
+        self._vp_shard = DsparkVpShard.for_head(self.model.lm_head)
+        # Plugin samplers take a TP rank's shard of the step logits, not a VP rank's.
+        is_vp_sharded_accept = sharded_accept and self._vp_shard is not None
+        if self._vp_shard is not None and not (
+            self._vp_shard.spans_replicas
+            and self.markov_head is not None
+            and self.markov_head.vocab_shard is not None
+            and (sharded_accept or greedy_draft)
+            and acceptance_estimator is None
+        ):
+            self._vp_shard = None
+        self.vp_size = self._vp_shard.group.world_size if self._vp_shard else 1
         self._noise = noise
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
+        step_logits_rows = self.vp_size * self.max_bs
         adopted = None
         if buffers is None:
             self.params = _make_draft_params(self.max_bs, device)
@@ -160,7 +177,7 @@ class DsparkDraftSampler:
                 adopted = buffers.step_logits
                 assert adopted is not None, "Sampling drafts require step logits"
                 assert adopted.shape == (
-                    self.max_bs,
+                    step_logits_rows,
                     self.gamma,
                     _step_logits_width(self.model, self.sharded_accept),
                 ), "Invalid draft step logits shape"
@@ -184,13 +201,15 @@ class DsparkDraftSampler:
                 if adopted is not None
                 else _alloc_step_logits(
                     self.model,
-                    self.max_bs,
+                    step_logits_rows,
                     self.gamma,
                     self.sharded_accept,
                     self.out.device,
                 )
             ),
-            specialize=acceptance_estimator is None,
+            specialize=acceptance_estimator is None
+            and self.vp_size == 1
+            and not is_vp_sharded_accept,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits: Optional[torch.Tensor] = (
@@ -235,8 +254,8 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
-            self.step_logits = torch.empty(
-                (self.max_bs, self.gamma, width),
+            self.step_logits = torch.zeros(
+                (self.vp_size * self.max_bs, self.gamma, width),
                 dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
                 device=base_logits.device,
             )
@@ -297,6 +316,22 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+        if self._vp_shard is not None:
+            return self._vp_shard.draft_markov(
+                self.model,
+                model_hidden,
+                anchor,
+                bs,
+                gamma=self.gamma,
+                slot_rows=self.max_bs * self.gamma,
+                step_temperatures=self.params.step_temperatures,
+                noise=self._noise,
+                tp_sync=self._tp_sync,
+                step_logits=self._step_logits,
+                out=self.out,
+                greedy_draft=self.greedy_draft,
+                sharded_accept=self.sharded_accept,
+            )
         # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
         # LM-head gather stays within attention TP via the layout resolved once
         # in target scope. Standalone callers leave base_logits_layout as None.
@@ -331,9 +366,9 @@ class DsparkDraftSampler:
             step_temperatures=self.params.step_temperatures[:bs],
             noise=self._noise,
             tp_sync=self._tp_sync,
-            logits_out=None
-            if self.greedy_draft
-            else self._step_logits(base_logits)[:bs],
+            logits_out=(
+                None if self.greedy_draft else self._step_logits(base_logits)[:bs]
+            ),
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
         )
@@ -363,11 +398,11 @@ def _make_draft_params(max_bs: int, device) -> DraftParams:
 
 
 def _alloc_step_logits(
-    model, max_bs: int, gamma: int, sharded_accept: bool, device
+    model, rows: int, gamma: int, sharded_accept: bool, device
 ) -> torch.Tensor:
     # Temperature-0 rows may be left unwritten, while mixed accept reads them.
     return torch.zeros(
-        (max_bs, gamma, _step_logits_width(model, sharded_accept)),
+        (rows, gamma, _step_logits_width(model, sharded_accept)),
         dtype=model.markov_head.step_logits_dtype(torch.bfloat16),
         device=device,
     )
