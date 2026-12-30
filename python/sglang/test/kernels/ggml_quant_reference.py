@@ -119,6 +119,10 @@ _TYPE_LIST = (
     QType(156, "IQ3_KS", QK_K, 102, header=2),
     QType(157, "IQ2_KL", QK_K, 86, header=2),
     QType(158, "IQ1_KT", QK_K, 56, header=4),
+    QType(39, "MXFP4", 32, 17),
+    QType(168, "NVFP4_KS", 64, 36, header=4),
+    QType(169, "F8_E4M3_KS", 1, 1, header=16),
+    QType(170, "F8_E4M3_B128", 128, 132),
     QType(171, "IQ4_NT", 128, 65, header=4, scales_in_header=True),
     QType(172, "IQ3_NT", 128, 49, header=4, scales_in_header=True),
     QType(219, "IQ1_S_R4", 32, 6, header=2, rows=4),
@@ -1017,6 +1021,10 @@ def dequantize(
     rows = _as_rows(t, data, k, nrows)
     n = rows.shape[0]
     fused = t.fused if fused is None else fused
+    if t.type_id in (39, 168, 169, 170):  # FP4 / FP8 (ggml_quant_reference_fp)
+        from sglang.test.kernels.ggml_quant_reference_fp import dequantize_fp
+
+        return dequantize_fp(t.type_id, rows, k)
     if t.rows > 1:
         groups = rows.reshape(n // t.rows, t.rows * rows.shape[1])
         return _GROUP_FN[t.type_id](groups, k).reshape(n, k)
@@ -1097,6 +1105,10 @@ def random_rows(
     if t.type_id in _TERNARY_RANDOM:
         return _tern.random_rows(t.type_id, nrows, k, rng)
     a = rng.integers(0, 256, size=(nrows, rb), dtype=np.uint8)
+    if t.type_id in (39, 168, 169, 170):  # FP4 / FP8 (ggml_quant_reference_fp)
+        from sglang.test.kernels.ggml_quant_reference_fp import fill_rows
+
+        return fill_rows(t.type_id, a, k, rng)
     nb = k // t.block
     if t.scales_in_header:  # NT: a float row scale; the block scale bytes stay random
         _put_f32(a[:, 0:4], _scales(rng, (nrows,), 1e-4, 1e-2))
@@ -1188,7 +1200,40 @@ class LibGGML:
     def row_size(self, type_id: int, k: int) -> int:
         return int(self.g.ggml_row_size(int(type_id), int(k)))
 
+    def _traits(self, type_id: int):
+        """ggml_internal_get_type_traits(type_id) (ggml.h ggml_type_traits_t)."""
+        if not hasattr(self, "_traits_t"):
+            fn = ctypes.CFUNCTYPE(
+                None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64
+            )
+            p, i64 = ctypes.c_void_p, ctypes.c_int64
+
+            class Traits(ctypes.Structure):
+                _fields_ = [
+                    ("type_name", ctypes.c_char_p), ("blck_size", i64),
+                    ("blck_size_interleave", i64), ("type_size", ctypes.c_size_t),
+                    ("is_quantized", ctypes.c_bool), ("to_float", fn),
+                    ("from_float", p), ("from_float_ref", p), ("from_float_to_mat", p),
+                    ("vec_dot", p), ("vec_dot_type", ctypes.c_int), ("nrows", i64),
+                    ("ncols", i64), ("gemv", p), ("gemm", p), ("row_meta_size", i64),
+                ]  # fmt: skip
+
+            self.g.ggml_internal_get_type_traits.restype = Traits
+            self.g.ggml_internal_get_type_traits.argtypes = [ctypes.c_int]
+            self._traits_t = {}
+        if type_id not in self._traits_t:
+            self._traits_t[type_id] = self.g.ggml_internal_get_type_traits(int(type_id))
+        return self._traits_t[type_id]
+
+    def can_quantize(self, type_id: int) -> bool:
+        """Whether libggml quantises this type (some are written only by a converter)."""
+        return bool(self._traits(type_id).from_float)
+
     def _fn(self, type_id: int):
+        name = _LIB_NAMES.get(TYPES[type_id].name.lower(), TYPES[type_id].name.lower())
+        if type_id not in self._fns and not hasattr(self.g, "dequantize_row_" + name):
+            # a CPU dequantiser that ggml.c keeps static: through the type traits
+            self._fns[type_id] = self._traits(type_id).to_float
         if type_id not in self._fns:
             name = TYPES[type_id].name.lower()
             name = _LIB_NAMES.get(name, name)
